@@ -31,6 +31,12 @@ public class ApSupplementaryPaymentController {
         return ApiResponse.success(service.queue());
     }
 
+    /** Payments already recorded (the AP Payments page's Paid tab). */
+    @GetMapping("/history")
+    public ApiResponse<List<SupplementaryPaymentResponse>> history() {
+        return ApiResponse.success(service.history());
+    }
+
     @PostMapping("/{paymentId}/confirm")
     public ApiResponse<SupplementaryPaymentResponse> confirm(@PathVariable UUID paymentId,
                                                              @Valid @RequestBody SupplementaryPaymentConfirmRequest request) {

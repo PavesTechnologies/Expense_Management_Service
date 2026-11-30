@@ -12,6 +12,7 @@ import com.expense_management_service.enums.AuditSource;
 import com.expense_management_service.enums.NotificationCategory;
 import com.expense_management_service.repository.ApPaymentBatchRepository;
 import com.expense_management_service.repository.AuditLogRepository;
+import com.expense_management_service.repository.EmployeeCacheRepository;
 import com.expense_management_service.repository.ExpenseReportRepository;
 import com.expense_management_service.repository.SupplementaryClaimHistoryRepository;
 import com.expense_management_service.repository.SupplementaryExpenseClaimRepository;
@@ -44,6 +45,7 @@ public class SupplementaryPaymentServiceImpl implements SupplementaryPaymentServ
     private final AuditLogRepository auditLogRepository;
     private final NotificationService notificationService;
     private final CurrentUserService currentUserService;
+    private final EmployeeCacheRepository employeeCacheRepository;
 
     @Override
     public void requestPayment(SupplementaryExpenseClaim claim) {
@@ -84,6 +86,14 @@ public class SupplementaryPaymentServiceImpl implements SupplementaryPaymentServ
     @Transactional(readOnly = true)
     public List<SupplementaryPaymentResponse> queue() {
         return paymentRepository.findByStatusOrderByRequestedAtAsc(SupplementaryPayment.REQUESTED).stream()
+                .map(this::toResponse)
+                .toList();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<SupplementaryPaymentResponse> history() {
+        return paymentRepository.findByStatusOrderByPaidAtDesc(SupplementaryPayment.PAID).stream()
                 .map(this::toResponse)
                 .toList();
     }
@@ -208,6 +218,26 @@ public class SupplementaryPaymentServiceImpl implements SupplementaryPaymentServ
         return new SupplementaryPaymentResponse(p.getPaymentId(), p.getClaim().getClaimId(), p.getClaim().getClaimNumber(),
                 p.getClaim().getEmployeeId(), p.getAmount(), p.getCurrencyCode(), p.getStatus(), p.getRequestedBy(),
                 p.getRequestedAt(), p.getPaidBy(), p.getPaidAt(), p.getBankReference(), p.getPaymentMethod(),
-                p.getPaymentDate());
+                p.getPaymentDate(),
+                p.getClaim().getOriginal() == null ? null : p.getClaim().getOriginal().getReportNumber(),
+                p.getClaim().getTotalAmount(),
+                p.getClaim().getAdvanceOffsetAmount() == null ? BigDecimal.ZERO : p.getClaim().getAdvanceOffsetAmount(),
+                p.getClaim().getSubmittedAt(),
+                nameOf(p.getClaim().getEmployeeId()),
+                nameOf(p.getRequestedBy()),
+                nameOf(p.getPaidBy()));
+    }
+
+    /** The person's name for an actor recorded as an employee id or, for accounts without one, an email. */
+    private String nameOf(String actor) {
+        if (actor == null || actor.isBlank() || employeeCacheRepository == null) {
+            return null;
+        }
+        return employeeCacheRepository.findByEmployeeId(actor)
+                .or(() -> actor.contains("@") ? employeeCacheRepository.findFirstByWorkEmailIgnoreCase(actor) : java.util.Optional.empty())
+                .map(e -> String.join(" ", java.util.stream.Stream.of(e.getFirstName(), e.getLastName())
+                        .filter(v -> v != null && !v.isBlank()).toList()))
+                .filter(n -> !n.isBlank())
+                .orElse(null);
     }
 }

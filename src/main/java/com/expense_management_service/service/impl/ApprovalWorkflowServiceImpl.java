@@ -26,6 +26,7 @@ import com.expense_management_service.entity.ApprovalSplitReview;
 import com.expense_management_service.entity.CostCenter;
 import com.expense_management_service.entity.ExpenseLineItem;
 import com.expense_management_service.entity.ExpenseReport;
+import com.expense_management_service.entity.PolicyViolation;
 import com.expense_management_service.entity.ExpenseSplit;
 import com.expense_management_service.enums.ApproverSourceType;
 import com.expense_management_service.enums.AssignmentStatus;
@@ -92,6 +93,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import java.time.Clock;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.expense_management_service.entity.CashAdvanceRepayment;
@@ -648,10 +650,16 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         var pendingReviews = approvalLineItemReviewRepository
                 .findByLevelInstance_InstanceIdAndStatus(instance.getInstanceId(), LineItemReviewStatus.PENDING);
 
+        // Every violation on the report in one query, grouped by line item: it used to be one query per pending
+        // line item plus another for the bulk-approve check below.
+        var reportViolations = policyViolationRepository.findByLineItem_Report_ReportId(report.getReportId());
+        Map<UUID, List<PolicyViolation>> violationsByLineItem = reportViolations.stream()
+                .collect(Collectors.groupingBy(v -> v.getLineItem().getLineItemId()));
+
         List<PendingLineItemResponse> pendingLineItems = pendingReviews.stream()
                 .map(review -> {
                     ExpenseLineItem lineItem = review.getLineItem();
-                    var violations = policyViolationRepository.findByLineItem_LineItemId(lineItem.getLineItemId()).stream()
+                    var violations = violationsByLineItem.getOrDefault(lineItem.getLineItemId(), List.of()).stream()
                             .map(policyViolationMapper::toResponse)
                             .toList();
                     return new PendingLineItemResponse(
@@ -684,7 +692,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
                 })
                 .toList();
 
-        boolean eligibleForBulkApprove = policyViolationRepository.findByLineItem_Report_ReportId(report.getReportId()).isEmpty();
+        boolean eligibleForBulkApprove = reportViolations.isEmpty();
 
         return new ApprovalQueueItemResponse(
                 report.getReportId(), report.getReportNumber(), report.getEmployeeId(), report.getTotalAmount(),
@@ -969,7 +977,9 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
         Page<ExpenseReport> page = expenseReportRepository
                 .findHistoryForApprover(actingEmployeeId, includeApproved, includeRejected, pageable);
-        return PageResponse.of(page.map(this::toResponse));
+        // Batched: one violations query for the whole page instead of one per report.
+        List<ExpenseReportResponse> content = expenseReportResponseFactory.toResponses(page.getContent());
+        return PageResponse.of(new PageImpl<>(content, pageable, page.getTotalElements()));
     }
 
     // ---------------------------------------------------------------------

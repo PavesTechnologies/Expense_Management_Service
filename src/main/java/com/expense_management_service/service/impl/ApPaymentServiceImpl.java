@@ -103,6 +103,9 @@ public class ApPaymentServiceImpl implements ApPaymentService {
     }
 
     private ApPaymentQueueItemResponse toQueueItem(ExpenseReport report) {
+        BigDecimal owed = amountOwed(report);
+        ReimbursementCalculator.PaymentBreakdown why = ReimbursementCalculator.breakdown(report.getTotalAmount(),
+                report.getExpenseLineItems(), report.getCashAdvanceAdjustments(), owed);
         return new ApPaymentQueueItemResponse(
                 report.getReportId(), report.getReportNumber(), report.getEmployeeId(), report.getTitle(),
                 report.getTotalAmount(), baseCurrencyCode,
@@ -114,11 +117,12 @@ public class ApPaymentServiceImpl implements ApPaymentService {
                 report.getTotalAmount(),
                 ReimbursementCalculator.sum(report.getExpenseLineItems(), ExpenseLineItem::getBaseTaxAmount),
                 ReimbursementCalculator.sum(report.getExpenseLineItems(), ExpenseLineItem::getBaseRecoverableTaxAmount),
-                amountOwed(report),
+                owed,
                 report.getPaymentReference(),
                 report.getPaymentMethod() != null ? report.getPaymentMethod().name() : null,
                 report.getPaymentDate(),
-                report.getPaidAmount());
+                report.getPaidAmount(),
+                why.companyCard(), why.companyCardLines(), why.advanceOffset(), why.writtenOff(), why.other());
     }
 
     @Override

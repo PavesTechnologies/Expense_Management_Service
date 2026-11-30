@@ -28,6 +28,9 @@ public class CashAdvanceBalanceLedger {
     private final AuditLogRepository auditLogRepository;
     private final CashAdvanceBalanceCalculator balanceCalculator;
     private final ExpenseReportRepository expenseReportRepository;
+    /** Optional so the existing constructors keep working; without it the late-bill rule below simply does not apply. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.repository.CashAdvanceAdjustmentRepository adjustmentRepository;
 
     /**
      * Length of the expense window in days. Bound to the same property as the nightly overdue sweep, so both use one value.
@@ -51,7 +54,45 @@ public class CashAdvanceBalanceLedger {
                 && balance != null && balance.signum() == 0) {
             return CashAdvanceBalanceRules.STATUS_SETTLEMENT_PENDING;
         }
-        return CashAdvanceBalanceRules.statusAfterBalance(balance, decimals, hasUnpaidReimbursement(advance));
+        String status = CashAdvanceBalanceRules.statusAfterBalance(balance, decimals, hasUnpaidReimbursement(advance));
+        // A late bill from an earlier trip set against this advance (supplementary claim) does not mean this trip is
+        // being settled: until the advance's own expenses come in, it stays In progress. The overdue rule above still
+        // applies once its expense window ends.
+        if (CashAdvanceBalanceRules.STATUS_SETTLEMENT_PENDING.equals(status) && onlyLateBillOffsets(advance, balance)) {
+            return STATUS_IN_PROGRESS;
+        }
+        return status;
+    }
+
+    static final String STATUS_IN_PROGRESS = "IN_PROGRESS";
+    private static final java.util.Set<com.expense_management_service.enums.ReportStatus> NOT_OWN_EXPENSES =
+            java.util.EnumSet.of(com.expense_management_service.enums.ReportStatus.DRAFT, com.expense_management_service.enums.ReportStatus.CANCELLED);
+    private static final BigDecimal CENT = new BigDecimal("0.01");
+
+    /**
+     * True when the only money taken off a paid-out advance is late bills from earlier advances (supplementary claim
+     * set-offs): no report of its own past draft, no other set-off, and the balance is exactly what was held less those
+     * set-offs (so no repayment, salary deduction or carry-forward out either).
+     */
+    boolean onlyLateBillOffsets(CashAdvance advance, BigDecimal balance) {
+        if (adjustmentRepository == null || advance == null || advance.getAdvanceId() == null || balance == null) {
+            return false;
+        }
+        List<ExpenseReport> reports = expenseReportRepository.findByCashAdvance_AdvanceIdOrderByCreatedAtAsc(advance.getAdvanceId());
+        if (reports != null && reports.stream().anyMatch(r -> r.getReportStatus() != null && !NOT_OWN_EXPENSES.contains(r.getReportStatus()))) {
+            return false;
+        }
+        List<com.expense_management_service.entity.CashAdvanceAdjustment> active = adjustmentRepository
+                .findByCashAdvance_AdvanceId(advance.getAdvanceId()).stream()
+                .filter(com.expense_management_service.entity.CashAdvanceAdjustment::isActive).toList();
+        if (active.isEmpty() || active.stream().anyMatch(com.expense_management_service.entity.CashAdvanceAdjustment::countsForReport)) {
+            return false;
+        }
+        BigDecimal lateBills = active.stream().map(com.expense_management_service.entity.CashAdvanceAdjustment::getAdjustedAmount)
+                .filter(java.util.Objects::nonNull).reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal held = (advance.getDisbursedAmount() != null ? advance.getDisbursedAmount() : BigDecimal.ZERO)
+                .add(CashAdvanceBalanceRules.carriedIn(advance));
+        return held.subtract(lateBills).subtract(balance).abs().compareTo(CENT) < 0;
     }
 
     /** True when any report linked to the advance still has a reimbursable amount that is not fully paid. */

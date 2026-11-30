@@ -198,7 +198,10 @@ public class DashboardServiceImpl implements DashboardService {
             caCarriedForward = caCarriedForward.add(nz(p.carriedOut()));
             caCarriedInReceived = caCarriedInReceived.add(CashAdvanceBalanceRules.carriedIn(a));
             BigDecimal disbursed = a.getDisbursedAmount() != null ? a.getDisbursedAmount() : nz(a.getAmount());
-            if (disbursed.compareTo(nz(a.getAmount())) != 0) recordMismatches++;
+            BigDecimal carriedIn = CashAdvanceBalanceRules.carriedIn(a);
+            caCarriedIn = caCarriedIn.add(carriedIn);
+            // A carry-in is not a mismatch: cash paid out + carried in should equal the advance amount.
+            if (disbursed.add(carriedIn).compareTo(nz(a.getAmount())) != 0) recordMismatches++;
         }
         caSettled = caUsedOnBills.add(caReturned).add(caCarriedForward);
         // received + carried in = used on bills + returned + carried forward + outstanding.
@@ -275,7 +278,9 @@ public class DashboardServiceImpl implements DashboardService {
         kpis.add(new Kpi("caReducedOnApproval", "Reduced on approval", caReducedOnApproval, "money", "Approver approved less than asked", "gray"));
         kpis.add(new Kpi("caIncreasedOnApproval", "Increased on approval", caIncreasedOnApproval, "money", "Approved more than asked", "gray"));
         kpis.add(new Kpi("caApproved", "Approved", caApproved, "money", "Amount your manager and Finance approved", "blue"));
+        kpis.add(new Kpi("caCut", "Cut off", caCut, "money", "Reduced by the approvers", caCut.signum() > 0 ? "rose" : "gray"));
         kpis.add(new Kpi("caDisbursed", "Received", caDisbursed, "money", disbursedAdvances.size() + " advance(s) paid to you", "blue"));
+        kpis.add(new Kpi("caCarriedIn", "Carried in", caCarriedIn, "money", "Balance moved in from your earlier advances", "gray"));
         kpis.add(new Kpi("caSettled", "Settled", caSettled, "money", "Used on bills + returned + carried forward", "emerald"));
         kpis.add(new Kpi("caUsedOnBills", "Used on bills", caUsedOnBills, "money", "Approved expenses paid from your advance", "emerald"));
         kpis.add(new Kpi("caReturned", "Returned by you", caReturned, "money", "Cash you paid back", "emerald"));

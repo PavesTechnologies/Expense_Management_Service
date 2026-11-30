@@ -115,7 +115,7 @@ public class NotificationServiceImpl implements NotificationService {
     @Transactional(readOnly = true)
     public PageResponse<NotificationResponse> search(String readFilter, NotificationCategory category, String eventType,
                                                      LocalDate from, LocalDate to, String q, int page, int size) {
-        String me = currentUserService.getEmployeeId();
+        String me = reader();
         Set<String> roles = teamRoles();
         String filter = readFilter == null ? "all" : readFilter.toLowerCase(Locale.ROOT);
         if (!Set.of("all", "read", "unread").contains(filter)) {
@@ -139,12 +139,12 @@ public class NotificationServiceImpl implements NotificationService {
     @Override
     @Transactional(readOnly = true)
     public long unreadCount() {
-        return notificationRepository.countUnread(currentUserService.getEmployeeId(), teamRoles());
+        return notificationRepository.countUnread(reader(), teamRoles());
     }
 
     @Override
     public void markRead(UUID notificationId) {
-        String me = currentUserService.getEmployeeId();
+        String me = reader();
         Notification n = notificationRepository.findById(notificationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Notification not found with id: " + notificationId));
         if (n.getEmployeeId() != null) {
@@ -161,13 +161,21 @@ public class NotificationServiceImpl implements NotificationService {
 
     @Override
     public int markAllRead() {
-        String me = currentUserService.getEmployeeId();
+        String me = reader();
         int personal = notificationRepository.markAllPersonalRead(me);
         LocalDateTime now = LocalDateTime.now();
         List<NotificationRead> team = notificationRepository.findUnreadTeamIds(me, teamRoles()).stream()
                 .map(id -> new NotificationRead(id, me, now)).toList();
         notificationReadRepository.saveAll(team);
         return personal + team.size();
+    }
+
+    /**
+     * Who is reading: the employee ID, or (for accounts whose token carries none, e.g. some Finance logins) the email
+     * the actor ID falls back to. Read receipts on team notifications are keyed by it, so it must never be null.
+     */
+    private String reader() {
+        return currentUserService.getActorId();
     }
 
     /** The caller's team inboxes, from their JWT roles (SUPER_ADMIN reads the ADMIN inbox). */

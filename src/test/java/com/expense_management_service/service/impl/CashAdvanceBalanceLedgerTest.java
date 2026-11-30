@@ -302,4 +302,53 @@ class CashAdvanceBalanceLedgerTest {
 
         assertEquals("CLOSED", ledger.statusFor(advance, BigDecimal.ZERO.setScale(2), 2));
     }
+
+    // ---- a late bill from an earlier trip set against this advance keeps it In progress
+
+    private CashAdvance paidOut(String disbursed, String carriedIn) {
+        return CashAdvance.builder().advanceId(UUID.randomUUID()).status("IN_PROGRESS")
+                .disbursedAmount(new BigDecimal(disbursed)).carriedInAmount(new BigDecimal(carriedIn)).build();
+    }
+
+    private com.expense_management_service.repository.CashAdvanceAdjustmentRepository adjustments(CashAdvance adv,
+            com.expense_management_service.entity.CashAdvanceAdjustment... rows) {
+        var repo = org.mockito.Mockito.mock(com.expense_management_service.repository.CashAdvanceAdjustmentRepository.class);
+        org.mockito.Mockito.lenient().when(repo.findByCashAdvance_AdvanceId(adv.getAdvanceId())).thenReturn(List.of(rows));
+        org.springframework.test.util.ReflectionTestUtils.setField(ledger, "adjustmentRepository", repo);
+        return repo;
+    }
+
+    private static com.expense_management_service.entity.CashAdvanceAdjustment lateBill(String amount) {
+        return com.expense_management_service.entity.CashAdvanceAdjustment.builder().adjustedAmount(new BigDecimal(amount))
+                .paymentMethod(com.expense_management_service.entity.CashAdvanceAdjustment.SUPPLEMENTARY_CLAIM).build();
+    }
+
+    @Test
+    void onlyALateBillSetAgainstIt_keepsTheAdvanceInProgress() {
+        CashAdvance adv = paidOut("2000", "1518");
+        adjustments(adv, lateBill("550"));
+        when(expenseReportRepository.findByCashAdvance_AdvanceIdOrderByCreatedAtAsc(adv.getAdvanceId())).thenReturn(List.of());
+
+        assertEquals("IN_PROGRESS", ledger.statusFor(adv, new BigDecimal("2968"), 2));
+    }
+
+    @Test
+    void onceItsOwnReportIsSubmitted_itIsSettlementPendingAsUsual() {
+        CashAdvance adv = paidOut("2000", "1518");
+        adjustments(adv, lateBill("550"));
+        ExpenseReport own = ExpenseReport.builder().reportStatus(com.expense_management_service.enums.ReportStatus.APPROVED).build();
+        when(expenseReportRepository.findByCashAdvance_AdvanceIdOrderByCreatedAtAsc(adv.getAdvanceId())).thenReturn(List.of(own));
+
+        assertEquals("SETTLEMENT_PENDING", ledger.statusFor(adv, new BigDecimal("1000"), 2));
+    }
+
+    @Test
+    void whenOtherMoneyAlsoMoved_suchAsASalaryDeduction_itIsSettlementPending() {
+        CashAdvance adv = paidOut("2000", "1518");
+        adjustments(adv, lateBill("550"));
+        when(expenseReportRepository.findByCashAdvance_AdvanceIdOrderByCreatedAtAsc(adv.getAdvanceId())).thenReturn(List.of());
+
+        // 3518 held − 550 late bill = 2968; a balance of 2468 means 500 more was recovered some other way.
+        assertEquals("SETTLEMENT_PENDING", ledger.statusFor(adv, new BigDecimal("2468"), 2));
+    }
 }

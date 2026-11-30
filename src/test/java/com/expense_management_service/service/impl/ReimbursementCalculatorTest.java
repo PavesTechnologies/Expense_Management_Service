@@ -27,6 +27,52 @@ class ReimbursementCalculatorTest {
         assertThat(ReimbursementCalculator.reimbursable(new BigDecimal("11800"), null)).isEqualByComparingTo("11800");
     }
 
+    private static ExpenseLineItem line(String amount, com.expense_management_service.enums.EmployeePaymentMethod paidBy) {
+        return ExpenseLineItem.builder().baseAmount(new BigDecimal(amount)).employeePaymentMethod(paidBy).build();
+    }
+
+    @Test
+    void breakdown_takesCompanyCardLinesOut_andThePartsAddUpToWhatApPays() {
+        var lines = List.of(
+                line("8000", com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD),
+                line("2250", com.expense_management_service.enums.EmployeePaymentMethod.CASH),
+                line("500", com.expense_management_service.enums.EmployeePaymentMethod.UPI));
+
+        var b = ReimbursementCalculator.breakdown(new BigDecimal("10750"), lines, List.of(), new BigDecimal("2750"));
+
+        assertThat(b.companyCard()).isEqualByComparingTo("8000");
+        assertThat(b.companyCardLines()).isEqualTo(1);
+        assertThat(b.advanceOffset()).isEqualByComparingTo("0");
+        assertThat(b.writtenOff()).isEqualByComparingTo("0");
+        assertThat(b.other()).isEqualByComparingTo("0");
+        assertThat(b.claimed().subtract(b.companyCard()).subtract(b.advanceOffset()).subtract(b.writtenOff()).subtract(b.other()))
+                .isEqualByComparingTo(b.toPay());
+    }
+
+    @Test
+    void breakdown_showsTheCashAdvanceUsed_andIgnoresSupplementaryOffsetsAndReversedOnes() {
+        CashAdvanceAdjustment used = adj("2000");
+        CashAdvanceAdjustment supplementary = CashAdvanceAdjustment.builder().adjustedAmount(new BigDecimal("300"))
+                .paymentMethod(CashAdvanceAdjustment.SUPPLEMENTARY_CLAIM).build();
+        CashAdvanceAdjustment reversed = CashAdvanceAdjustment.builder().adjustedAmount(new BigDecimal("999")).reversed(true).build();
+
+        var b = ReimbursementCalculator.breakdown(new BigDecimal("2089.50"),
+                List.of(line("2089.50", com.expense_management_service.enums.EmployeePaymentMethod.CASH)),
+                List.of(used, supplementary, reversed), new BigDecimal("89.50"));
+
+        assertThat(b.advanceOffset()).isEqualByComparingTo("2000");
+        assertThat(b.other()).isEqualByComparingTo("0");
+    }
+
+    @Test
+    void breakdown_namesASmallWriteOff_whenNothingIsPaid() {
+        var b = ReimbursementCalculator.breakdown(new BigDecimal("1000.40"),
+                List.of(line("1000.40", com.expense_management_service.enums.EmployeePaymentMethod.CASH)), List.of(adj("1000")), BigDecimal.ZERO);
+
+        assertThat(b.writtenOff()).isEqualByComparingTo("0.40");
+        assertThat(b.other()).isEqualByComparingTo("0");
+    }
+
     @Test
     void reimbursable_neverGoesNegative() {
         assertThat(ReimbursementCalculator.reimbursable(new BigDecimal("3000"), List.of(adj("5000")))).isEqualByComparingTo("0");

@@ -63,6 +63,11 @@ public interface ApprovalWorkflowService {
     /** Approves every line item on a report in one transaction - only for reports with zero pending flags (§4.4/§10.3). */
     ExpenseReportResponse bulkApprove(UUID reportId, String actingEmployeeId);
 
+    /** Approves every line; open policy violations are authorized with {@code justification} (required when there are any). */
+    default ExpenseReportResponse bulkApprove(UUID reportId, String actingEmployeeId, String justification) {
+        return bulkApprove(reportId, actingEmployeeId);
+    }
+
     /**
      * Current-submission-cycle line item review status + comment - lets the report owner see what
      * needs correcting and why, and lets any past/current assignee see full multi-level context.

@@ -49,7 +49,26 @@ class NotificationServiceImplTest {
     void setUp() {
         service = new NotificationServiceImpl(notificationRepository, notificationReadRepository, new NotificationMapper(),
                 currentUserService, messagingTemplate);
-        when(currentUserService.getEmployeeId()).thenReturn("5100050");
+        org.mockito.Mockito.lenient().when(currentUserService.getActorId()).thenReturn("5100050");
+    }
+
+    @Test
+    void accountWithNoEmployeeId_canStillMarkTeamNotificationsRead_underItsEmail() {
+        // Some Finance logins carry no employee_id claim; the reader falls back to the email (getActorId).
+        when(currentUserService.getActorId()).thenReturn("finance@example.com");
+        callerRoles("Finance_Executive");
+        UUID a = UUID.randomUUID();
+        UUID b = UUID.randomUUID();
+        when(notificationRepository.markAllPersonalRead("finance@example.com")).thenReturn(0);
+        when(notificationRepository.findUnreadTeamIds(eq("finance@example.com"), any())).thenReturn(List.of(a, b));
+
+        int marked = service.markAllRead();
+
+        assertThat(marked).isEqualTo(2);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<NotificationRead>> saved = ArgumentCaptor.forClass(List.class);
+        verify(notificationReadRepository).saveAll(saved.capture());
+        assertThat(saved.getValue()).extracting(NotificationRead::getEmployeeId).containsOnly("finance@example.com");
     }
 
     private void callerRoles(String... roles) {

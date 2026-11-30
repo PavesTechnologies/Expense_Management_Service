@@ -40,6 +40,39 @@ final class ReimbursementCalculator {
         return total.subtract(adjusted).max(BigDecimal.ZERO);
     }
 
+    /**
+     * Why the amount AP pays differs from the total claimed, part by part (base currency). The parts add up exactly:
+     * {@code claimed − companyCard − advanceOffset − writtenOff − other = toPay}. {@code other} is whatever is left
+     * (normally 0), so a difference is never hidden.
+     */
+    record PaymentBreakdown(BigDecimal claimed, BigDecimal companyCard, int companyCardLines, BigDecimal advanceOffset,
+                            BigDecimal writtenOff, BigDecimal other, BigDecimal toPay) {
+    }
+
+    static PaymentBreakdown breakdown(BigDecimal claimed, Collection<ExpenseLineItem> lines,
+                                      Collection<CashAdvanceAdjustment> adjustments, BigDecimal toPay) {
+        BigDecimal gross = claimed != null ? claimed : BigDecimal.ZERO;
+        java.util.List<ExpenseLineItem> card = lines == null ? java.util.List.of() : lines.stream()
+                .filter(l -> l.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
+                .toList();
+        BigDecimal companyCard = sum(card, ExpenseLineItem::getBaseAmount);
+        BigDecimal advance = adjustments == null ? BigDecimal.ZERO : adjustments.stream()
+                .filter(CashAdvanceAdjustment::isActive)
+                .filter(CashAdvanceAdjustment::countsForReport)
+                .map(CashAdvanceAdjustment::getAdjustedAmount)
+                .filter(java.util.Objects::nonNull)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        // The advance can never take more than what is left after the company-card lines.
+        BigDecimal afterCard = gross.subtract(companyCard).max(BigDecimal.ZERO);
+        advance = advance.min(afterCard);
+        BigDecimal pay = toPay != null ? toPay : BigDecimal.ZERO;
+        BigDecimal beforeWriteOff = afterCard.subtract(advance).max(BigDecimal.ZERO);
+        BigDecimal writtenOff = pay.signum() == 0 && beforeWriteOff.signum() > 0 && beforeWriteOff.compareTo(WRITE_OFF_BELOW) < 0
+                ? beforeWriteOff : BigDecimal.ZERO;
+        BigDecimal other = beforeWriteOff.subtract(writtenOff).subtract(pay);
+        return new PaymentBreakdown(gross, companyCard, card.size(), advance, writtenOff, other, pay);
+    }
+
     /** Sum of a nullable line amount over lines (e.g. base tax). */
     static BigDecimal sum(Collection<ExpenseLineItem> lines, java.util.function.Function<ExpenseLineItem, BigDecimal> amount) {
         return lines == null ? BigDecimal.ZERO : lines.stream()

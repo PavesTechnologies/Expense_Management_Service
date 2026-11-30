@@ -1025,6 +1025,38 @@ class ApprovalWorkflowServiceImplTest {
     }
 
     @Test
+    void bulkApprove_withAJustification_authorizesEachOpenViolation_andApprovesEveryLine() {
+        submittedReport();
+        com.expense_management_service.entity.ExpenseLineItem line = com.expense_management_service.entity.ExpenseLineItem.builder()
+                .lineItemId(UUID.randomUUID()).build();
+        com.expense_management_service.entity.PolicyViolation open = com.expense_management_service.entity.PolicyViolation.builder()
+                .violationId(UUID.randomUUID()).lineItem(line).build();
+        com.expense_management_service.entity.PolicyViolation alreadyAuthorized = com.expense_management_service.entity.PolicyViolation.builder()
+                .violationId(UUID.randomUUID()).lineItem(line).approverJustifiedAt(java.time.LocalDateTime.now()).build();
+        when(policyViolationRepository.findByLineItem_Report_ReportId(reportId)).thenReturn(List.of(open, alreadyAuthorized));
+        var violations = org.mockito.Mockito.mock(com.expense_management_service.service.PolicyViolationService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "policyViolationService", violations);
+
+        ExpenseReportResponse response = service.bulkApprove(reportId, approverId, "Client lunch agreed with the project lead");
+
+        // Only the violation not yet authorized gets the approver's exception; the report is then approved.
+        verify(violations).approveException(eq(reportId), eq(line.getLineItemId()), eq(open.getViolationId()), eq(approverId),
+                org.mockito.ArgumentMatchers.argThat(r -> r.justification().equals("Client lunch agreed with the project lead")));
+        verify(violations, never()).approveException(any(), any(), eq(alreadyAuthorized.getViolationId()), any(), any());
+        assertThat(response.reportStatus()).isEqualTo(ReportStatus.APPROVED.name());
+    }
+
+    @Test
+    void bulkApprove_withViolationsAndNoJustification_isRefused_andSaysWhy() {
+        submittedReport();
+        when(policyViolationRepository.findByLineItem_Report_ReportId(reportId)).thenReturn(
+                List.of(com.expense_management_service.entity.PolicyViolation.builder().build()));
+
+        assertThatThrownBy(() -> service.bulkApprove(reportId, approverId, "  "))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("justification");
+    }
+
+    @Test
     void bulkApprove_approvesEveryPendingLineItem_whenEligible() {
         submittedReport();
 

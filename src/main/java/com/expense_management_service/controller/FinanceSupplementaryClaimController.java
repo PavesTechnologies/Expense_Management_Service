@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -45,6 +46,13 @@ public class FinanceSupplementaryClaimController {
     @PreAuthorize("hasAnyRole('FINANCE_EXECUTIVE','FINANCE')")
     public ApiResponse<List<SupplementaryClaimResponse>> queue() {
         return ApiResponse.success(service.financeQueue());
+    }
+
+    /** Claims this Finance user approved (outcome=APPROVE) or rejected (outcome=REJECT), with their current status. */
+    @GetMapping("/decided")
+    @PreAuthorize("hasAnyRole('FINANCE_EXECUTIVE','FINANCE')")
+    public ApiResponse<List<SupplementaryClaimResponse>> decided(@RequestParam(defaultValue = "APPROVE") Decision outcome) {
+        return ApiResponse.success(service.financeDecided(outcome));
     }
 
     @PostMapping("/{claimId}/approve")

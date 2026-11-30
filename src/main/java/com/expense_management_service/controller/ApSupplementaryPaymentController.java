@@ -31,10 +31,10 @@ public class ApSupplementaryPaymentController {
         return ApiResponse.success(service.queue());
     }
 
-    /** Supplementary payments AP has already made, so the AP Payments page can list them with the paid reports. */
-    @GetMapping("/paid")
-    public ApiResponse<List<SupplementaryPaymentResponse>> paid() {
-        return ApiResponse.success(service.paid());
+    /** Payments already recorded (the AP Payments page's Paid tab). */
+    @GetMapping("/history")
+    public ApiResponse<List<SupplementaryPaymentResponse>> history() {
+        return ApiResponse.success(service.history());
     }
 
     @PostMapping("/{paymentId}/confirm")

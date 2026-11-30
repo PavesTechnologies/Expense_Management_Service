@@ -139,22 +139,37 @@ public class DashboardServiceImpl implements DashboardService {
                 .toList();
         BigDecimal caRequested = BigDecimal.ZERO;
         BigDecimal caApproved = BigDecimal.ZERO;
-        // Reduced by the approvers, on approved advances only: cash asked for less cash approved.
-        BigDecimal caCut = BigDecimal.ZERO;
+        // Requested -> Approved, split so the ledger adds up per advance:
+        //   approved = requested - awaiting approval + carried in - reduced on approval + increased on approval
+        BigDecimal caAwaitingApproval = BigDecimal.ZERO;
+        BigDecimal caCarriedIn = BigDecimal.ZERO;
+        BigDecimal caReducedOnApproval = BigDecimal.ZERO;
+        BigDecimal caIncreasedOnApproval = BigDecimal.ZERO;
         BigDecimal caDisbursed = BigDecimal.ZERO;
         BigDecimal caSettled = BigDecimal.ZERO;
         List<com.expense_management_service.entity.CashAdvance> disbursedAdvances = new java.util.ArrayList<>();
         for (com.expense_management_service.entity.CashAdvance a : myAdvances) {
-            BigDecimal requested = a.getRequestedAmount() != null ? a.getRequestedAmount() : nz(a.getAmount());
+            boolean plusCarryForward = com.expense_management_service.enums.CashAdvanceRequestType.ADVANCE_PLUS_CARRY_FORWARD.name()
+                    .equals(a.getRequestType());
+            // What the employee typed. Older records have no requested amount; for an "advance + carry forward" request the
+            // amount has already grown by the carried part, so fall back to the new cash asked for, not the grown amount.
+            BigDecimal requested = a.getRequestedAmount() != null ? a.getRequestedAmount()
+                    : plusCarryForward && a.getAdditionalAmountRequested() != null ? a.getAdditionalAmountRequested()
+                    : nz(a.getAmount());
             caRequested = caRequested.add(requested);
             boolean approved = a.getApprovedAmount() != null || a.getDisbursedAt() != null || "APPROVED".equalsIgnoreCase(a.getStatus());
             if (approved) {
-                // Cash approved: the approved amount includes any balance carried in, which is not newly approved money.
-                // Every page reads Requested -> Cut off -> Approved -> Disbursed in cash, with Carried in shown apart.
-                BigDecimal approvedTotal = a.getApprovedAmount() != null ? a.getApprovedAmount() : nz(a.getAmount());
-                BigDecimal approvedCash = approvedTotal.subtract(CashAdvanceBalanceRules.carriedIn(a)).max(BigDecimal.ZERO);
-                caApproved = caApproved.add(approvedCash);
-                caCut = caCut.add(requested.subtract(approvedCash).max(BigDecimal.ZERO));
+                BigDecimal approvedAmount = a.getApprovedAmount() != null ? a.getApprovedAmount() : nz(a.getAmount());
+                caApproved = caApproved.add(approvedAmount);
+                // An "advance + carry forward" request grows on approval: the held balance moves in on top of the new cash.
+                BigDecimal carriedIn = plusCarryForward ? CashAdvanceBalanceRules.carriedIn(a) : BigDecimal.ZERO;
+                caCarriedIn = caCarriedIn.add(carriedIn);
+                // Whatever is left is the approver's change to the amount: usually a reduction.
+                BigDecimal change = approvedAmount.subtract(requested).subtract(carriedIn);
+                if (change.signum() < 0) caReducedOnApproval = caReducedOnApproval.add(change.negate());
+                else caIncreasedOnApproval = caIncreasedOnApproval.add(change);
+            } else {
+                caAwaitingApproval = caAwaitingApproval.add(requested);
             }
             if (a.getDisbursedAt() != null) {
                 disbursedAdvances.add(a);
@@ -162,7 +177,7 @@ public class DashboardServiceImpl implements DashboardService {
             }
         }
         // Where the received money has gone, read from the advance records (never derived as received - outstanding):
-        // received = used on expenses + returned + carried to a new advance + outstanding.
+        // received + carried in = used on expenses + returned + carried to a new advance + outstanding.
         // The balance rule starts from the advance amount; if the recorded paid-out amount differs, the ledger cannot
         // balance. That difference is reported as caRecordGap so the dashboard can say so, not hidden.
         Map<UUID, CashAdvanceBalanceCalculator.Parts> partsByAdvance = balanceCalculator.partsFor(disbursedAdvances);
@@ -170,9 +185,9 @@ public class DashboardServiceImpl implements DashboardService {
         BigDecimal caUsedOnBills = BigDecimal.ZERO;
         BigDecimal caReturned = BigDecimal.ZERO;
         BigDecimal caCarriedForward = BigDecimal.ZERO;
-        // Balance carried in from an earlier advance: held by the employee but not cash paid out (disbursed = amount -
-        // carried in). The ledger reads Received + Carried in = Used + Returned + Carried forward + Still to settle.
-        BigDecimal caCarriedIn = BigDecimal.ZERO;
+        // Balance carried into an advance that has been paid out. It is part of that advance's amount (so of its
+        // outstanding and used-on-bills figures) but was never new cash, so it is not in "received".
+        BigDecimal caCarriedInReceived = BigDecimal.ZERO;
         int recordMismatches = 0;
         for (com.expense_management_service.entity.CashAdvance a : disbursedAdvances) {
             CashAdvanceBalanceCalculator.Parts p = partsByAdvance.get(a.getAdvanceId());
@@ -181,6 +196,7 @@ public class DashboardServiceImpl implements DashboardService {
             caUsedOnBills = caUsedOnBills.add(nz(p.usedOnExpenses()));
             caReturned = caReturned.add(nz(p.repaid()));
             caCarriedForward = caCarriedForward.add(nz(p.carriedOut()));
+            caCarriedInReceived = caCarriedInReceived.add(CashAdvanceBalanceRules.carriedIn(a));
             BigDecimal disbursed = a.getDisbursedAmount() != null ? a.getDisbursedAmount() : nz(a.getAmount());
             BigDecimal carriedIn = CashAdvanceBalanceRules.carriedIn(a);
             caCarriedIn = caCarriedIn.add(carriedIn);
@@ -188,7 +204,14 @@ public class DashboardServiceImpl implements DashboardService {
             if (disbursed.add(carriedIn).compareTo(nz(a.getAmount())) != 0) recordMismatches++;
         }
         caSettled = caUsedOnBills.add(caReturned).add(caCarriedForward);
-        BigDecimal caRecordGap = caDisbursed.add(caCarriedIn).subtract(caSettled).subtract(caOutstanding);
+        // received + carried in = used on bills + returned + carried forward + outstanding.
+        BigDecimal caRecordGap = caDisbursed.add(caCarriedInReceived).subtract(caSettled).subtract(caOutstanding);
+        // Carry-forward only moves money between this employee's own advances, so what was carried in should equal what
+        // was carried out. A positive gap is money carried in with no source on the records (outstanding may be too high).
+        BigDecimal caCarryUnmatched = BigDecimal.ZERO;
+        for (com.expense_management_service.entity.CashAdvance a : myAdvances) {
+            caCarryUnmatched = caCarryUnmatched.add(CashAdvanceBalanceRules.carriedIn(a)).subtract(CashAdvanceBalanceRules.carriedOut(a));
+        }
 
         // ---- Expense reimbursement, split into the two flows the system has:
         //   direct  = reports not linked to a cash advance: approved -> paid to the bank by AP
@@ -250,6 +273,10 @@ public class DashboardServiceImpl implements DashboardService {
         kpis.add(new Kpi("advanceBalance", "Open cash advance balance", openAdvanceBalance, "money", "Still owed against your advances", openAdvanceBalance.signum() > 0 ? "amber" : "gray"));
         // Flow figures for the employee dashboard: each step reads the one before it (see the dashboard's flow rows).
         kpis.add(new Kpi("caRequested", "Requested", caRequested, "money", myAdvances.size() + " advance(s)", "indigo"));
+        kpis.add(new Kpi("caAwaitingApproval", "Awaiting approval", caAwaitingApproval, "money", "Requested, still with your manager or Finance", "amber"));
+        kpis.add(new Kpi("caCarriedIn", "Carried in", caCarriedIn, "money", "Balance from an earlier advance, added on approval", "gray"));
+        kpis.add(new Kpi("caReducedOnApproval", "Reduced on approval", caReducedOnApproval, "money", "Approver approved less than asked", "gray"));
+        kpis.add(new Kpi("caIncreasedOnApproval", "Increased on approval", caIncreasedOnApproval, "money", "Approved more than asked", "gray"));
         kpis.add(new Kpi("caApproved", "Approved", caApproved, "money", "Amount your manager and Finance approved", "blue"));
         kpis.add(new Kpi("caCut", "Cut off", caCut, "money", "Reduced by the approvers", caCut.signum() > 0 ? "rose" : "gray"));
         kpis.add(new Kpi("caDisbursed", "Received", caDisbursed, "money", disbursedAdvances.size() + " advance(s) paid to you", "blue"));
@@ -259,6 +286,9 @@ public class DashboardServiceImpl implements DashboardService {
         kpis.add(new Kpi("caReturned", "Returned by you", caReturned, "money", "Cash you paid back", "emerald"));
         kpis.add(new Kpi("caCarriedForward", "Carried to a new advance", caCarriedForward, "money", "Balance moved to your next advance", "gray"));
         kpis.add(new Kpi("caOutstanding", "Still to settle", caOutstanding, "money", "Submit bills or return this amount", caOutstanding.signum() > 0 ? "amber" : "gray"));
+        kpis.add(new Kpi("caCarriedInReceived", "Carried in", caCarriedInReceived, "money", "Balance from an earlier advance, inside advances already paid out", "gray"));
+        kpis.add(new Kpi("caCarryUnmatched", "Carry-forward mismatch", caCarryUnmatched, "money",
+                "Carried in less carried out across your advances; should be zero", caCarryUnmatched.signum() != 0 ? "amber" : "gray"));
         kpis.add(new Kpi("caRecordGap", "Record mismatch", caRecordGap, "money",
                 recordMismatches + " advance(s) where the paid-out amount differs from the advance amount",
                 caRecordGap.signum() != 0 ? "amber" : "gray"));

@@ -81,6 +81,7 @@ class SupplementaryClaimServiceImplTest {
     @Mock NotificationService notificationService;
     @Mock CurrentUserService currentUserService;
     @Mock ReceiptRepository receiptRepository;
+    @Mock com.expense_management_service.repository.ReceiptOcrRepository receiptOcrRepository;
     @Mock SupplementaryPaymentService paymentService;
     @Mock SupplementaryReceiptService receiptService;
     @Mock com.expense_management_service.repository.CashAdvanceAdjustmentRepository cashAdvanceAdjustmentRepository;
@@ -516,6 +517,28 @@ class SupplementaryClaimServiceImplTest {
 
         assertTrue(receipt.getSupplementaryClaimItem() != null);
         assertEquals(2, claim.getItems().size());
+    }
+
+    @Test
+    void automaticPath_refusesAReceiptDatedOutsideTheReportDates_evenWithAnInRangeExpenseDate() {
+        ExpenseReport report = settledReport(ReportStatus.REIMBURSED, new BigDecimal("100"));
+        SupplementaryExpenseClaim claim = claim(SupplementaryExpenseClaim.DRAFT, report);
+        actAs(EMPLOYEE);
+        when(claimRepository.findById(claim.getClaimId())).thenReturn(Optional.of(claim));
+        var receipt = new com.expense_management_service.entity.Receipt();
+        receipt.setReceiptId(UUID.randomUUID());
+        receipt.setEmployeeId(EMPLOYEE);
+        receipt.setAttachmentKind(com.expense_management_service.entity.Receipt.ATTACHMENT_SUPPLEMENTARY);
+        when(receiptRepository.findByIdForUpdate(receipt.getReceiptId())).thenReturn(Optional.of(receipt));
+        var ocr = new com.expense_management_service.entity.ReceiptOcr();
+        ocr.setReceiptDate(LocalDate.now().minusDays(60)); // trip ran 30 to 20 days ago
+        when(receiptOcrRepository.findFirstByReceipt_ReceiptIdOrderByProcessedAtDesc(receipt.getReceiptId())).thenReturn(Optional.of(ocr));
+
+        BusinessRuleViolationException ex = assertThrows(BusinessRuleViolationException.class, () ->
+                service.addItemFromReceipt(claim.getClaimId(), receipt.getReceiptId(), validItem(LocalDate.now().minusDays(25))));
+        assertTrue(ex.getMessage().contains("outside the original report period"));
+        assertTrue(receipt.getSupplementaryClaimItem() == null);
+        verify(claimRepository, never()).save(any());
     }
 
     @Test

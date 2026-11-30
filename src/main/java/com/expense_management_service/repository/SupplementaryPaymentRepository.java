@@ -25,4 +25,6 @@ public interface SupplementaryPaymentRepository extends JpaRepository<Supplement
     boolean existsByBankReference(String bankReference);
 
     List<SupplementaryPayment> findByStatusOrderByRequestedAtAsc(String status);
+
+    List<SupplementaryPayment> findByStatusOrderByPaidAtDesc(String status);
 }

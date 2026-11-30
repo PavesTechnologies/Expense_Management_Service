@@ -14,6 +14,9 @@ public interface EmployeeCacheRepository extends JpaRepository<EmployeeCache, UU
 
     Optional<EmployeeCache> findByEmployeeUuid(String employeeUuid);
 
+    /** Used to name an actor recorded by email (accounts whose token has no employee id). */
+    Optional<EmployeeCache> findFirstByWorkEmailIgnoreCase(String workEmail);
+
     List<EmployeeCache> findByManagerEmployeeId(String managerEmployeeId);
 
     List<EmployeeCache> findByEmploymentStatus(String employmentStatus);

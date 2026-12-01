@@ -293,16 +293,18 @@ public class CashAdvanceCarryForwardService {
                     || (namedSource != null && !namedSource.equalsIgnoreCase(source.getAdvanceId().toString()))) {
                 continue;
             }
+            // Lock first, then read what is held: a held balance read before the lock may already have been taken by
+            // another approval, and moving it again would count the same money twice.
+            CashAdvance lockedSource = lockAdvance(source.getAdvanceId());
             BigDecimal canCarry = destination.getAmount().subtract(CashAdvanceBalanceRules.carriedIn(destination));
-            BigDecimal amount = held(source).min(canCarry);
+            BigDecimal amount = held(lockedSource).min(canCarry);
             if (limit != null) {
                 amount = amount.min(limit.subtract(taken));
             }
             if (amount.signum() <= 0) {
                 continue;
             }
-            lockAdvance(source.getAdvanceId());
-            takeHeld(source, destination, amount, AUTO_ACTOR, AUTO_REASON,
+            takeHeld(lockedSource, destination, amount, AUTO_ACTOR, AUTO_REASON,
                     "set-off:" + destination.getAdvanceId() + ":" + source.getAdvanceId());
             taken = taken.add(amount);
         }
@@ -408,6 +410,11 @@ public class CashAdvanceCarryForwardService {
                     + destination.getAmount() + ".");
         }
         BigDecimal heldBefore = held(source);
+        // Only money already carried forward and still held can move on. Anything more would be created from nothing.
+        if (amount.signum() <= 0 || amount.compareTo(heldBefore) > 0) {
+            throw new BusinessRuleViolationException("Cannot move " + amount + " from a carried-forward balance of "
+                    + heldBefore + ": it is more than is held for the next advance.");
+        }
         LocalDateTime now = LocalDateTime.now();
         carryForwardRepository.save(CashAdvanceCarryForward.builder()
                 .sourceAdvance(source)

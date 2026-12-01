@@ -47,7 +47,8 @@ public class SupplementaryPaymentServiceImpl implements SupplementaryPaymentServ
 
     @Override
     public void requestPayment(SupplementaryExpenseClaim claim) {
-        requestPayment(claim, claim.getTotalAmount());
+        // Never the company-card bills: the company paid those to the merchant already.
+        requestPayment(claim, claim.amountOwedToEmployee());
     }
 
     @Override

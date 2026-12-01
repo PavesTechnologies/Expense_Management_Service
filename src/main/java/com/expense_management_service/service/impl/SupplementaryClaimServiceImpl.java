@@ -280,11 +280,23 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
      * When everything is set against the advance, the claim is settled at once and no payment is requested.
      */
     private SupplementaryExpenseClaim settleAgainstAdvance(SupplementaryExpenseClaim claim) {
-        BigDecimal total = claim.getTotalAmount() == null ? BigDecimal.ZERO : claim.getTotalAmount();
+        // Only what the employee paid is settled. Company-card bills were paid by the company to the merchant already:
+        // setting them against the advance or paying them by AP would pay the same bill twice.
+        BigDecimal total = claim.amountOwedToEmployee();
+        if (total.signum() <= 0) {
+            LocalDateTime now = LocalDateTime.now();
+            claim.setStatus(SupplementaryExpenseClaim.SETTLED);
+            claim.setSettledAt(now);
+            claim.setUpdatedAt(now);
+            SupplementaryExpenseClaim saved = claimRepository.save(claim);
+            record(saved, "SETTLED_COMPANY_CARD", SupplementaryExpenseClaim.PAYMENT_PENDING, SupplementaryExpenseClaim.SETTLED,
+                    "Every bill was paid with the company card; nothing is owed to the employee", "FINANCE");
+            return saved;
+        }
         AdvanceTarget target = cashAdvanceAdjustmentRepository == null ? null : settlementTarget(claim.getOriginal().getCashAdvance());
         BigDecimal offset = target == null ? BigDecimal.ZERO : total.min(target.remaining()).max(BigDecimal.ZERO);
         if (offset.signum() <= 0) {
-            paymentService.requestPayment(claim);
+            paymentService.requestPayment(claim, total);
             return claim;
         }
         CashAdvance advance = target.advance();
@@ -298,7 +310,7 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
                 .findFirst().orElse(null);
         if (existing != null && existing.countsForReport()) {
             // The report already has a regular offset on this advance; it must stay the report's own. Pay by AP instead.
-            paymentService.requestPayment(claim);
+            paymentService.requestPayment(claim, total);
             return claim;
         }
         if (existing != null) {

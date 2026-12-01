@@ -2,6 +2,8 @@ package com.expense_management_service.service.impl;
 
 import com.expense_management_service.dto.response.DashboardResponse;
 import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.SupplementaryExpenseClaim;
+import com.expense_management_service.entity.SupplementaryPayment;
 import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.enums.PaymentRoutingStatus;
 import com.expense_management_service.enums.ReportStatus;
@@ -101,6 +103,187 @@ class DashboardEmployeeFlowTest {
         TypedQuery<Object[]> grossQuery = mock(TypedQuery.class, RETURNS_SELF);
         when(grossQuery.getResultList()).thenReturn(gross);
         when(em.createQuery(contains("sum(l.baseAmount)"), eq(Object[].class))).thenReturn(grossQuery);
+        stubCompanyCard(List.of());
+        stubLateBills(List.of(), List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    private void stubLateBills(List<SupplementaryExpenseClaim> claims, List<SupplementaryPayment> payments) {
+        TypedQuery<SupplementaryExpenseClaim> claimQuery = mock(TypedQuery.class, RETURNS_SELF);
+        when(claimQuery.getResultList()).thenReturn(claims);
+        when(em.createQuery(contains("from SupplementaryExpenseClaim"), eq(SupplementaryExpenseClaim.class))).thenReturn(claimQuery);
+        TypedQuery<SupplementaryPayment> paymentQuery = mock(TypedQuery.class, RETURNS_SELF);
+        when(paymentQuery.getResultList()).thenReturn(payments);
+        when(em.createQuery(contains("from SupplementaryPayment"), eq(SupplementaryPayment.class))).thenReturn(paymentQuery);
+    }
+
+    private static SupplementaryExpenseClaim lateBill(ExpenseReport original, String status, String offset,
+                                                      String... cashThenCard) {
+        SupplementaryExpenseClaim c = SupplementaryExpenseClaim.builder().claimId(UUID.randomUUID()).employeeId(ME)
+                .original(original).status(status).advanceOffsetAmount(offset == null ? null : new BigDecimal(offset)).build();
+        c.getItems().add(com.expense_management_service.entity.SupplementaryClaimItem.builder().amount(new BigDecimal(cashThenCard[0]))
+                .employeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.CASH).build());
+        if (cashThenCard.length > 1) {
+            c.getItems().add(com.expense_management_service.entity.SupplementaryClaimItem.builder().amount(new BigDecimal(cashThenCard[1]))
+                    .employeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD).build());
+        }
+        return c;
+    }
+
+    @Test
+    void lateBills_areCountedOnceInTheirTripsFlow_advanceSetOffThenApPayment() {
+        // A trip against an advance had a 4,000 report fully covered by it. Two late bills followed:
+        //  L1 4,200: 2,500 set against the advance, 1,700 paid by AP.
+        //  L2 900 cash + 600 on the company card: nothing left on an advance, 900 requested from AP.
+        // A direct trip had a late bill L3 of 300, still with the manager.
+        ExpenseReport trip = againstAdvance(report("ER-TRIP", ReportStatus.APPROVED, PaymentRoutingStatus.NONE, "0", null));
+        ExpenseReport direct = report("ER-DIR", ReportStatus.APPROVED, PaymentRoutingStatus.PAYMENT_COMPLETED, "500", "500");
+        stubData(List.of(trip, direct),
+                List.<Object[]>of(new Object[]{LocalDate.now(), new BigDecimal("4000"), "Travel"},
+                        new Object[]{LocalDate.now(), new BigDecimal("500"), "Meals"}),
+                List.<Object[]>of(new Object[]{trip.getReportId(), new BigDecimal("4000")},
+                        new Object[]{direct.getReportId(), new BigDecimal("500")}));
+        SupplementaryExpenseClaim l1 = lateBill(trip, SupplementaryExpenseClaim.SETTLED, "2500", "4200");
+        SupplementaryExpenseClaim l2 = lateBill(trip, SupplementaryExpenseClaim.PAYMENT_PENDING, null, "900", "600");
+        SupplementaryExpenseClaim l3 = lateBill(direct, SupplementaryExpenseClaim.PENDING_MANAGER, null, "300");
+        SupplementaryExpenseClaim draft = lateBill(direct, SupplementaryExpenseClaim.DRAFT, null, "999");
+        stubLateBills(List.of(l1, l2, l3, draft), List.of(
+                SupplementaryPayment.builder().claim(l1).amount(new BigDecimal("1700")).status(SupplementaryPayment.PAID).build(),
+                SupplementaryPayment.builder().claim(l2).amount(new BigDecimal("900")).status(SupplementaryPayment.REQUESTED).build()));
+        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of());
+
+        DashboardResponse r = service.employee();
+
+        assertEquals(0, new BigDecimal("9100").compareTo(kpi(r, "avApproved")), "4,000 report + 4,200 + 900 (the card's 600 is not the employee's)");
+        assertEquals(0, new BigDecimal("6500").compareTo(kpi(r, "avAdvanceOffset")), "4,000 + 2,500 set off");
+        assertEquals(0, new BigDecimal("1700").compareTo(kpi(r, "avPaid")));
+        assertEquals(0, new BigDecimal("900").compareTo(kpi(r, "avPendingAp")));
+        assertEquals(0, kpi(r, "avApproved").compareTo(kpi(r, "avAdvanceOffset").add(kpi(r, "avPayable"))),
+                "approved = from advance + to your bank, nothing twice");
+        assertEquals(0, new BigDecimal("800").compareTo(kpi(r, "drClaimed")), "500 report + 300 late bill with the manager");
+        assertEquals(0, new BigDecimal("300").compareTo(kpi(r, "drNotApproved")));
+        assertEquals(0, new BigDecimal("500").compareTo(kpi(r, "drApproved")));
+        assertEquals(0, new BigDecimal("600").compareTo(kpi(r, "erCompanyCard")));
+        assertEquals(0, new BigDecimal("9900").compareTo(kpi(r, "erClaimed")), "4,500 of reports + 4,200 + 900 + 300; drafts not counted");
+        assertEquals(0, kpi(r, "erApproved").compareTo(kpi(r, "drApproved").add(kpi(r, "avApproved"))));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void stubCompanyCard(List<Object[]> card) {
+        TypedQuery<Object[]> cardQuery = mock(TypedQuery.class, RETURNS_SELF);
+        when(cardQuery.getResultList()).thenReturn(card);
+        when(em.createQuery(contains("employeePaymentMethod = :card"), eq(Object[].class))).thenReturn(cardQuery);
+    }
+
+    private static CashAdvance advance(String requested, String amount, String approved, String cash, String carriedIn,
+                                       String carriedOut, String status) {
+        return CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME).status(status)
+                .requestedAmount(new BigDecimal(requested)).amount(new BigDecimal(amount))
+                .approvedAmount(approved == null ? null : new BigDecimal(approved))
+                .disbursedAmount(cash == null ? null : new BigDecimal(cash))
+                .disbursedAt(cash == null ? null : LocalDateTime.now())
+                .carriedInAmount(carriedIn == null ? null : new BigDecimal(carriedIn))
+                .carriedOutAmount(carriedOut == null ? null : new BigDecimal(carriedOut))
+                .build();
+    }
+
+    /** The demo story (Priya, one quarter): every figure on the banner and the three ledgers, each counted once. */
+    @Test
+    void priyasQuarter_everyBannerAndLedgerFigure_matchesTheDemoExample() {
+        // Direct expenses
+        ExpenseReport d1 = report("D1", ReportStatus.APPROVED, PaymentRoutingStatus.PAYMENT_COMPLETED, "10000", "10000");
+        ExpenseReport d2 = report("D2", ReportStatus.APPROVED, PaymentRoutingStatus.APPROVED_FOR_PAYMENT, "5000", null);
+        ExpenseReport d3 = report("D3", ReportStatus.APPROVED, PaymentRoutingStatus.NONE, "2000", null);
+        ExpenseReport d4 = report("D4", ReportStatus.PENDING_APPROVAL, PaymentRoutingStatus.NONE, null, null);
+        // Cash advances: A1 7,000 of bills, 3,000 carried to A2; A2 5,000 cash + 3,000 carried in, 9,000 of bills
+        // (8,000 from the advance, 1,000 paid by AP); A3 not decided; A4 3,000 with Payroll; A5 1,000 deducted.
+        CashAdvance a1 = advance("10000", "10000", "10000", "10000", null, "3000", "CLOSED");
+        CashAdvance a2 = advance("6000", "8000", "8000", "5000", "3000", null, "CLOSED");
+        CashAdvance a3 = advance("4000", "4000", null, null, null, null, "PENDING_MANAGER_APPROVAL");
+        CashAdvance a4 = advance("5000", "5000", "5000", "5000", null, null, "SETTLEMENT_PENDING");
+        CashAdvance a5 = advance("2000", "2000", "2000", "2000", null, null, "CLOSED");
+        ExpenseReport r1 = report("A1-bills", ReportStatus.APPROVED, PaymentRoutingStatus.NONE, "0", null);
+        ExpenseReport r2 = report("A2-bills", ReportStatus.APPROVED, PaymentRoutingStatus.PAYMENT_COMPLETED, "1000", "1000");
+        ExpenseReport r4 = report("A4-bills", ReportStatus.APPROVED, PaymentRoutingStatus.NONE, "0", null);
+        ExpenseReport r5 = report("A5-bills", ReportStatus.APPROVED, PaymentRoutingStatus.NONE, "0", null);
+        r1.setCashAdvance(a1);
+        r2.setCashAdvance(a2);
+        r4.setCashAdvance(a4);
+        r5.setCashAdvance(a5);
+        List<ExpenseReport> reports = List.of(d1, d2, d3, d4, r1, r2, r4, r5);
+        String[] totals = {"10000", "5000", "2000", "3000", "7000", "9000", "2000", "1000"};
+        List<Object[]> lines = new java.util.ArrayList<>();
+        List<Object[]> gross = new java.util.ArrayList<>();
+        for (int i = 0; i < reports.size(); i++) {
+            lines.add(new Object[]{LocalDate.now(), new BigDecimal(totals[i]), "Travel"});
+            gross.add(new Object[]{reports.get(i).getReportId(), new BigDecimal(totals[i])});
+        }
+        stubData(reports, lines, gross);
+        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(a1, a2, a3, a4, a5));
+        when(balanceCalculator.partsFor(any())).thenReturn(Map.of(
+                a1.getAdvanceId(), parts("7000", "0", "3000", "0"),
+                a2.getAdvanceId(), parts("8000", "0", "0", "0"),
+                a4.getAdvanceId(), parts("2000", "0", "0", "3000"),
+                a5.getAdvanceId(), parts("1000", "1000", "0", "0")));
+
+        DashboardResponse r = service.employee();
+
+        // 1.2 Top banner
+        assertEquals(0, new BigDecimal("10000").compareTo(kpi(r, "drPaid")), "Direct: paid to your bank");
+        assertEquals(0, new BigDecimal("17000").compareTo(kpi(r, "drApproved")), "Direct: approved");
+        assertEquals(0, new BigDecimal("7000").compareTo(kpi(r, "drToSendAp").add(kpi(r, "drPendingAp"))), "Direct: on its way");
+        assertEquals(0, new BigDecimal("3000").compareTo(kpi(r, "caOutstanding")), "Cash advance: still to settle");
+        assertEquals(0, new BigDecimal("22000").compareTo(kpi(r, "caDisbursed")), "Cash advance: received");
+        assertEquals(0, new BigDecimal("19000").compareTo(kpi(r, "caUsedOnBills").add(kpi(r, "caReturned")).add(kpi(r, "caCarriedForward"))),
+                "Cash advance: used, returned or carried");
+        assertEquals(0, new BigDecimal("36000").compareTo(kpi(r, "erApproved")), "Total approved");
+        assertEquals(0, new BigDecimal("18000").compareTo(kpi(r, "erAdvanceOffset")), "Total: from advance");
+        assertEquals(0, new BigDecimal("18000").compareTo(kpi(r, "erPayable")), "Total: to your bank");
+        // 1.3 Direct expense ledger
+        assertEquals(0, new BigDecimal("20000").compareTo(kpi(r, "drClaimed")));
+        assertEquals(0, new BigDecimal("3000").compareTo(kpi(r, "drNotApproved")));
+        assertEquals(0, new BigDecimal("2000").compareTo(kpi(r, "drToSendAp")));
+        assertEquals(0, new BigDecimal("5000").compareTo(kpi(r, "drPendingAp")));
+        // 1.4 Cash advance ledger, check 1 and check 2
+        assertEquals(0, new BigDecimal("27000").compareTo(kpi(r, "caRequested")), "new cash only, never the carried-in 3,000");
+        assertEquals(0, new BigDecimal("4000").compareTo(kpi(r, "caAwaitingApproval")));
+        assertEquals(0, new BigDecimal("1000").compareTo(kpi(r, "caCut")));
+        assertEquals(0, new BigDecimal("22000").compareTo(kpi(r, "caApproved")));
+        assertEquals(0, new BigDecimal("18000").compareTo(kpi(r, "caUsedOnBills")));
+        assertEquals(0, new BigDecimal("1000").compareTo(kpi(r, "caReturned")));
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caCarriedForward")), "A1 -> A2 is the same money, counted once");
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caRecordGap")));
+        assertEquals(0, new BigDecimal("19000").compareTo(kpi(r, "avApproved")), "Bills against your advance: approved");
+        assertEquals(0, new BigDecimal("1000").compareTo(kpi(r, "avPayable")), "Extra, to your bank");
+        // 1.5 Total
+        assertEquals(0, kpi(r, "erApproved").compareTo(kpi(r, "drApproved").add(kpi(r, "avApproved"))), "36,000 = 17,000 + 19,000");
+        assertEquals(0, new BigDecimal("11000").compareTo(kpi(r, "erPaid")), "11,000 = 10,000 + 1,000");
+    }
+
+    @Test
+    void companyCardLines_areNeitherPaidFromAnAdvance_norOwedToTheEmployee() {
+        // A direct report: 10,750 of bills, 8,000 of them on the company card. Reimbursable leaves the card out: 2,750.
+        ExpenseReport direct = report("ER-CARD", ReportStatus.APPROVED, PaymentRoutingStatus.APPROVED_FOR_PAYMENT, "2750.00", null);
+        stubData(List.of(direct),
+                List.<Object[]>of(new Object[]{LocalDate.now(), new BigDecimal("8000.00"), "Travel",
+                                com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD},
+                        new Object[]{LocalDate.now(), new BigDecimal("2750.00"), "Travel",
+                                com.expense_management_service.enums.EmployeePaymentMethod.CASH}),
+                List.<Object[]>of(new Object[]{direct.getReportId(), new BigDecimal("10750.00")}));
+        stubCompanyCard(List.<Object[]>of(new Object[]{direct.getReportId(), new BigDecimal("8000.00")}));
+        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of());
+
+        DashboardResponse r = service.employee();
+
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "erAdvanceOffset")), "no advance: nothing is paid from one");
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "avApproved")), "the report stays a direct expense");
+        assertEquals(0, new BigDecimal("2750.00").compareTo(kpi(r, "drApproved")), "only what the employee paid");
+        assertEquals(0, new BigDecimal("2750.00").compareTo(kpi(r, "drPendingAp")));
+        assertEquals(0, new BigDecimal("2750.00").compareTo(kpi(r, "erClaimed")), "card lines are not the employee's claim");
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "erNotApproved")));
+        assertEquals(0, new BigDecimal("8000.00").compareTo(kpi(r, "erCompanyCard")));
+        assertEquals(0, kpi(r, "erApproved").compareTo(kpi(r, "erAdvanceOffset").add(kpi(r, "erPayable"))),
+                "total approved = from advance + to your bank");
     }
 
     @Test
@@ -130,6 +313,33 @@ class DashboardEmployeeFlowTest {
         assertEquals(0, new BigDecimal("6000.00").compareTo(kpi(r, "caSettled")), "used 4,500 + returned 1,000 + carried 500");
         assertEquals(0, new BigDecimal("3000.00").compareTo(kpi(r, "caOutstanding")));
         assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caRecordGap")), "received = settled + outstanding");
+    }
+
+    /**
+     * An approver approves the full amount or less, never more, so the approval steps only take away:
+     * Approved = Requested - Awaiting approval - Cut off. A request still with the approvers (or deferred) is awaiting.
+     */
+    @Test
+    void cashAdvanceApproval_reconciles_requestedLessAwaitingLessCut() {
+        CashAdvance reduced = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME)
+                .amount(new BigDecimal("5000.00")).requestedAmount(new BigDecimal("6000.00"))
+                .approvedAmount(new BigDecimal("5000.00")).status("APPROVED").build();
+        CashAdvance withManager = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME)
+                .amount(new BigDecimal("4000.00")).requestedAmount(new BigDecimal("4000.00")).status("SUBMITTED").build();
+        CashAdvance deferred = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME)
+                .amount(new BigDecimal("1500.00")).requestedAmount(new BigDecimal("1500.00")).status("DEFERRED").build();
+        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(reduced, withManager, deferred));
+        when(balanceCalculator.partsFor(any())).thenReturn(Map.of());
+        stubData(List.of(), List.of(), List.of());
+
+        DashboardResponse r = service.employee();
+
+        assertEquals(0, new BigDecimal("11500.00").compareTo(kpi(r, "caRequested")));
+        assertEquals(0, new BigDecimal("5500.00").compareTo(kpi(r, "caAwaitingApproval")), "submitted 4,000 + deferred 1,500");
+        assertEquals(0, new BigDecimal("1000.00").compareTo(kpi(r, "caCut")), "asked 6,000, approved 5,000");
+        assertEquals(0, new BigDecimal("5000.00").compareTo(kpi(r, "caApproved")));
+        assertEquals(0, kpi(r, "caRequested").subtract(kpi(r, "caAwaitingApproval")).subtract(kpi(r, "caCut"))
+                .compareTo(kpi(r, "caApproved")), "approved = requested - awaiting - cut");
     }
 
     /** Direct reports and reports against an advance are counted in separate flows, and the flows add up to the totals. */
@@ -276,37 +486,46 @@ class DashboardEmployeeFlowTest {
                 .build();
     }
 
+    private static CashAdvanceBalanceCalculator.Parts parts(String used, String repaid, String carriedOut, String owed) {
+        return new CashAdvanceBalanceCalculator.Parts(new BigDecimal(used), new BigDecimal(repaid), new BigDecimal(carriedOut), new BigDecimal(owed));
+    }
+
     @Test
-    void cashAdvanceLedger_countsCarriedInMoney_andFlagsCarryInWithNoSource() {
-        // The case behind "Off by INR 1,518.00": 550 carried out of one advance, but 1,518 carried into another.
-        CashAdvance pune = paidOut("4000", "4000", null, "550");    // 3,450 spent, 550 carried out, owes 0
-        CashAdvance onsite = paidOut("5000", "5000", null, null);   // 4,032 spent, owes 968
-        CashAdvance visit = paidOut("3518", "2000", "1518", null);  // 2,000 cash + 1,518 carried in, nothing spent
-        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(pune, onsite, visit));
-        when(balanceCalculator.rawOutstandingFor(any())).thenReturn(Map.of(
-                pune.getAdvanceId(), BigDecimal.ZERO, onsite.getAdvanceId(), new BigDecimal("968"), visit.getAdvanceId(), new BigDecimal("3518")));
+    void carryBetweenOwnPaidOutAdvances_isCountedOnce_soEverythingFitsInsideWhatWasReceived() {
+        // 1,500 carried from one paid-out advance into another, then spent there: it never left the employee.
+        CashAdvance jaipur = paidOut("7000", "7000", null, "1500");    // 5,500 spent, 1,500 carried out
+        CashAdvance next = paidOut("2500", "1000", "1500", null);      // 1,000 cash + 1,500 carried in, 2,500 spent
+        CashAdvance bengaluru = paidOut("5000", "5000", null, null);   // 4,032 spent, 968 owed
+        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(jaipur, next, bengaluru));
+        when(balanceCalculator.partsFor(any())).thenReturn(Map.of(
+                jaipur.getAdvanceId(), parts("5500", "0", "1500", "0"),
+                next.getAdvanceId(), parts("2500", "0", "0", "0"),
+                bengaluru.getAdvanceId(), parts("4032", "0", "0", "968")));
         stubData(List.of(), List.of(), List.of());
 
         DashboardResponse r = service.employee();
 
-        assertEquals(0, new BigDecimal("11000").compareTo(kpi(r, "caDisbursed")), "cash paid out");
-        assertEquals(0, new BigDecimal("1518").compareTo(kpi(r, "caCarriedIn")));
-        assertEquals(0, new BigDecimal("8032").compareTo(kpi(r, "caSettled")), "4,000 + 4,032 + 0");
-        assertEquals(0, new BigDecimal("4486").compareTo(kpi(r, "caOutstanding")));
-        assertEquals(0, kpi(r, "caDisbursed").add(kpi(r, "caCarriedIn")).compareTo(kpi(r, "caSettled").add(kpi(r, "caOutstanding"))),
-                "received + carried in = settled + outstanding");
-        assertEquals(0, new BigDecimal("968").compareTo(kpi(r, "caCarryUnmatched")), "1,518 carried in, only 550 carried out");
+        assertEquals(0, new BigDecimal("13000").compareTo(kpi(r, "caDisbursed")), "cash paid out");
+        assertEquals(0, new BigDecimal("12032").compareTo(kpi(r, "caUsedOnBills")));
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caCarriedForward")), "the 1,500 stayed with the employee");
+        assertEquals(0, new BigDecimal("968").compareTo(kpi(r, "caOutstanding")));
+        assertEquals(0, kpi(r, "caDisbursed").compareTo(kpi(r, "caSettled").add(kpi(r, "caOutstanding"))),
+                "received = used + returned + carried forward + still to settle");
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caRecordGap")));
     }
 
     @Test
-    void carryForward_withAMatchingSource_hasNothingUnmatched() {
-        CashAdvance source = paidOut("4000", "4000", null, "1518");
-        CashAdvance destination = paidOut("3518", "2000", "1518", null);
-        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(source, destination));
-        when(balanceCalculator.rawOutstandingFor(any())).thenReturn(Map.of(source.getAdvanceId(), BigDecimal.ZERO, destination.getAdvanceId(), new BigDecimal("3518")));
+    void balanceHeldForTheNextAdvance_isStillShownAsCarriedForward() {
+        // 535 carried out and held: no paid-out advance has taken it in yet.
+        CashAdvance visit = paidOut("3500", "3500", null, "535");
+        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(visit));
+        when(balanceCalculator.partsFor(any())).thenReturn(Map.of(visit.getAdvanceId(), parts("2965", "0", "535", "0")));
         stubData(List.of(), List.of(), List.of());
 
-        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(service.employee(), "caCarryUnmatched")));
+        DashboardResponse r = service.employee();
+
+        assertEquals(0, new BigDecimal("535").compareTo(kpi(r, "caCarriedForward")));
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caRecordGap")));
     }
 
     @Test

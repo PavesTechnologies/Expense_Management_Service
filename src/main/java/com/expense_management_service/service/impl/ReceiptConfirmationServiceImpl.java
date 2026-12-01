@@ -108,7 +108,7 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
                 request.categoryId(), expenseDate, merchantName, request.description(), amount, currencyId,
                 taxAmount, request.costCenterId(), request.projectId(), request.clientBillable(),
                 request.taxCodeId(), request.taxOverrideReason(), request.clientId(), request.allocationReason(),
-                request.employeePaymentMethod());
+                request.employeePaymentMethod(), request.corporateCardId());
 
         ExpenseLineItemResponse created = expenseLineItemService.create(receipt.getReport().getReportId(), lineItemRequest);
         markCreatedByOcr(created.lineItemId(), latestOcr.isPresent());

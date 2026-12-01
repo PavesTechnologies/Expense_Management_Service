@@ -94,6 +94,17 @@ public class InterimPolicyEvaluationGatewayImpl implements PolicyEvaluationGatew
                     + String.join("; ", missingPaymentMethod));
         }
 
+        // Corporate cards: a company-card line must say which card was used (lines saved before cards were tracked).
+        List<String> companyCardWithoutCard = report.getExpenseLineItems().stream()
+                .filter(line -> line.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
+                .filter(line -> line.getCorporateCard() == null)
+                .map(line -> lineLabel(line))
+                .toList();
+        if (!companyCardWithoutCard.isEmpty()) {
+            return new PolicyDecision(false, display, "Choose which company card you used on: "
+                    + String.join("; ", companyCardWithoutCard));
+        }
+
         // Stage 1 (S1-13): 'Other' needs a written explanation, which is the line description.
         List<String> otherWithoutExplanation = report.getExpenseLineItems().stream()
                 .filter(line -> line.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.OTHER)

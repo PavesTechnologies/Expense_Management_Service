@@ -474,7 +474,7 @@ class SupplementaryClaimServiceImplTest {
         SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
 
         assertEquals(SupplementaryExpenseClaim.PAYMENT_PENDING, response.status());
-        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class));
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), any(BigDecimal.class));
     }
 
     @Test
@@ -705,6 +705,7 @@ class SupplementaryClaimServiceImplTest {
     private SupplementaryExpenseClaim lateBill(ExpenseReport report, String amount) {
         SupplementaryExpenseClaim claim = claim(SupplementaryExpenseClaim.PENDING_FINANCE, report);
         claim.setTotalAmount(new BigDecimal(amount));
+        claim.getItems().get(0).setAmount(new BigDecimal(amount)); // the total is the sum of the bills
         actAsFinance();
         when(claimRepository.findByIdForUpdate(claim.getClaimId())).thenReturn(Optional.of(claim));
         when(claimRepository.save(any(SupplementaryExpenseClaim.class))).thenAnswer(i -> i.getArgument(0));
@@ -787,7 +788,38 @@ class SupplementaryClaimServiceImplTest {
         SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
 
         assertEquals(SupplementaryExpenseClaim.PAYMENT_PENDING, response.status());
-        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class));
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), any(BigDecimal.class));
+        verify(cashAdvanceAdjustmentRepository, never()).save(any());
+    }
+
+    @Test
+    void companyCardLateBills_areNeverPaidToTheEmployee_onlyTheBillsTheyPaid() {
+        Carried c = carriedForward("CLOSED", "0");
+        when(carryForwardRepository.findBySourceAdvance_AdvanceIdAndStatusIn(eq(c.destination().getAdvanceId()), anyCollection()))
+                .thenReturn(List.of());
+        SupplementaryExpenseClaim claim = lateBill(c.report(), "500");
+        SupplementaryClaimItem card = item();
+        card.setAmount(new BigDecimal("300"));
+        card.setEmployeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
+        claim.getItems().add(card);
+        claim.setTotalAmount(new BigDecimal("800"));
+
+        service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
+
+        // 800 of bills, 300 of them on the company card: AP pays the employee 500, never the card's 300.
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), eq(new BigDecimal("500")));
+    }
+
+    @Test
+    void lateBillPaidEntirelyWithTheCompanyCard_isSettledWithNothingPaid() {
+        Carried c = carriedForward("CLOSED", "0");
+        SupplementaryExpenseClaim claim = lateBill(c.report(), "400");
+        claim.getItems().get(0).setEmployeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
+
+        SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
+
+        assertEquals(SupplementaryExpenseClaim.SETTLED, response.status());
+        verify(paymentService, never()).requestPayment(any(SupplementaryExpenseClaim.class), any(BigDecimal.class));
         verify(cashAdvanceAdjustmentRepository, never()).save(any());
     }
 
@@ -817,7 +849,7 @@ class SupplementaryClaimServiceImplTest {
         SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
 
         assertEquals(SupplementaryExpenseClaim.PAYMENT_PENDING, response.status());
-        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class));
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), any(BigDecimal.class));
         verify(cashAdvanceAdjustmentRepository, never()).save(any());
         verify(cashAdvanceBalanceLedger, never()).applyBalance(any(), any(), any(), any(), any());
     }

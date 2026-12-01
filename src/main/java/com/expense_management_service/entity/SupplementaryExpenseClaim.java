@@ -113,4 +113,25 @@ public class SupplementaryExpenseClaim {
     @OneToMany(mappedBy = "claim", cascade = CascadeType.ALL, orphanRemoval = true)
     @Builder.Default
     private List<SupplementaryClaimItem> items = new ArrayList<>();
+
+    /**
+     * What the employee paid and is owed: the claim's bills less those paid with the company card. The company already
+     * paid a card bill to the merchant, so it is never set against an advance or paid to the employee as well.
+     */
+    public BigDecimal amountOwedToEmployee() {
+        return items == null ? BigDecimal.ZERO : items.stream()
+                .filter(i -> i.getEmployeePaymentMethod() != com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
+                .map(SupplementaryClaimItem::getAmount)
+                .filter(java.util.Objects::nonNull)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    /** The claim's company-card bills: paid by the company to the merchant. */
+    public BigDecimal companyCardAmount() {
+        return items == null ? BigDecimal.ZERO : items.stream()
+                .filter(i -> i.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
+                .map(SupplementaryClaimItem::getAmount)
+                .filter(java.util.Objects::nonNull)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
 }

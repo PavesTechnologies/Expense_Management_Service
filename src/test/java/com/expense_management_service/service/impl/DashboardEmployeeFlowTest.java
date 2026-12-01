@@ -315,31 +315,41 @@ class DashboardEmployeeFlowTest {
         assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caRecordGap")), "received = settled + outstanding");
     }
 
-    /**
-     * An approver approves the full amount or less, never more, so the approval steps only take away:
-     * Approved = Requested - Awaiting approval - Cut off. A request still with the approvers (or deferred) is awaiting.
-     */
+    /** Requested -> Approved adds up: pending requests, carried-in balances and reductions each have their own line. */
     @Test
-    void cashAdvanceApproval_reconciles_requestedLessAwaitingLessCut() {
+    void requestedToApproved_balances_with_pending_carriedIn_and_reduction() {
+        // Asked 10,000, approved 9,000: reduced by 1,000.
         CashAdvance reduced = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME)
-                .amount(new BigDecimal("5000.00")).requestedAmount(new BigDecimal("6000.00"))
-                .approvedAmount(new BigDecimal("5000.00")).status("APPROVED").build();
-        CashAdvance withManager = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME)
+                .amount(new BigDecimal("9000.00")).requestedAmount(new BigDecimal("10000.00"))
+                .approvedAmount(new BigDecimal("9000.00")).status("APPROVED").build();
+        // Asked 5,000 of new cash; 1,518 carried in on approval, so approved 6,518.
+        CashAdvance plusCarry = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME)
+                .requestType("ADVANCE_PLUS_CARRY_FORWARD")
+                .amount(new BigDecimal("6518.00")).requestedAmount(new BigDecimal("5000.00"))
+                .carriedInAmount(new BigDecimal("1518.00")).approvedAmount(new BigDecimal("6518.00")).status("APPROVED").build();
+        // Same, but an older record with no requested amount: falls back to the new cash, not the grown amount.
+        CashAdvance legacyPlusCarry = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME)
+                .requestType("ADVANCE_PLUS_CARRY_FORWARD").additionalAmountRequested(new BigDecimal("3000.00"))
+                .amount(new BigDecimal("3500.00")).carriedInAmount(new BigDecimal("500.00"))
+                .approvedAmount(new BigDecimal("3500.00")).status("APPROVED").build();
+        // Still with the manager.
+        CashAdvance pending = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME)
                 .amount(new BigDecimal("4000.00")).requestedAmount(new BigDecimal("4000.00")).status("SUBMITTED").build();
-        CashAdvance deferred = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME)
-                .amount(new BigDecimal("1500.00")).requestedAmount(new BigDecimal("1500.00")).status("DEFERRED").build();
-        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(reduced, withManager, deferred));
+        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(reduced, plusCarry, legacyPlusCarry, pending));
         when(balanceCalculator.partsFor(any())).thenReturn(Map.of());
         stubData(List.of(), List.of(), List.of());
 
         DashboardResponse r = service.employee();
 
-        assertEquals(0, new BigDecimal("11500.00").compareTo(kpi(r, "caRequested")));
-        assertEquals(0, new BigDecimal("5500.00").compareTo(kpi(r, "caAwaitingApproval")), "submitted 4,000 + deferred 1,500");
-        assertEquals(0, new BigDecimal("1000.00").compareTo(kpi(r, "caCut")), "asked 6,000, approved 5,000");
-        assertEquals(0, new BigDecimal("5000.00").compareTo(kpi(r, "caApproved")));
-        assertEquals(0, kpi(r, "caRequested").subtract(kpi(r, "caAwaitingApproval")).subtract(kpi(r, "caCut"))
-                .compareTo(kpi(r, "caApproved")), "approved = requested - awaiting - cut");
+        assertEquals(0, new BigDecimal("22000.00").compareTo(kpi(r, "caRequested")), "10,000 + 5,000 + 3,000 + 4,000");
+        assertEquals(0, new BigDecimal("4000.00").compareTo(kpi(r, "caAwaitingApproval")));
+        assertEquals(0, new BigDecimal("2018.00").compareTo(kpi(r, "caCarriedIn")), "1,518 + 500");
+        assertEquals(0, new BigDecimal("1000.00").compareTo(kpi(r, "caReducedOnApproval")));
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caIncreasedOnApproval")));
+        assertEquals(0, new BigDecimal("19018.00").compareTo(kpi(r, "caApproved")), "9,000 + 6,518 + 3,500");
+        BigDecimal rebuilt = kpi(r, "caRequested").subtract(kpi(r, "caAwaitingApproval")).add(kpi(r, "caCarriedIn"))
+                .subtract(kpi(r, "caReducedOnApproval")).add(kpi(r, "caIncreasedOnApproval"));
+        assertEquals(0, rebuilt.compareTo(kpi(r, "caApproved")), "approved = requested - awaiting + carried in - reduced + increased");
     }
 
     /** Direct reports and reports against an advance are counted in separate flows, and the flows add up to the totals. */
@@ -481,51 +491,59 @@ class DashboardEmployeeFlowTest {
         return CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(ME).status("IN_PROGRESS")
                 .amount(new BigDecimal(amount)).requestedAmount(new BigDecimal(cash)).approvedAmount(new BigDecimal(amount))
                 .disbursedAmount(new BigDecimal(cash)).disbursedAt(LocalDateTime.now())
+                .requestType(carriedIn == null ? null : com.expense_management_service.enums.CashAdvanceRequestType.ADVANCE_PLUS_CARRY_FORWARD.name())
                 .carriedInAmount(carriedIn == null ? null : new BigDecimal(carriedIn))
                 .carriedOutAmount(carriedOut == null ? null : new BigDecimal(carriedOut))
                 .build();
     }
 
-    private static CashAdvanceBalanceCalculator.Parts parts(String used, String repaid, String carriedOut, String owed) {
-        return new CashAdvanceBalanceCalculator.Parts(new BigDecimal(used), new BigDecimal(repaid), new BigDecimal(carriedOut), new BigDecimal(owed));
+    private static CashAdvanceBalanceCalculator.Parts parts(String used, String carriedOut, String outstanding) {
+        return new CashAdvanceBalanceCalculator.Parts(new BigDecimal(used), BigDecimal.ZERO, new BigDecimal(carriedOut), new BigDecimal(outstanding));
     }
 
     @Test
-    void carryBetweenOwnPaidOutAdvances_isCountedOnce_soEverythingFitsInsideWhatWasReceived() {
-        // 1,500 carried from one paid-out advance into another, then spent there: it never left the employee.
-        CashAdvance jaipur = paidOut("7000", "7000", null, "1500");    // 5,500 spent, 1,500 carried out
-        CashAdvance next = paidOut("2500", "1000", "1500", null);      // 1,000 cash + 1,500 carried in, 2,500 spent
-        CashAdvance bengaluru = paidOut("5000", "5000", null, null);   // 4,032 spent, 968 owed
-        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(jaipur, next, bengaluru));
+    void cashAdvanceLedger_countsCarriedInMoney_andFlagsCarryInWithNoSource() {
+        // The case behind "Off by INR 1,518.00": 550 carried out of one advance, but 1,518 carried into another.
+        CashAdvance pune = paidOut("4000", "4000", null, "550");    // 3,450 spent, 550 carried out, owes 0
+        CashAdvance onsite = paidOut("5000", "5000", null, null);   // 4,032 spent, owes 968
+        CashAdvance visit = paidOut("3518", "2000", "1518", null);  // 2,000 cash + 1,518 carried in, nothing spent
+        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(pune, onsite, visit));
         when(balanceCalculator.partsFor(any())).thenReturn(Map.of(
-                jaipur.getAdvanceId(), parts("5500", "0", "1500", "0"),
-                next.getAdvanceId(), parts("2500", "0", "0", "0"),
-                bengaluru.getAdvanceId(), parts("4032", "0", "0", "968")));
+                pune.getAdvanceId(), parts("3450", "550", "0"),
+                onsite.getAdvanceId(), parts("4032", "0", "968"),
+                visit.getAdvanceId(), parts("0", "0", "3518")));
         stubData(List.of(), List.of(), List.of());
 
         DashboardResponse r = service.employee();
 
-        assertEquals(0, new BigDecimal("13000").compareTo(kpi(r, "caDisbursed")), "cash paid out");
-        assertEquals(0, new BigDecimal("12032").compareTo(kpi(r, "caUsedOnBills")));
-        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caCarriedForward")), "the 1,500 stayed with the employee");
-        assertEquals(0, new BigDecimal("968").compareTo(kpi(r, "caOutstanding")));
-        assertEquals(0, kpi(r, "caDisbursed").compareTo(kpi(r, "caSettled").add(kpi(r, "caOutstanding"))),
-                "received = used + returned + carried forward + still to settle");
-        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caRecordGap")));
+        assertEquals(0, new BigDecimal("11000").compareTo(kpi(r, "caDisbursed")), "cash paid out");
+        assertEquals(0, new BigDecimal("1518").compareTo(kpi(r, "caCarriedIn")));
+        assertEquals(0, new BigDecimal("8032").compareTo(kpi(r, "caSettled")), "4,000 + 4,032 + 0");
+        assertEquals(0, new BigDecimal("4486").compareTo(kpi(r, "caOutstanding")));
+        assertEquals(0, kpi(r, "caDisbursed").add(kpi(r, "caCarriedIn")).compareTo(kpi(r, "caSettled").add(kpi(r, "caOutstanding"))),
+                "received + carried in = settled + outstanding");
+        assertEquals(0, new BigDecimal("968").compareTo(kpi(r, "caCarryUnmatched")), "1,518 carried in, only 550 carried out");
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caRecordGap")), "carried-in money is not a record mismatch");
     }
 
     @Test
-    void balanceHeldForTheNextAdvance_isStillShownAsCarriedForward() {
-        // 535 carried out and held: no paid-out advance has taken it in yet.
-        CashAdvance visit = paidOut("3500", "3500", null, "535");
-        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(visit));
-        when(balanceCalculator.partsFor(any())).thenReturn(Map.of(visit.getAdvanceId(), parts("2965", "0", "535", "0")));
+    void carryForward_withAMatchingSource_hasNothingUnmatched() {
+        CashAdvance source = paidOut("4000", "4000", null, "1518");
+        CashAdvance destination = paidOut("3518", "2000", "1518", null);
+        when(cashAdvanceRepository.findByEmployeeId(ME)).thenReturn(List.of(source, destination));
+        when(balanceCalculator.partsFor(any())).thenReturn(Map.of(
+                source.getAdvanceId(), parts("2482", "1518", "0"),
+                destination.getAdvanceId(), parts("0", "0", "3518")));
         stubData(List.of(), List.of(), List.of());
 
         DashboardResponse r = service.employee();
-
-        assertEquals(0, new BigDecimal("535").compareTo(kpi(r, "caCarriedForward")));
-        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caRecordGap")));
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caCarryUnmatched")));
+        // 6,000 cash received; 1,518 of it moved to the second advance, so it shows on both sides of the ledger.
+        assertEquals(0, new BigDecimal("1518").compareTo(kpi(r, "caCarriedInReceived")));
+        assertEquals(0, BigDecimal.ZERO.compareTo(kpi(r, "caRecordGap")), "a carry-forward is not a record mismatch");
+        assertEquals(0, kpi(r, "caDisbursed").compareTo(kpi(r, "caUsedOnBills").add(kpi(r, "caReturned"))
+                        .add(kpi(r, "caCarriedForward")).subtract(kpi(r, "caCarriedInReceived")).add(kpi(r, "caOutstanding"))),
+                "received = used + returned + carried forward - carried in + outstanding");
     }
 
     @Test

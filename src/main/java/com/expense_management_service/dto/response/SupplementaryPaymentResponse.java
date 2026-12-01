@@ -13,12 +13,26 @@ public record SupplementaryPaymentResponse(
         BigDecimal amount,
         String currencyCode,
         String status,
+        /** The Finance user whose approval created this payment request (not the employee who claimed). */
         String requestedBy,
+        /** When Finance approved the claim and sent it to AP. */
         LocalDateTime requestedAt,
         String paidBy,
         LocalDateTime paidAt,
         String bankReference,
         String paymentMethod,
-        LocalDate paymentDate
+        LocalDate paymentDate,
+        /** The settled report the missed expenses belong to. */
+        String reportNumber,
+        /** What the employee claimed in total; amount = claimTotal - advanceOffsetAmount. */
+        BigDecimal claimTotal,
+        /** Part of the claim set against the cash advance's carried-forward balance (zero when none). */
+        BigDecimal advanceOffsetAmount,
+        /** When the employee submitted the claim. */
+        LocalDateTime claimSubmittedAt,
+        /** Display names, so screens never show a raw id or email. Null when the person is not in the employee directory. */
+        String employeeName,
+        String requestedByName,
+        String paidByName
 ) {
 }

@@ -61,4 +61,10 @@ public interface SupplementaryClaimService {
     List<SupplementaryClaimResponse> financeQueue();
 
     SupplementaryClaimResponse financeReview(UUID claimId, Decision decision, String comment);
+
+    /** Claims the caller approved (or rejected) as manager, newest decision first, with their current status. */
+    List<SupplementaryClaimResponse> managerDecided(Decision outcome);
+
+    /** Claims the caller approved (or rejected) as Finance, newest decision first, with their current status. */
+    List<SupplementaryClaimResponse> financeDecided(Decision outcome);
 }

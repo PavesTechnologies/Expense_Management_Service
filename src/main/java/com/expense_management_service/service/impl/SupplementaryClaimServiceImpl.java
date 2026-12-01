@@ -29,6 +29,7 @@ import com.expense_management_service.repository.CashAdvanceRecoveryCaseReposito
 import com.expense_management_service.repository.EmployeeCacheRepository;
 import com.expense_management_service.repository.ExpenseCategoryRepository;
 import com.expense_management_service.repository.ExpenseReportRepository;
+import com.expense_management_service.repository.ReceiptOcrRepository;
 import com.expense_management_service.repository.ReceiptRepository;
 import com.expense_management_service.repository.SalaryDeductionRequestRepository;
 import com.expense_management_service.repository.SupplementaryClaimHistoryRepository;
@@ -44,6 +45,7 @@ import com.expense_management_service.service.SupplementaryPaymentService;
 import com.expense_management_service.service.SupplementaryReceiptService;
 import com.expense_management_service.dto.response.SupplementaryReceiptResponse;
 import com.expense_management_service.entity.Receipt;
+import com.expense_management_service.entity.ReceiptOcr;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
@@ -129,6 +131,7 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
     private final NotificationService notificationService;
     private final CurrentUserService currentUserService;
     private final ReceiptRepository receiptRepository;
+    private final ReceiptOcrRepository receiptOcrRepository;
     private final SupplementaryPaymentService paymentService;
     private final SupplementaryReceiptService receiptService;
     private final CashAdvanceAdjustmentRepository cashAdvanceAdjustmentRepository;
@@ -475,6 +478,7 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
         if (receipt.getSupplementaryClaimItem() != null) {
             throw new BusinessRuleViolationException("This receipt is already attached to an expense.");
         }
+        validateReceiptDate(claim.getOriginal(), receiptId);
         addItemTo(claim, claim.getOriginal(), request);
         recalculateTotal(claim);
         SupplementaryExpenseClaim saved = claimRepository.save(claim);
@@ -541,6 +545,30 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
      * The expense date must fall inside the original report's period, which is the union of its trip dates and its
      * reporting period. Nothing is checked against a submission deadline: none exists for supplementary claims.
      */
+    /**
+     * A receipt dated outside the original report's dates can't be claimed: the date the scan read off the bill is
+     * checked, not only the date typed on the expense, so a bill from another trip can't be added under an in-range
+     * date. A receipt with no date read (scan failed or still running) is left to the expense date check.
+     */
+    private void validateReceiptDate(ExpenseReport report, UUID receiptId) {
+        if (receiptOcrRepository == null) {
+            return;
+        }
+        LocalDate receiptDate = receiptOcrRepository.findFirstByReceipt_ReceiptIdOrderByProcessedAtDesc(receiptId)
+                .map(ReceiptOcr::getReceiptDate)
+                .orElse(null);
+        if (receiptDate == null) {
+            return;
+        }
+        LocalDate lower = earliest(report.getTripStartDate(), report.getReportingPeriodStart());
+        LocalDate upper = latest(report.getTripEndDate(), report.getReportingPeriodEnd());
+        if (lower != null && upper != null && (receiptDate.isBefore(lower) || receiptDate.isAfter(upper))) {
+            throw new BusinessRuleViolationException("This receipt is dated " + receiptDate
+                    + ", outside the original report period (" + lower + " to " + upper
+                    + "). It can't be added to this claim.");
+        }
+    }
+
     private void validateItemDate(ExpenseReport report, LocalDate expenseDate) {
         if (expenseDate == null) {
             throw new BusinessRuleViolationException("Enter the date of the expense.");
@@ -702,6 +730,34 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
                 SupplementaryExpenseClaim.PAYMENT_PENDING, SupplementaryExpenseClaim.FINANCE_REJECTED);
     }
 
+    // ---------------------------------------------------------------- Reviewer history
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<SupplementaryClaimResponse> managerDecided(Decision outcome) {
+        return decidedBy(requireEmployeeId(), "MANAGER", outcome);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<SupplementaryClaimResponse> financeDecided(Decision outcome) {
+        requireFinanceRole();
+        return decidedBy(currentUserService.getActorId(), "FINANCE", outcome);
+    }
+
+    /** One row per claim the actor decided in this role, from the append-only history (newest decision first). */
+    private List<SupplementaryClaimResponse> decidedBy(String actor, String role, Decision outcome) {
+        String action = switch (outcome) {
+            case APPROVE -> "APPROVED";
+            case REJECT -> "REJECTED";
+            default -> throw new BusinessRuleViolationException("Only approved or rejected claims can be listed.");
+        };
+        Map<UUID, SupplementaryExpenseClaim> claims = new java.util.LinkedHashMap<>();
+        historyRepository.findByActorIdAndActorRoleAndActionInOrderByCreatedAtDesc(actor, role, Set.of(action))
+                .forEach(h -> claims.putIfAbsent(h.getClaim().getClaimId(), h.getClaim()));
+        return claims.values().stream().map(c -> toResponse(c, false)).toList();
+    }
+
     /**
      * Applies an approve, reject or clarify decision. A clarification records the stage it came from, so the employee's
      * resubmission returns to that same stage.
@@ -776,10 +832,14 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
     @Transactional(readOnly = true)
     public SupplementaryClaimResponse get(UUID claimId) {
         SupplementaryExpenseClaim claim = findClaim(claimId);
+        // Finance reviews every claim, and some Finance accounts' tokens carry no employee id (the Finance queue and
+        // decisions do not need one), so Finance is checked before an employee id is required.
+        if (isFinanceRole()) {
+            return toResponse(claim, true);
+        }
         String actor = requireEmployeeId();
         boolean isOwner = actor.equals(claim.getEmployeeId()) || actor.equals(claim.getCreatedBy());
-        boolean isReviewer = actor.equals(managerOf(claim.getEmployeeId()))
-                || isFinanceRole();
+        boolean isReviewer = actor.equals(managerOf(claim.getEmployeeId()));
         if (!isOwner && !isReviewer) {
             throw new AccessDeniedException("You do not have access to this supplementary claim.");
         }

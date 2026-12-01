@@ -43,8 +43,21 @@ public record ReceiptConfirmRequest(
          * How the employee paid for the new line. Without it the line is saved with no payment method, and the report
          * cannot be submitted. Ignored when the receipt is linked to an existing line.
          */
-        com.expense_management_service.enums.EmployeePaymentMethod employeePaymentMethod
+        com.expense_management_service.enums.EmployeePaymentMethod employeePaymentMethod,
+        /** See {@code ExpenseLineItemRequest.corporateCardId}. Ignored when the receipt is linked to an existing line. */
+        UUID corporateCardId
 ) {
+    /** The shape before the corporate card was added. */
+    public ReceiptConfirmRequest(UUID lineItemId, UUID categoryId, LocalDate expenseDate, String merchantName,
+                                 String description, BigDecimal amount, UUID currencyId, BigDecimal taxAmount,
+                                 UUID costCenterId, UUID projectId, Boolean clientBillable, UUID taxCodeId,
+                                 String taxOverrideReason, UUID clientId, String allocationReason,
+                                 com.expense_management_service.enums.EmployeePaymentMethod employeePaymentMethod) {
+        this(lineItemId, categoryId, expenseDate, merchantName, description, amount, currencyId, taxAmount,
+                costCenterId, projectId, clientBillable, taxCodeId, taxOverrideReason, clientId, allocationReason,
+                employeePaymentMethod, null);
+    }
+
     public ReceiptConfirmRequest(UUID lineItemId, UUID categoryId, LocalDate expenseDate, String merchantName,
                                  String description, BigDecimal amount, UUID currencyId, BigDecimal taxAmount,
                                  UUID costCenterId, UUID projectId, Boolean clientBillable, UUID taxCodeId,

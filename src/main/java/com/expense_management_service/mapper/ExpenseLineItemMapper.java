@@ -81,7 +81,9 @@ public class ExpenseLineItemMapper {
                 policyWarnings,
                 toTaxResponse(entity),
                 entity.getAllocationReason(),
-                entity.getEmployeePaymentMethod()
+                entity.getEmployeePaymentMethod(),
+                entity.getCorporateCard() != null ? entity.getCorporateCard().getCardId() : null,
+                entity.getCorporateCard() != null ? entity.getCorporateCard().displayLabel() : null
         );
     }
 

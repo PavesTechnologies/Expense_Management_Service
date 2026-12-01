@@ -98,6 +98,13 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
     @Value("${exchange.rate.base-currency}")
     private String baseCurrencyCode;
 
+    /**
+     * Corporate card rules for COMPANY_CARD lines. Optional so unit tests that build this service by hand keep working;
+     * always present in the application.
+     */
+    @Autowired(required = false)
+    private com.expense_management_service.service.CorporateCardService corporateCardService;
+
     /** The business clock: real time in the business zone, or the development override. Tests replace it. */
     @Autowired
     private Clock clock = Clock.systemDefaultZone();
@@ -132,6 +139,7 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         entity.setCategory(category);
         entity.setLineStatus(STATUS_ACTIVE);
         applyRelations(entity, request);
+        applyCorporateCard(entity, report, request, null);
         applyCurrencyConversion(entity);
         applyTaxSnapshot(entity, request, null);
 
@@ -162,9 +170,11 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         var previousTax = taxSnapshotService.describe(entity);
         boolean keepFinanceTax = keepsFinanceAdjustedTax(entity, request, category);
         BigDecimal financeTaxAmount = entity.getTaxAmount();
+        UUID previousCardId = entity.getCorporateCard() != null ? entity.getCorporateCard().getCardId() : null;
         expenseLineItemMapper.updateEntity(entity, request);
         entity.setCategory(category);
         applyRelations(entity, request);
+        applyCorporateCard(entity, report, request, previousCardId);
         applyCurrencyConversion(entity);
         if (keepFinanceTax) {
             // Finance corrected this line's tax and the employee changed nothing it depends on:
@@ -294,6 +304,18 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
 
     private LocalDate businessToday() {
         return LocalDate.now(clock);
+    }
+
+    /**
+     * A COMPANY_CARD line must name a card the report owner held on the expense date; any other payment method carries
+     * no card. Checked against the report owner, so an Admin editing the line is held to the same rule.
+     */
+    private void applyCorporateCard(ExpenseLineItem entity, ExpenseReport report, ExpenseLineItemRequest request, UUID previousCardId) {
+        if (corporateCardService == null) {
+            return;
+        }
+        entity.setCorporateCard(corporateCardService.resolveCardForLine(report.getEmployeeId(),
+                request.employeePaymentMethod(), request.corporateCardId(), request.expenseDate(), previousCardId));
     }
 
     private void applyRelations(ExpenseLineItem entity, ExpenseLineItemRequest request) {

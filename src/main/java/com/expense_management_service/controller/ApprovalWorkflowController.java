@@ -97,8 +97,12 @@ public class ApprovalWorkflowController {
     }
 
     @PostMapping("/{reportId}/bulk-approve")
-    public ApiResponse<ExpenseReportResponse> bulkApprove(@PathVariable UUID reportId) {
-        return ApiResponse.success("Report bulk-approved", approvalWorkflowService.bulkApprove(reportId, currentUserService.getEmployeeId()));
+    public ApiResponse<ExpenseReportResponse> bulkApprove(@PathVariable UUID reportId,
+                                                         @RequestBody(required = false) java.util.Map<String, String> body) {
+        // Optional {"justification": "..."}: needed only when lines have policy violations, which it authorizes.
+        String justification = body == null ? null : body.get("justification");
+        return ApiResponse.success("Report bulk-approved",
+                approvalWorkflowService.bulkApprove(reportId, currentUserService.getEmployeeId(), justification));
     }
 
     @GetMapping("/my-queue")

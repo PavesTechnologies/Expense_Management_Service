@@ -113,4 +113,16 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
             @Param("startDate") LocalDate startDate,
             @Param("endDate") LocalDate endDate,
             Pageable pageable);
+
+    /** True once any line names the card: such a card is closed, never deleted. */
+    boolean existsByCorporateCard_CardId(UUID cardId);
+
+    /**
+     * Latest expense date among the employee's lines charged to the card on or after {@code from}. Used so a card is
+     * never returned earlier than an expense the holder already recorded on it. Null when there are none.
+     */
+    @Query("select max(l.expenseDate) from ExpenseLineItem l where l.corporateCard.cardId = :cardId "
+            + "and l.report.employeeId = :employeeId and l.expenseDate >= :from")
+    LocalDate findLatestCardExpenseDate(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                        @Param("from") LocalDate from);
 }

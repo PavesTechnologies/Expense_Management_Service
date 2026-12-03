@@ -160,6 +160,10 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private FinanceVerificationService financeVerificationService;
+    /** Authorizes policy exceptions when an approver approves every line at once (see bulkApprove). */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private com.expense_management_service.service.PolicyViolationService policyViolationService;
 
     private final ApprovalFlowResolutionService approvalFlowResolutionService;
     private final ApproverSourceResolver approverSourceResolver;
@@ -711,9 +715,29 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
     @Override
     public ExpenseReportResponse bulkApprove(UUID reportId, String actingEmployeeId) {
+        return bulkApprove(reportId, actingEmployeeId, null);
+    }
+
+    /**
+     * Approves every line at once. Lines with policy violations the approver has not yet authorized need one
+     * justification: it is recorded as the approver's exception on each of those violations (audited, the same as
+     * "Authorize Exception" line by line), and then everything is approved. Without it, the request is refused.
+     */
+    @Override
+    public ExpenseReportResponse bulkApprove(UUID reportId, String actingEmployeeId, String justification) {
         assertNotOwnReport(findReport(reportId), actingEmployeeId);
-        if (!policyViolationRepository.findByLineItem_Report_ReportId(reportId).isEmpty()) {
-            throw new IllegalArgumentException("Report " + reportId + " has policy violations and is not eligible for bulk approval");
+        List<com.expense_management_service.entity.PolicyViolation> open = policyViolationRepository.findByLineItem_Report_ReportId(reportId)
+                .stream().filter(v -> v.getApproverJustifiedAt() == null).toList();
+        if (!open.isEmpty()) {
+            if (justification == null || justification.isBlank() || policyViolationService == null) {
+                throw new IllegalArgumentException("Report " + reportId + " has " + open.size() + " policy violation"
+                        + (open.size() == 1 ? "" : "s") + ". Give a justification to authorize "
+                        + (open.size() == 1 ? "it" : "them") + " and approve every line.");
+            }
+            for (com.expense_management_service.entity.PolicyViolation v : open) {
+                policyViolationService.approveException(reportId, v.getLineItem().getLineItemId(), v.getViolationId(), actingEmployeeId,
+                        new com.expense_management_service.dto.request.ApproverExceptionRequest(justification.trim()));
+            }
         }
 
         int cycle = currentSubmissionCycle(reportId);
@@ -735,7 +759,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
         var pendingReviews = approvalLineItemReviewRepository
                 .findByLevelInstance_InstanceIdAndStatus(activeInstance.getInstanceId(), LineItemReviewStatus.PENDING);
-        if (pendingReviews.stream().anyMatch(r -> !policyViolationRepository.findByLineItem_LineItemId(r.getLineItem().getLineItemId()).isEmpty())) {
+        if (pendingReviews.stream().anyMatch(r -> policyViolationRepository.findByLineItem_LineItemId(r.getLineItem().getLineItemId()).stream()
+                .anyMatch(v -> v.getApproverJustifiedAt() == null))) {
             throw new IllegalArgumentException("Report " + reportId + " has flagged line items and is not eligible for bulk approval");
         }
 

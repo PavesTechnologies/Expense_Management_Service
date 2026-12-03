@@ -35,7 +35,16 @@ public record ApPaymentQueueItemResponse(
         String paymentReference,
         String paymentMethod,
         LocalDate paymentDate,
-        BigDecimal paidAmount
+        BigDecimal paidAmount,
+        /**
+         * Why the amount to pay differs from what was claimed (base currency):
+         * claimed − company card − cash advance − written off − other = reimbursableAmount.
+         */
+        BigDecimal companyCardAmount,
+        Integer companyCardLineCount,
+        BigDecimal advanceOffsetAmount,
+        BigDecimal writtenOffAmount,
+        BigDecimal otherDeductionAmount
 ) {
     public ApPaymentQueueItemResponse(UUID reportId, String reportNumber, String employeeId, String title,
                                       BigDecimal totalAmount, String currencyCode, UUID costCenterId, String costCenterName,
@@ -45,6 +54,6 @@ public record ApPaymentQueueItemResponse(
                                       BigDecimal reimbursableAmount) {
         this(reportId, reportNumber, employeeId, title, totalAmount, currencyCode, costCenterId, costCenterName, approvedAt,
                 reportStatus, paymentRoutingStatus, invoiceHandoffStatus, paymentCompletedAt, paymentCompletedBy, grossAmount,
-                taxAmount, recoverableTaxAmount, reimbursableAmount, null, null, null, null);
+                taxAmount, recoverableTaxAmount, reimbursableAmount, null, null, null, null, null, null, null, null, null);
     }
 }

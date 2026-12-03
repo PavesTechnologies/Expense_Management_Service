@@ -1,0 +1,72 @@
+package com.expense_management_service.service;
+
+import com.expense_management_service.dto.request.CorporateCardAssignRequest;
+import com.expense_management_service.dto.request.CorporateCardRequest;
+import com.expense_management_service.dto.request.CorporateCardStatusRequest;
+import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
+import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
+import com.expense_management_service.dto.response.CorporateCardResponse;
+import com.expense_management_service.dto.response.EmployeeCorporateCardResponse;
+import com.expense_management_service.entity.CorporateCard;
+import com.expense_management_service.enums.EmployeePaymentMethod;
+
+import java.time.LocalDate;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Corporate cards: Admin/Finance register cards and hand them to employees; employees pick the card they used on a
+ * company-card expense line. See the rules on each method of {@code CorporateCardServiceImpl}.
+ */
+public interface CorporateCardService {
+
+    // ---- Admin / Finance ----
+
+    CorporateCardResponse create(CorporateCardRequest request);
+
+    CorporateCardResponse update(UUID cardId, CorporateCardRequest request);
+
+    CorporateCardResponse getById(UUID cardId);
+
+    List<CorporateCardResponse> getAll();
+
+    /** Only a card that was never assigned or used can be deleted; otherwise it must be closed. */
+    void delete(UUID cardId);
+
+    CorporateCardResponse changeStatus(UUID cardId, CorporateCardStatusRequest request);
+
+    CorporateCardAssignmentResponse assign(UUID cardId, CorporateCardAssignRequest request);
+
+    CorporateCardAssignmentResponse unassign(UUID cardId, CorporateCardUnassignRequest request);
+
+    List<CorporateCardAssignmentResponse> history(UUID cardId);
+
+    // ---- Employee / Manager ----
+
+    /**
+     * The cards an employee holds or held. With {@code reportId}, the report owner's cards (the caller must own the
+     * report or be Admin); otherwise the caller's. With {@code onDate}, each row says whether it can be chosen on an
+     * expense of that date.
+     */
+    List<EmployeeCorporateCardResponse> myCards(UUID reportId, LocalDate onDate);
+
+    /** Cards currently held by the calling manager's direct reports. */
+    List<CorporateCardResponse> teamCards();
+
+    // ---- Expense lines ----
+
+    /**
+     * Works out the card to store on an expense line and enforces the line rules:
+     * <ul>
+     *   <li>Payment method other than COMPANY_CARD: no card (null is returned, whatever was sent).</li>
+     *   <li>COMPANY_CARD with no card given: the card is picked automatically when the owner held exactly one on the
+     *       expense date; otherwise the save is refused with what to do.</li>
+     *   <li>The owner must have held the card on the expense date.</li>
+     *   <li>A BLOCKED or CLOSED card cannot be newly chosen; a line that already carries it may keep it.</li>
+     * </ul>
+     *
+     * @param previousCardId the card the line carried before this save (null for a new line)
+     */
+    CorporateCard resolveCardForLine(String ownerEmployeeId, EmployeePaymentMethod method, UUID requestedCardId,
+                                     LocalDate expenseDate, UUID previousCardId);
+}

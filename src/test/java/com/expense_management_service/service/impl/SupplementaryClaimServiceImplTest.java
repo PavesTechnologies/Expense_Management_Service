@@ -474,7 +474,7 @@ class SupplementaryClaimServiceImplTest {
         SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
 
         assertEquals(SupplementaryExpenseClaim.PAYMENT_PENDING, response.status());
-        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class));
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), any(BigDecimal.class));
     }
 
     @Test
@@ -705,6 +705,7 @@ class SupplementaryClaimServiceImplTest {
     private SupplementaryExpenseClaim lateBill(ExpenseReport report, String amount) {
         SupplementaryExpenseClaim claim = claim(SupplementaryExpenseClaim.PENDING_FINANCE, report);
         claim.setTotalAmount(new BigDecimal(amount));
+        claim.getItems().get(0).setAmount(new BigDecimal(amount)); // the total is the sum of the bills
         actAsFinance();
         when(claimRepository.findByIdForUpdate(claim.getClaimId())).thenReturn(Optional.of(claim));
         when(claimRepository.save(any(SupplementaryExpenseClaim.class))).thenAnswer(i -> i.getArgument(0));
@@ -747,6 +748,37 @@ class SupplementaryClaimServiceImplTest {
     }
 
     @Test
+    void setOffIsCappedAtTheCarriedAmount_evenWhenTheNextAdvanceHoldsMore_restIsPaidByAp() {
+        // 1,500 carried in, but Advance 2 holds 3,500 (2,000 of its own cash for its own trip).
+        Carried c = carriedForward("IN_PROGRESS", "3500");
+        SupplementaryExpenseClaim claim = lateBill(c.report(), "2000");
+
+        SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
+
+        assertEquals(SupplementaryExpenseClaim.PAYMENT_PENDING, response.status());
+        assertEquals(0, new BigDecimal("1500").compareTo(response.advanceOffsetAmount()));
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), eq(new BigDecimal("500")));
+        // Advance 2 keeps its own 2,000: 3,500 held less the 1,500 carried amount.
+        verify(cashAdvanceBalanceLedger).applyBalance(eq(c.destination()), eq(new BigDecimal("2000")), eq("SUPPLEMENTARY_CLAIM_OFFSET"), any(), any());
+    }
+
+    @Test
+    void anEarlierClaimFromTheSameAdvanceUsesUpPartOfTheCarriedAmount() {
+        Carried c = carriedForward("IN_PROGRESS", "2500");
+        SupplementaryExpenseClaim earlier = claim(SupplementaryExpenseClaim.SETTLED, c.report());
+        earlier.setSettledAdvanceId(c.destination().getAdvanceId());
+        earlier.setAdvanceOffsetAmount(new BigDecimal("1000"));
+        when(claimRepository.findBySettledAdvanceId(c.destination().getAdvanceId())).thenReturn(List.of(earlier));
+        SupplementaryExpenseClaim claim = lateBill(c.report(), "800");
+
+        SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
+
+        // 1,500 carried − 1,000 already used = 500 set against the advance; 300 paid by AP.
+        assertEquals(0, new BigDecimal("500").compareTo(response.advanceOffsetAmount()));
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), eq(new BigDecimal("300")));
+    }
+
+    @Test
     void lateBillWhenTheNextAdvanceIsClosed_isPaidInFullByAp() {
         Carried c = carriedForward("CLOSED", "0");
         when(carryForwardRepository.findBySourceAdvance_AdvanceIdAndStatusIn(eq(c.destination().getAdvanceId()), anyCollection()))
@@ -756,7 +788,38 @@ class SupplementaryClaimServiceImplTest {
         SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
 
         assertEquals(SupplementaryExpenseClaim.PAYMENT_PENDING, response.status());
-        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class));
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), any(BigDecimal.class));
+        verify(cashAdvanceAdjustmentRepository, never()).save(any());
+    }
+
+    @Test
+    void companyCardLateBills_areNeverPaidToTheEmployee_onlyTheBillsTheyPaid() {
+        Carried c = carriedForward("CLOSED", "0");
+        when(carryForwardRepository.findBySourceAdvance_AdvanceIdAndStatusIn(eq(c.destination().getAdvanceId()), anyCollection()))
+                .thenReturn(List.of());
+        SupplementaryExpenseClaim claim = lateBill(c.report(), "500");
+        SupplementaryClaimItem card = item();
+        card.setAmount(new BigDecimal("300"));
+        card.setEmployeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
+        claim.getItems().add(card);
+        claim.setTotalAmount(new BigDecimal("800"));
+
+        service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
+
+        // 800 of bills, 300 of them on the company card: AP pays the employee 500, never the card's 300.
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), eq(new BigDecimal("500")));
+    }
+
+    @Test
+    void lateBillPaidEntirelyWithTheCompanyCard_isSettledWithNothingPaid() {
+        Carried c = carriedForward("CLOSED", "0");
+        SupplementaryExpenseClaim claim = lateBill(c.report(), "400");
+        claim.getItems().get(0).setEmployeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
+
+        SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
+
+        assertEquals(SupplementaryExpenseClaim.SETTLED, response.status());
+        verify(paymentService, never()).requestPayment(any(SupplementaryExpenseClaim.class), any(BigDecimal.class));
         verify(cashAdvanceAdjustmentRepository, never()).save(any());
     }
 
@@ -786,7 +849,7 @@ class SupplementaryClaimServiceImplTest {
         SupplementaryClaimResponse response = service.financeReview(claim.getClaimId(), Decision.APPROVE, null);
 
         assertEquals(SupplementaryExpenseClaim.PAYMENT_PENDING, response.status());
-        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class));
+        verify(paymentService).requestPayment(any(SupplementaryExpenseClaim.class), any(BigDecimal.class));
         verify(cashAdvanceAdjustmentRepository, never()).save(any());
         verify(cashAdvanceBalanceLedger, never()).applyBalance(any(), any(), any(), any(), any());
     }

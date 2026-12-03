@@ -1,0 +1,26 @@
+package com.expense_management_service.dto.response;
+
+import java.time.LocalDate;
+import java.util.UUID;
+
+/**
+ * A card as the employee sees it: one row per period they held it. {@code selectable} says whether it can be chosen
+ * on an expense dated {@code onDate} (the employee held it that day and the card is ACTIVE); false when no date was
+ * asked for.
+ */
+public record EmployeeCorporateCardResponse(
+        UUID cardId,
+        UUID assignmentId,
+        String nickname,
+        String maskedNumber,
+        String network,
+        String issuingBank,
+        String cardType,
+        String cardStatus,
+        String displayLabel,
+        LocalDate assignedFrom,
+        LocalDate assignedTo,
+        boolean current,
+        boolean selectable
+) {
+}

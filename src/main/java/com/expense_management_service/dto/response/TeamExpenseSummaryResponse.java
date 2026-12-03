@@ -11,9 +11,9 @@ import java.util.List;
  *
  * @param inProgressAmount with approvers/Finance, or sent back to the employee for correction
  * @param approvedAmount   approved and not yet paid
- * @param reimbursedAmount cash actually paid out
- * @param settledAmount    part of paid-out reports not paid in cash (e.g. offset by a cash advance), so that
- *                         in-progress + approved + reimbursed + settled always equals claimed
+ * @param reimbursedAmount     settled reports at their claimed total, so the three stages add up to {@code claimedAmount}
+ * @param paidAmount           the part of {@code reimbursedAmount} AP paid in cash
+ * @param advanceCoveredAmount the part of {@code reimbursedAmount} covered by cash advances already given
  */
 public record TeamExpenseSummaryResponse(
         String baseCurrencyCode,
@@ -23,7 +23,8 @@ public record TeamExpenseSummaryResponse(
         BigDecimal inProgressAmount,
         BigDecimal approvedAmount,
         BigDecimal reimbursedAmount,
-        BigDecimal settledAmount,
+        BigDecimal paidAmount,
+        BigDecimal advanceCoveredAmount,
         List<Member> members
 ) {
 
@@ -39,7 +40,8 @@ public record TeamExpenseSummaryResponse(
             BigDecimal inProgressAmount,
             BigDecimal approvedAmount,
             BigDecimal reimbursedAmount,
-            BigDecimal settledAmount,
+            BigDecimal paidAmount,
+            BigDecimal advanceCoveredAmount,
             LocalDateTime lastSubmittedAt
     ) {
     }

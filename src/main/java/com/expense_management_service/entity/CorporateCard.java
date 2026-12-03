@@ -1,0 +1,107 @@
+package com.expense_management_service.entity;
+
+import com.expense_management_service.enums.CardNetwork;
+import com.expense_management_service.enums.CorporateCardStatus;
+import com.expense_management_service.enums.CorporateCardType;
+import jakarta.persistence.*;
+import lombok.*;
+import org.hibernate.annotations.CreationTimestamp;
+import org.hibernate.annotations.UpdateTimestamp;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.UUID;
+
+/**
+ * A company-paid card that Admin/Finance registers and assigns to employees. Spend on it is never reimbursed to the
+ * employee (see {@code EmployeePaymentMethod.COMPANY_CARD}).
+ * <p>
+ * Only the last four digits are stored. The full card number, CVV and expiry are never stored, accepted or shown
+ * (keeps EMS out of PCI-DSS scope).
+ */
+@Entity
+@Table(name = "corporate_card", uniqueConstraints = {
+        @UniqueConstraint(name = "uk_corporate_card_nickname", columnNames = "nickname")
+})
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
+@Builder
+@EqualsAndHashCode(onlyExplicitlyIncluded = true)
+@ToString
+public class CorporateCard {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.UUID)
+    @Column(name = "card_id", updatable = false, nullable = false)
+    @EqualsAndHashCode.Include
+    private UUID cardId;
+
+    /** Short unique name people recognise the card by, e.g. "Travel Pool Card 2". */
+    @Column(name = "nickname", length = 100, nullable = false)
+    private String nickname;
+
+    /** Last four digits of the card number: the only part of the number ever stored. */
+    @Column(name = "last_four", length = 4, nullable = false)
+    private String lastFour;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "network", length = 20, nullable = false)
+    private CardNetwork network;
+
+    @Column(name = "issuing_bank", length = 100, nullable = false)
+    private String issuingBank;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "card_type", length = 20, nullable = false)
+    private CorporateCardType cardType;
+
+    /** The corporate card liability account that card spend is posted against. */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "gl_account_id", nullable = false)
+    @ToString.Exclude
+    private GlAccount glAccount;
+
+    /** Billing currency of the card. Optional. */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "currency_id")
+    @ToString.Exclude
+    private Currency currency;
+
+    @Column(name = "credit_limit", precision = 19, scale = 4)
+    private BigDecimal creditLimit;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "status", length = 20, nullable = false)
+    @Builder.Default
+    private CorporateCardStatus status = CorporateCardStatus.ACTIVE;
+
+    /** Why the card was last blocked, reactivated or closed; null while its status has never changed. */
+    @Column(name = "status_reason", length = 500)
+    private String statusReason;
+
+    @Column(name = "notes", length = 500)
+    private String notes;
+
+    @Column(name = "created_by", length = 255)
+    private String createdBy;
+
+    @CreationTimestamp
+    @Column(name = "created_at", updatable = false)
+    private LocalDateTime createdAt;
+
+    @UpdateTimestamp
+    @Column(name = "updated_at")
+    private LocalDateTime updatedAt;
+
+    /** "•••• 4321" - the masked number every screen shows. */
+    public String maskedNumber() {
+        return "•••• " + lastFour;
+    }
+
+    /** "HDFC Bank VISA •••• 4321 (Travel Pool Card 2)" - the one label every screen shows for this card. */
+    public String displayLabel() {
+        return issuingBank + " " + network + " " + maskedNumber() + " (" + nickname + ")";
+    }
+}

@@ -593,6 +593,25 @@ class CashAdvanceCarryForwardServiceTest {
     }
 
     @Test
+    void setOff_readsTheHeldBalanceAfterLocking_soMoneyAlreadyTakenIsNeverMovedTwice() {
+        // The list query returned an out-of-date copy saying 800 is held; another approval has since taken 600 of it.
+        CashAdvance staleCopy = CashAdvance.builder().advanceId(sourceId).employeeId(EMPLOYEE).currency(inr)
+                .amount(new BigDecimal("1000.00")).outstandingBalance(new BigDecimal("200.00")).status("DISBURSED")
+                .carryForwardReadyAmount(new BigDecimal("800.00")).build();
+        source.setOutstandingBalance(new BigDecimal("200.00"));
+        source.setCarryForwardReadyAmount(new BigDecimal("200.00")); // the locked, current row
+        when(cashAdvanceRepository.findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(EMPLOYEE))
+                .thenReturn(List.of(staleCopy));
+        destination.setRecommendedTreatment("SET_OFF");
+
+        service.applyReadyForDestination(destination);
+
+        assertThat(destination.getCarriedInAmount()).isEqualByComparingTo("200.00");
+        assertThat(source.getCarryForwardReadyAmount()).isNull();
+        verify(carryForwardRepository).save(argThat(cf -> cf.getAmount().compareTo(new BigDecimal("200.00")) == 0));
+    }
+
+    @Test
     void aRequestThatIsNotASetOff_leavesTheHeldMoneyWhereItIs() {
         holdOnSource("800.00");
 

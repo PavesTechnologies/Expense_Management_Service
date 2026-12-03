@@ -89,20 +89,22 @@ class TeamExpenseServiceImplTest {
     }
 
     @Test
-    void summary_reportsTheNonCashPartOfPaidReports_soBucketsAddUpToClaimed() {
-        when(employeeCacheRepository.findByManagerEmployeeId(MANAGER)).thenReturn(List.of(member("5100002", "Asha", "Rao")));
-        ExpenseReport paid = report("5100002", ReportStatus.APPROVED, "2840");
-        paid.setPaymentRoutingStatus(PaymentRoutingStatus.PAYMENT_COMPLETED);
-        paid.setReimbursableAmount(new BigDecimal("840"));
-        when(expenseReportRepository.findByEmployeeIdInAndReportStatusNot(any(), eq(ReportStatus.DRAFT)))
-                .thenReturn(List.of(paid, report("5100002", ReportStatus.PENDING_APPROVAL, "100")));
+    void summary_reimbursedCountsTheClaimedTotal_andSplitsAdvanceFromCash() {
+        when(employeeCacheRepository.findByManagerEmployeeId(MANAGER)).thenReturn(List.of(member("5100021", "Nia", "K")));
+        ExpenseReport offset = report("5100021", ReportStatus.APPROVED, "2089.50");
+        offset.setPaymentRoutingStatus(PaymentRoutingStatus.PAYMENT_COMPLETED);
+        offset.setReimbursableAmount(new BigDecimal("89.50"));
+        offset.setPaidAmount(new BigDecimal("89.50"));
+        when(expenseReportRepository.findByEmployeeIdInAndReportStatusNot(any(), eq(ReportStatus.DRAFT))).thenReturn(List.of(
+                offset, report("5100021", ReportStatus.APPROVED, "500")));
 
         var summary = service.getSummary();
 
-        assertThat(summary.reimbursedAmount()).isEqualByComparingTo("840");
-        assertThat(summary.settledAmount()).isEqualByComparingTo("2000");
-        assertThat(summary.inProgressAmount().add(summary.approvedAmount()).add(summary.reimbursedAmount())
-                .add(summary.settledAmount())).isEqualByComparingTo(summary.claimedAmount());
+        assertThat(summary.reimbursedAmount()).isEqualByComparingTo("2089.50");
+        assertThat(summary.paidAmount()).isEqualByComparingTo("89.50");
+        assertThat(summary.advanceCoveredAmount()).isEqualByComparingTo("2000");
+        assertThat(summary.inProgressAmount().add(summary.approvedAmount()).add(summary.reimbursedAmount()))
+                .isEqualByComparingTo(summary.claimedAmount());
     }
 
     @Test

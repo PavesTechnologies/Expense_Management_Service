@@ -21,6 +21,11 @@ public record EmployeeCorporateCardResponse(
         LocalDate assignedFrom,
         LocalDate assignedTo,
         boolean current,
-        boolean selectable
+        boolean selectable,
+        /** The trip the card was given for; null when none was named. */
+        CorporateCardTripResponse trip,
+        LocalDate expectedReturnDate,
+        /** Why the card cannot be chosen on the asked date/report; null when it can (or nothing was asked). */
+        String unavailableReason
 ) {
 }

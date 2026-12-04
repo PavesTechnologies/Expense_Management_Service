@@ -125,4 +125,15 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
             + "and l.report.employeeId = :employeeId and l.expenseDate >= :from")
     LocalDate findLatestCardExpenseDate(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
                                         @Param("from") LocalDate from);
+
+    /**
+     * Where a card was charged while one employee held it: per report, the number of lines, the total (base amount,
+     * else line amount) and the first and last expense date, for lines dated {@code from}..{@code to} (inclusive).
+     * Each row: [reportId (UUID), lineCount (Long), amount (BigDecimal), firstDate (LocalDate), lastDate (LocalDate)].
+     */
+    @Query("select l.report.reportId, count(l), sum(coalesce(l.baseAmount, l.amount)), min(l.expenseDate), max(l.expenseDate) "
+            + "from ExpenseLineItem l where l.corporateCard.cardId = :cardId and l.report.employeeId = :employeeId "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to group by l.report.reportId")
+    List<Object[]> summarizeCardUsage(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                      @Param("from") LocalDate from, @Param("to") LocalDate to);
 }

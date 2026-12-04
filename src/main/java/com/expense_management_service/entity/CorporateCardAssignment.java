@@ -70,6 +70,23 @@ public class CorporateCardAssignment {
     @Column(name = "unassign_reason", length = 500)
     private String unassignReason;
 
+    /** The expense report (trip) the card was given for; null when not linked to a report. */
+    @Column(name = "trip_report_id")
+    private UUID tripReportId;
+
+    /** The cash advance (trip) the card was given for; null when not linked to an advance. */
+    @Column(name = "trip_cash_advance_id")
+    private UUID tripCashAdvanceId;
+
+    /** The day the card should be back with Finance, usually the trip end. Null when not given. */
+    @Column(name = "expected_return_date")
+    private LocalDate expectedReturnDate;
+
+    /** True when the assignment names a trip, so the card may only be charged on that trip's report. */
+    public boolean hasTrip() {
+        return tripReportId != null || tripCashAdvanceId != null;
+    }
+
     public boolean isCurrent() {
         return assignedTo == null;
     }

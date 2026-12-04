@@ -314,7 +314,7 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         if (corporateCardService == null) {
             return;
         }
-        entity.setCorporateCard(corporateCardService.resolveCardForLine(report.getEmployeeId(),
+        entity.setCorporateCard(corporateCardService.resolveCardForLine(report, report.getEmployeeId(),
                 request.employeePaymentMethod(), request.corporateCardId(), request.expenseDate(), previousCardId));
     }
 

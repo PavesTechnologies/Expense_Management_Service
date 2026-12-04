@@ -32,6 +32,14 @@ public record CorporateCardResponse(
         LocalDateTime createdAt,
         LocalDateTime updatedAt
 ) {
-    public record Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom) {
+    /**
+     * The current holder. {@code trip} is the trip the card was given for (null when none was named);
+     * {@code overdue} is true once the expected return date has passed.
+     */
+    public record Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom,
+                         CorporateCardTripResponse trip, LocalDate expectedReturnDate, boolean overdue) {
+        public Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom) {
+            this(assignmentId, employeeId, employeeName, assignedFrom, null, null, false);
+        }
     }
 }

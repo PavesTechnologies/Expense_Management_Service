@@ -7,6 +7,8 @@ import com.expense_management_service.dto.request.CorporateCardAssignRequest;
 import com.expense_management_service.dto.request.CorporateCardRequest;
 import com.expense_management_service.dto.request.CorporateCardStatusRequest;
 import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
+import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.EmployeeCache;
@@ -17,6 +19,7 @@ import com.expense_management_service.enums.CorporateCardType;
 import com.expense_management_service.enums.EmployeePaymentMethod;
 import com.expense_management_service.mapper.CorporateCardMapper;
 import com.expense_management_service.repository.AuditLogRepository;
+import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.repository.CorporateCardAssignmentRepository;
 import com.expense_management_service.repository.CorporateCardRepository;
 import com.expense_management_service.repository.CurrencyRepository;
@@ -36,6 +39,7 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -65,6 +69,7 @@ class CorporateCardServiceImplTest {
     @Mock private EmployeeCacheRepository employeeCacheRepository;
     @Mock private ExpenseLineItemRepository expenseLineItemRepository;
     @Mock private ExpenseReportRepository expenseReportRepository;
+    @Mock private CashAdvanceRepository cashAdvanceRepository;
     @Mock private AuditLogRepository auditLogRepository;
     @Mock private CurrentUserService currentUserService;
 
@@ -75,7 +80,7 @@ class CorporateCardServiceImplTest {
     @BeforeEach
     void setUp() {
         service = new CorporateCardServiceImpl(cardRepository, assignmentRepository, glAccountRepository, currencyRepository,
-                employeeCacheRepository, expenseLineItemRepository, expenseReportRepository, auditLogRepository,
+                employeeCacheRepository, expenseLineItemRepository, expenseReportRepository, cashAdvanceRepository, auditLogRepository,
                 currentUserService, new CorporateCardMapper());
         ReflectionTestUtils.setField(service, "clock",
                 Clock.fixed(TODAY.atStartOfDay(ZoneId.of("Asia/Kolkata")).toInstant(), ZoneId.of("Asia/Kolkata")));
@@ -313,5 +318,189 @@ class CorporateCardServiceImplTest {
         verify(auditLogRepository).save(captor.capture());
         assertThat(captor.getValue().getAction()).isEqualTo("CORPORATE_CARD_ASSIGNED");
         assertThat(captor.getValue().getPerformedBy()).isEqualTo("9000001");
+    }
+
+    // ---------------------------------------------------------------- trips
+
+    private com.expense_management_service.entity.ExpenseReport report(String number, String owner) {
+        var r = com.expense_management_service.entity.ExpenseReport.builder().reportId(UUID.randomUUID()).reportNumber(number)
+                .employeeId(owner).title("Client visit Pune").reportStatus(com.expense_management_service.enums.ReportStatus.DRAFT)
+                .tripStartDate(TODAY).tripEndDate(TODAY.plusDays(4)).build();
+        when(expenseReportRepository.findById(r.getReportId())).thenReturn(Optional.of(r));
+        when(expenseReportRepository.findAllById(any())).thenReturn(List.of(r));
+        return r;
+    }
+
+    @Test
+    void assign_withTrip_defaultsReturnDateToTripEnd() {
+        var trip = report("ER-101", EMP);
+        var res = service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, null));
+        assertThat(res.trip().reference()).isEqualTo("ER-101");
+        assertThat(res.expectedReturnDate()).isEqualTo(TODAY.plusDays(4));
+    }
+
+    @Test
+    void assign_refusesTripOfAnotherEmployee() {
+        var trip = report("ER-102", "OTHER");
+        assertThatThrownBy(() -> service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, null)))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("does not belong to Ravi Kumar");
+    }
+
+    @Test
+    void assign_refusesBothTripKinds() {
+        assertThatThrownBy(() -> service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, UUID.randomUUID(), UUID.randomUUID(), null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not both");
+    }
+
+    @Test
+    void assign_refusesReturnDateBeforeHandover() {
+        assertThatThrownBy(() -> service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, null, null, TODAY.minusDays(1))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("expected return date");
+    }
+
+    @Test
+    void line_cardGivenForTrip_onlyOnThatTripsReport() {
+        var trip = report("ER-103", EMP);
+        var other = com.expense_management_service.entity.ExpenseReport.builder().reportId(UUID.randomUUID())
+                .reportNumber("ER-999").employeeId(EMP).build();
+        var a = held(TODAY.minusDays(1), null);
+        a.setTripReportId(trip.getReportId());
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(a));
+
+        assertThat(service.resolveCardForLine(trip, EMP, EmployeePaymentMethod.COMPANY_CARD, card.getCardId(), TODAY, null))
+                .isSameAs(card);
+        assertThatThrownBy(() -> service.resolveCardForLine(other, EMP, EmployeePaymentMethod.COMPANY_CARD, card.getCardId(), TODAY, null))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("ER-103");
+        assertThatThrownBy(() -> service.resolveCardForLine(other, EMP, EmployeePaymentMethod.COMPANY_CARD, null, TODAY, null))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("only be charged on that trip");
+        // A line already saved with the card keeps it.
+        assertThat(service.resolveCardForLine(other, EMP, EmployeePaymentMethod.COMPANY_CARD, card.getCardId(), TODAY, card.getCardId()))
+                .isSameAs(card);
+    }
+
+    @Test
+    void line_cardGivenForAdvance_allowedOnReportRaisedAgainstIt() {
+        var advance = com.expense_management_service.entity.CashAdvance.builder().advanceId(UUID.randomUUID())
+                .advanceNumber("CA-7").employeeId(EMP).status("DISBURSED").build();
+        var linked = com.expense_management_service.entity.ExpenseReport.builder().reportId(UUID.randomUUID())
+                .employeeId(EMP).cashAdvance(advance).build();
+        var a = held(TODAY.minusDays(1), null);
+        a.setTripCashAdvanceId(advance.getAdvanceId());
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(a));
+
+        assertThat(service.resolveCardForLine(linked, EMP, EmployeePaymentMethod.COMPANY_CARD, null, TODAY, null)).isSameAs(card);
+    }
+
+    @Test
+    void myCards_explainsWhyACardForAnotherTripCannotBeChosen() {
+        var trip = report("ER-104", EMP);
+        var other = com.expense_management_service.entity.ExpenseReport.builder().reportId(UUID.randomUUID())
+                .reportNumber("ER-998").employeeId(EMP).build();
+        when(expenseReportRepository.findById(other.getReportId())).thenReturn(Optional.of(other));
+        when(currentUserService.getCurrentUser()).thenReturn(new CurrentUser(UUID.randomUUID(), 1L, EMP,
+                "ravi@example.com", "Ravi", List.of("GENERAL"), List.of()));
+        var a = held(TODAY.minusDays(1), null);
+        a.setTripReportId(trip.getReportId());
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(a));
+
+        assertThat(service.myCards(other.getReportId(), TODAY)).singleElement().satisfies(c -> {
+            assertThat(c.selectable()).isFalse();
+            assertThat(c.unavailableReason()).contains("ER-104");
+            assertThat(c.trip().reference()).isEqualTo("ER-104");
+        });
+    }
+
+    @Test
+    void history_showsTripOverdueAndWhereTheCardWasUsed() {
+        var trip = report("ER-105", EMP);
+        var a = held(TODAY.minusDays(10), null);
+        a.setTripReportId(trip.getReportId());
+        a.setExpectedReturnDate(TODAY.minusDays(2));
+        when(assignmentRepository.findByCard_CardIdOrderByAssignedFromDescAssignedAtDesc(card.getCardId())).thenReturn(List.of(a));
+        when(expenseLineItemRepository.summarizeCardUsage(eq(card.getCardId()), eq(EMP), eq(TODAY.minusDays(10)), any()))
+                .thenReturn(List.<Object[]>of(new Object[]{trip.getReportId(), 3L, new BigDecimal("4500.00"), TODAY.minusDays(9), TODAY.minusDays(3)}));
+
+        assertThat(service.history(card.getCardId())).singleElement().satisfies(h -> {
+            assertThat(h.trip().reference()).isEqualTo("ER-105");
+            assertThat(h.overdue()).isTrue();
+            assertThat(h.usage()).singleElement().satisfies(u -> {
+                assertThat(u.reportNumber()).isEqualTo("ER-105");
+                assertThat(u.lineCount()).isEqualTo(3L);
+                assertThat(u.amount()).isEqualByComparingTo("4500");
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- link a held card to a trip
+
+    private CashAdvance openAdvance() {
+        CashAdvance advance = new CashAdvance();
+        advance.setAdvanceId(UUID.randomUUID());
+        advance.setAdvanceNumber("CA-12");
+        advance.setEmployeeId(EMP);
+        advance.setStatus("APPROVED");
+        advance.setExpectedTripStartDate(LocalDate.of(2026, 12, 10));
+        advance.setExpectedTripEndDate(LocalDate.of(2026, 12, 14));
+        when(cashAdvanceRepository.findById(advance.getAdvanceId())).thenReturn(Optional.of(advance));
+        return advance;
+    }
+
+    @Test
+    void linkTrip_setsAdvanceAndDueDateWithoutReturningCard() {
+        CorporateCardAssignment current = held(LocalDate.of(2026, 12, 8), null);
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(current));
+        CashAdvance advance = openAdvance();
+
+        service.linkTrip(card.getCardId(), null, advance.getAdvanceId());
+
+        assertThat(current.getTripCashAdvanceId()).isEqualTo(advance.getAdvanceId());
+        assertThat(current.getExpectedReturnDate()).isEqualTo(LocalDate.of(2026, 12, 14));
+        assertThat(current.isCurrent()).isTrue();
+        verify(auditLogRepository).save(any());
+    }
+
+    @Test
+    void linkTrip_refusedWhenCardAlreadyChargedOnAnotherReport() {
+        CorporateCardAssignment current = held(LocalDate.of(2026, 12, 8), null);
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(current));
+        CashAdvance advance = openAdvance();
+        ExpenseReport other = new ExpenseReport();
+        other.setReportId(UUID.randomUUID());
+        other.setReportNumber("ER-77");
+        when(expenseLineItemRepository.summarizeCardUsage(eq(card.getCardId()), eq(EMP), any(), any()))
+                .thenReturn(List.<Object[]>of(new Object[]{other.getReportId(), 1L, new BigDecimal("900"),
+                        LocalDate.of(2026, 12, 9), LocalDate.of(2026, 12, 9)}));
+        when(expenseReportRepository.findAllById(any())).thenReturn(List.of(other));
+
+        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, advance.getAdvanceId()))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("ER-77");
+        assertThat(current.getTripCashAdvanceId()).isNull();
+    }
+
+    @Test
+    void linkTrip_refusedWhenCardNotHeld() {
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.empty());
+        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, UUID.randomUUID()))
+                .isInstanceOf(BusinessRuleViolationException.class);
+    }
+
+    @Test
+    void linkTrip_withNoTripRemovesTheLink() {
+        CorporateCardAssignment current = held(LocalDate.of(2026, 12, 8), null);
+        current.setTripCashAdvanceId(UUID.randomUUID());
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(current));
+
+        service.linkTrip(card.getCardId(), null, null);
+
+        assertThat(current.hasTrip()).isFalse();
     }
 }

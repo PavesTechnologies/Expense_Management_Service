@@ -1,0 +1,342 @@
+package com.expense_management_service.service.impl;
+
+import com.expense_management_service.common.exception.BusinessRuleViolationException;
+import com.expense_management_service.dto.request.CorporateCardPlannedTripRequest;
+import com.expense_management_service.dto.request.CorporateCardTripRequest;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import com.expense_management_service.entity.AuditLog;
+import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.CorporateCard;
+import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.entity.EmployeeCache;
+import com.expense_management_service.entity.ExpenseReport;
+import com.expense_management_service.enums.CardNetwork;
+import com.expense_management_service.enums.CorporateCardStatus;
+import com.expense_management_service.enums.CorporateCardType;
+import com.expense_management_service.enums.ReportStatus;
+import com.expense_management_service.repository.AuditLogRepository;
+import com.expense_management_service.repository.CashAdvanceRepository;
+import com.expense_management_service.repository.CorporateCardAssignmentRepository;
+import com.expense_management_service.repository.EmployeeCacheRepository;
+import com.expense_management_service.repository.ExpenseReportRepository;
+import com.expense_management_service.security.CurrentUserService;
+import com.expense_management_service.service.NotificationDraft;
+import com.expense_management_service.service.NotificationService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.junit.jupiter.MockitoSettings;
+import org.mockito.quality.Strictness;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.time.Clock;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+@MockitoSettings(strictness = Strictness.LENIENT)
+class CorporateCardTripRequestServiceImplTest {
+
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+    private static final LocalDateTime NOW = LocalDateTime.of(2026, 12, 3, 10, 0);
+    private static final String EMP = "5100014";
+
+    @Mock private ExpenseReportRepository expenseReportRepository;
+    @Mock private CashAdvanceRepository cashAdvanceRepository;
+    @Mock private CorporateCardAssignmentRepository assignmentRepository;
+    @Mock private EmployeeCacheRepository employeeCacheRepository;
+    @Mock private AuditLogRepository auditLogRepository;
+    @Mock private CurrentUserService currentUserService;
+    @Mock private NotificationService notificationService;
+
+    private CorporateCardTripRequestServiceImpl service;
+    private ExpenseReport report;
+
+    @BeforeEach
+    void setUp() {
+        service = new CorporateCardTripRequestServiceImpl(expenseReportRepository, cashAdvanceRepository, assignmentRepository,
+                employeeCacheRepository, auditLogRepository, currentUserService, notificationService);
+        ReflectionTestUtils.setField(service, "clock", Clock.fixed(NOW.atZone(IST).toInstant(), IST));
+
+        report = new ExpenseReport();
+        report.setReportId(UUID.randomUUID());
+        report.setReportNumber("ER-101");
+        report.setTitle("Client visit Pune");
+        report.setEmployeeId(EMP);
+        report.setReportStatus(ReportStatus.DRAFT);
+        report.setTripStartDate(LocalDate.of(2026, 12, 5));
+        report.setTripEndDate(LocalDate.of(2026, 12, 9));
+
+        when(currentUserService.getEmployeeId()).thenReturn(EMP);
+        when(currentUserService.getActorId()).thenReturn(EMP);
+        when(expenseReportRepository.findById(report.getReportId())).thenReturn(Optional.of(report));
+        when(employeeCacheRepository.findByEmployeeId(EMP)).thenReturn(Optional.of(
+                EmployeeCache.builder().employeeId(EMP).firstName("Ravi").lastName("Kumar").employmentStatus("Active").build()));
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of());
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), any())).thenReturn(List.of());
+        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(Page.empty());
+    }
+
+    private CorporateCardPlannedTripRequest planned(LocalDate start, LocalDate end) {
+        return new CorporateCardPlannedTripRequest(start, end, " Client visit, Pune ", "Hotel needs a card");
+    }
+
+    // ---------------------------------------------------------------- upcoming trip (no report / advance yet)
+
+    @Test
+    void planned_storesDetailsAndNotifiesWithRequestLink() throws Exception {
+        var result = service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12)));
+
+        assertThat(result.purpose()).isEqualTo("Client visit, Pune");
+        assertThat(result.assignedCard()).isNull();
+        ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
+        verify(auditLogRepository).save(audit.capture());
+        assertThat(audit.getValue().getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION_PLANNED);
+        assertThat(audit.getValue().getEntityId()).isEqualTo(result.requestId());
+        assertThat(audit.getValue().getNewValue()).contains(EMP, "2026-12-10", "2026-12-12", "Client visit, Pune");
+
+        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
+        verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), draft.capture());
+        assertThat(draft.getValue().link()).endsWith("cardRequestId=" + result.requestId());
+        assertThat(draft.getValue().message()).contains("Ravi Kumar", "10 Dec 2026", "Hotel needs a card");
+    }
+
+    @Test
+    void planned_refusedOnceTripHasEnded() {
+        assertThatThrownBy(() -> service.requestPlanned(planned(LocalDate.of(2026, 11, 20), LocalDate.of(2026, 11, 25))))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("already ended");
+        verify(notificationService, never()).notifyRole(any(), any());
+    }
+
+    @Test
+    void planned_refusedWhenEndBeforeStart() {
+        assertThatThrownBy(() -> service.requestPlanned(planned(LocalDate.of(2026, 12, 12), LocalDate.of(2026, 12, 10))))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void planned_refusedWhenAlreadyHoldingCardWithoutTrip() {
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(null, null)));
+        assertThatThrownBy(() -> service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12))))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("already hold");
+    }
+
+    @Test
+    void planned_sameDatesWithin24HoursRefused() {
+        AuditLog earlier = AuditLog.builder().entityId(UUID.randomUUID()).action(CorporateCardTripRequestServiceImpl.ACTION_PLANNED)
+                .newValue("{\"employeeId\":\"" + EMP + "\",\"startDate\":\"2026-12-10\",\"endDate\":\"2026-12-12\",\"purpose\":\"x\"}")
+                .performedAt(NOW.minusHours(2)).build();
+        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new PageImpl<>(List.of(earlier)));
+        assertThatThrownBy(() -> service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12))))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("reminder");
+    }
+
+    @Test
+    void plannedRequest_showsCardAssignedAfterIt() {
+        UUID id = UUID.randomUUID();
+        AuditLog row = AuditLog.builder().entityId(id).action(CorporateCardTripRequestServiceImpl.ACTION_PLANNED)
+                .newValue("{\"employeeId\":\"" + EMP + "\",\"startDate\":\"2026-12-10\",\"endDate\":\"2026-12-12\",\"purpose\":\"Pune\"}")
+                .reason("note").performedAt(NOW.minusHours(5)).build();
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(CorporateCardTripRequestServiceImpl.ENTITY, id))
+                .thenReturn(List.of(row));
+        CorporateCardAssignment assigned = held(null, null);
+        assigned.setAssignedFrom(LocalDate.of(2026, 12, 10));
+        assigned.setAssignedAt(NOW.minusHours(1));
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(assigned));
+
+        var result = service.plannedRequest(id);
+        assertThat(result.employeeName()).isEqualTo("Ravi Kumar");
+        assertThat(result.note()).isEqualTo("note");
+        assertThat(result.assignedCard()).contains("4321");
+    }
+
+    private static AuditLog plannedRow(String start, String end, LocalDateTime at) {
+        return AuditLog.builder().entityId(UUID.randomUUID()).action(CorporateCardTripRequestServiceImpl.ACTION_PLANNED)
+                .newValue("{\"employeeId\":\"" + EMP + "\",\"startDate\":\"" + start + "\",\"endDate\":\"" + end + "\",\"purpose\":\"Pune\"}")
+                .performedAt(at).build();
+    }
+
+    @Test
+    void pending_listsWaitingRequests_skipsEndedAndServed() {
+        AuditLog waiting = plannedRow("2026-12-10", "2026-12-12", NOW.minusHours(2));
+        AuditLog ended = plannedRow("2026-11-20", "2026-11-22", NOW.minusDays(20));
+        AuditLog advanceRequest = AuditLog.builder().entityId(UUID.randomUUID()).action(CorporateCardTripRequestServiceImpl.ACTION)
+                .reason("for hotel").performedAt(NOW.minusHours(1)).build();
+        CashAdvance advance = new CashAdvance();
+        advance.setAdvanceId(advanceRequest.getEntityId());
+        advance.setAdvanceNumber("CA-12");
+        advance.setEmployeeId(EMP);
+        advance.setStatus("APPROVED");
+        advance.setExpectedTripEndDate(LocalDate.of(2026, 12, 20));
+        when(cashAdvanceRepository.findById(advance.getAdvanceId())).thenReturn(Optional.of(advance));
+        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new PageImpl<>(List.of(advanceRequest, waiting, ended)));
+
+        var pending = service.pendingRequests();
+        assertThat(pending).extracting(r -> r.kind()).containsExactly("UPCOMING_TRIP", "CASH_ADVANCE");
+        assertThat(pending.get(1).title()).startsWith("CA-12");
+        assertThat(pending.get(1).note()).isEqualTo("for hotel");
+
+        // Finance assigns a card for the advance after the request: it drops off the list.
+        CorporateCardAssignment linked = held(null, advance.getAdvanceId());
+        linked.setAssignedAt(NOW);
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(linked));
+        assertThat(service.pendingRequests()).extracting(r -> r.kind()).containsExactly("UPCOMING_TRIP");
+    }
+
+    @Test
+    void requestableAdvances_onlyOwnOpenNotEnded() {
+        CashAdvance open = new CashAdvance();
+        open.setAdvanceId(UUID.randomUUID());
+        open.setAdvanceNumber("CA-12");
+        open.setEmployeeId(EMP);
+        open.setStatus("APPROVED");
+        open.setExpectedTripEndDate(LocalDate.of(2026, 12, 20));
+        CashAdvance ended = new CashAdvance();
+        ended.setAdvanceId(UUID.randomUUID());
+        ended.setStatus("DISBURSED");
+        ended.setExpectedTripEndDate(LocalDate.of(2026, 11, 30));
+        CashAdvance settled = new CashAdvance();
+        settled.setAdvanceId(UUID.randomUUID());
+        settled.setStatus("SETTLED");
+        settled.setExpectedTripEndDate(LocalDate.of(2026, 12, 20));
+        when(cashAdvanceRepository.findByEmployeeId(EMP)).thenReturn(List.of(open, ended, settled));
+
+        assertThat(service.myRequestableAdvances()).extracting(t -> t.reference()).containsExactly("CA-12");
+    }
+
+    @Test
+    void myRequests_includeCashAdvanceRequests() {
+        CashAdvance advance = new CashAdvance();
+        advance.setAdvanceId(UUID.randomUUID());
+        advance.setAdvanceNumber("CA-12");
+        advance.setEmployeeId(EMP);
+        advance.setStatus("APPROVED");
+        when(cashAdvanceRepository.findById(advance.getAdvanceId())).thenReturn(Optional.of(advance));
+        AuditLog row = AuditLog.builder().entityId(advance.getAdvanceId()).action(CorporateCardTripRequestServiceImpl.ACTION)
+                .performedAt(NOW.minusHours(1)).build();
+        when(auditLogRepository.search(any(), any(), eq(CorporateCardTripRequestServiceImpl.ACTION), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new PageImpl<>(List.of(row)));
+
+        var mine = service.myPlannedRequests();
+        assertThat(mine).hasSize(1);
+        assertThat(mine.get(0).purpose()).startsWith("CA-12");
+        assertThat(mine.get(0).assignedCard()).isNull();
+    }
+
+    @Test
+    void tripRequest_refusedAfterTripEnded() {
+        report.setTripEndDate(LocalDate.of(2026, 12, 1));
+        var status = service.status("EXPENSE_REPORT", report.getReportId());
+        assertThat(status.canRequest()).isFalse();
+        assertThat(status.reason()).contains("ended on 01 Dec 2026");
+    }
+
+    private CorporateCardTripRequest req() {
+        return new CorporateCardTripRequest("EXPENSE_REPORT", report.getReportId(), " hotel is prepaid ");
+    }
+
+    private CorporateCardAssignment held(UUID tripReportId, UUID tripAdvanceId) {
+        CorporateCard card = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Travel Pool 1").lastFour("4321")
+                .network(CardNetwork.VISA).issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL)
+                .status(CorporateCardStatus.ACTIVE).build();
+        return CorporateCardAssignment.builder().assignmentId(UUID.randomUUID()).card(card).employeeId(EMP)
+                .assignedFrom(LocalDate.of(2026, 12, 1)).tripReportId(tripReportId).tripCashAdvanceId(tripAdvanceId).build();
+    }
+
+    @Test
+    void request_auditsAndNotifiesFinanceAndAdmin() {
+        var result = service.request(req());
+
+        assertThat(result.canRequest()).isFalse();
+        assertThat(result.lastRequestedAt()).isEqualTo(NOW);
+        ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
+        verify(auditLogRepository).save(audit.capture());
+        assertThat(audit.getValue().getEntityId()).isEqualTo(report.getReportId());
+        assertThat(audit.getValue().getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION);
+        assertThat(audit.getValue().getReason()).isEqualTo("hotel is prepaid");
+
+        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
+        verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), draft.capture());
+        verify(notificationService).notifyRole(eq(NotificationService.ROLE_ADMIN), any());
+        assertThat(draft.getValue().message()).contains("Ravi Kumar", "ER-101", "hotel is prepaid");
+        assertThat(draft.getValue().link()).contains("cardRequestFor=" + EMP, "tripType=EXPENSE_REPORT",
+                "tripId=" + report.getReportId());
+    }
+
+    @Test
+    void request_refusedForSomeoneElsesTrip() {
+        report.setEmployeeId("9999999");
+        assertThatThrownBy(() -> service.request(req())).isInstanceOf(AccessDeniedException.class);
+        verify(notificationService, never()).notifyRole(any(), any());
+    }
+
+    @Test
+    void request_refusedForClosedTrip() {
+        report.setReportStatus(ReportStatus.REIMBURSED);
+        assertThatThrownBy(() -> service.request(req()))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("open trip");
+    }
+
+    @Test
+    void request_refusedWhenAlreadyHoldingCardForThisTrip() {
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(report.getReportId(), null)));
+        var status = service.status("EXPENSE_REPORT", report.getReportId());
+        assertThat(status.canRequest()).isFalse();
+        assertThat(status.heldCardLabel()).contains("4321");
+        assertThatThrownBy(() -> service.request(req())).isInstanceOf(BusinessRuleViolationException.class);
+    }
+
+    @Test
+    void request_allowedWhenHeldCardIsForAnotherTrip() {
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(UUID.randomUUID(), null)));
+        assertThat(service.status("EXPENSE_REPORT", report.getReportId()).canRequest()).isTrue();
+    }
+
+    @Test
+    void heldCardForTheReportsCashAdvanceCounts() {
+        CashAdvance advance = new CashAdvance();
+        advance.setAdvanceId(UUID.randomUUID());
+        report.setCashAdvance(advance);
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(null, advance.getAdvanceId())));
+        assertThat(service.status("EXPENSE_REPORT", report.getReportId()).canRequest()).isFalse();
+    }
+
+    @Test
+    void secondRequestWithin24HoursIsRefused_laterIsAReminder() {
+        AuditLog earlier = AuditLog.builder().action(CorporateCardTripRequestServiceImpl.ACTION).performedAt(NOW.minusHours(3)).build();
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(report.getReportId())))
+                .thenReturn(List.of(earlier));
+        assertThatThrownBy(() -> service.request(req()))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("reminder");
+
+        earlier.setPerformedAt(NOW.minusHours(25));
+        service.request(req());
+        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
+        verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), draft.capture());
+        assertThat(draft.getValue().title()).startsWith("Reminder");
+    }
+}

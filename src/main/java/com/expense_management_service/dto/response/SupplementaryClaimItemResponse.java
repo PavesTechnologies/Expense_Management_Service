@@ -15,6 +15,23 @@ public record SupplementaryClaimItemResponse(
         String currencyCode,
         String employeePaymentMethod,
         String notes,
-        List<SupplementaryReceiptResponse> receipts
+        List<SupplementaryReceiptResponse> receipts,
+        // Tax, as on a report line item.
+        UUID taxCodeId,
+        String taxCode,
+        BigDecimal taxRatePercent,
+        BigDecimal calculatedTaxAmount,
+        BigDecimal taxAmount,
+        BigDecimal netAmount,
+        String taxSource,
+        String taxOverrideReason,
+        BigDecimal recoverableTaxAmount,
+        String supplierGstin,
+        String invoiceNumber,
+        // Client billing.
+        Boolean clientBillable,
+        UUID projectId,
+        UUID clientId,
+        String clientName
 ) {
 }

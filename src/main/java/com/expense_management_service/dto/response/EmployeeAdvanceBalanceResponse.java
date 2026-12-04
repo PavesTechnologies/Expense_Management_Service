@@ -50,7 +50,11 @@ public record EmployeeAdvanceBalanceResponse(
             String exposureExceptionJustification,
             String exposureExceptionBy,
             LocalDateTime exposureExceptionAt,
-            boolean exposureExceptionAuthorized
+            boolean exposureExceptionAuthorized,
+            /** SET_OFF: what would be carried in if Finance approved now (the balance still owed, up to setOffAmount). */
+            BigDecimal setOffNow,
+            /** SET_OFF: why the earlier advance cannot give its balance now; approval is refused until resolved. */
+            String setOffBlockedReason
     ) {
     }
 }

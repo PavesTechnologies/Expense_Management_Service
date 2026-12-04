@@ -1,6 +1,7 @@
 package com.expense_management_service.entity;
 
 import com.expense_management_service.enums.EmployeePaymentMethod;
+import com.expense_management_service.enums.TaxSource;
 import jakarta.persistence.*;
 import lombok.*;
 
@@ -54,4 +55,60 @@ public class SupplementaryClaimItem {
 
     @Column(name = "notes", length = 500)
     private String notes;
+
+    // ---- Tax, worked out by the same engine as a report line item (amount is tax-inclusive). ----
+
+    @Column(name = "tax_code_id")
+    private UUID taxCodeId;
+
+    @Column(name = "tax_code", length = 50)
+    private String taxCode;
+
+    @Column(name = "tax_rate_percent", precision = 9, scale = 4)
+    private BigDecimal taxRatePercent;
+
+    /** What the tax code says; null when no code applies. */
+    @Column(name = "calculated_tax_amount", precision = 19, scale = 4)
+    private BigDecimal calculatedTaxAmount;
+
+    /** The final tax: the calculation, or what the receipt shows when it differs beyond rounding. */
+    @Column(name = "tax_amount", precision = 19, scale = 4)
+    private BigDecimal taxAmount;
+
+    /** amount - taxAmount. */
+    @Column(name = "net_amount", precision = 19, scale = 4)
+    private BigDecimal netAmount;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "tax_source", length = 30)
+    private TaxSource taxSource;
+
+    @Column(name = "tax_override_reason", length = 500)
+    private String taxOverrideReason;
+
+    @Column(name = "itc_recoverable_percent", precision = 9, scale = 4)
+    private BigDecimal itcRecoverablePercent;
+
+    @Column(name = "recoverable_tax_amount", precision = 19, scale = 4)
+    private BigDecimal recoverableTaxAmount;
+
+    @Column(name = "supplier_gstin", length = 15)
+    private String supplierGstin;
+
+    @Column(name = "invoice_number", length = 60)
+    private String invoiceNumber;
+
+    // ---- Client billing, checked the same way as a report line item. ----
+
+    @Column(name = "client_billable")
+    private Boolean clientBillable;
+
+    @Column(name = "project_id")
+    private UUID projectId;
+
+    @Column(name = "resolved_client_id")
+    private UUID resolvedClientId;
+
+    @Column(name = "resolved_client_name", length = 255)
+    private String resolvedClientName;
 }

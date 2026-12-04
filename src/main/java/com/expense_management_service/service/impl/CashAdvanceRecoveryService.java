@@ -275,7 +275,15 @@ public class CashAdvanceRecoveryService {
         return recoveryCase;
     }
 
+    /** Optional so tests that build this service directly still work. An active installment plan counts as open. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.repository.SalaryDeductionPlanRepository salaryDeductionPlanRepository;
+
     private boolean hasOpenSalaryDeduction(UUID advanceId) {
+        if (salaryDeductionPlanRepository != null && salaryDeductionPlanRepository.existsByAdvance_AdvanceIdAndStatus(
+                advanceId, com.expense_management_service.entity.SalaryDeductionPlan.ACTIVE)) {
+            return true;
+        }
         return salaryDeductionRequestRepository
                 .findByAdvance_AdvanceIdAndStatusIn(advanceId, List.of(SalaryDeductionRequest.PENDING_SEND,
                         SalaryDeductionRequest.SENT_TO_PAYROLL, SalaryDeductionRequest.CANCELLED))

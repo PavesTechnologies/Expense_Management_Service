@@ -88,6 +88,7 @@ class SupplementaryClaimServiceImplTest {
     @Mock com.expense_management_service.repository.CashAdvanceRepository cashAdvanceRepository;
     @Mock CashAdvanceBalanceCalculator balanceCalculator;
     @Mock CashAdvanceBalanceLedger cashAdvanceBalanceLedger;
+    @Mock SupplementaryItemDetails itemDetails;
 
     @InjectMocks SupplementaryClaimServiceImpl service;
 

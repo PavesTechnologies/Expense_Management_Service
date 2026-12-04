@@ -82,6 +82,10 @@ public class SalaryDeductionService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private CashAdvanceSettlementReadiness settlementReadiness;
 
+    /** Keeps installment plans in step with their requests. Optional for the same reason as settlementReadiness. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SalaryDeductionPlanTracker planTracker;
+
     @Value("${expense.payroll.deduction-component:Cash Advance Recovery}")
     private String deductionComponent = "Cash Advance Recovery";
 
@@ -158,6 +162,10 @@ public class SalaryDeductionService {
             throw new BusinessRuleViolationException("An automated refund notice or payroll recovery case is open for this advance. "
                     + "Resolve it first: cancel the notice, or record Payroll's result for the case.");
         }
+        if (planTracker != null && planTracker.hasActivePlan(advanceId)) {
+            throw new BusinessRuleViolationException("An installment plan is recovering this advance. Its monthly deductions are raised "
+                    + "automatically; cancel the plan first to request a single deduction.");
+        }
         String payrollEmail = policy.payrollReportEmail();
         if (payrollEmail == null || payrollEmail.isBlank()) {
             throw new BusinessRuleViolationException("No payroll email is configured. Set the salary recovery report email in Settings first.");
@@ -223,6 +231,74 @@ public class SalaryDeductionService {
         balanceLedger.recordChange("SalaryDeductionRequest", request.getSalaryDeductionRequestId(), "SALARY_DEDUCTION_REQUESTED",
                 null, "Status: PENDING_SEND, Amount: " + amount.toPlainString() + ", Payroll month: " + request.getPayrollMonth(),
                 SYSTEM_ACTOR, "Automatic: payment not received by the due time (recovery case " + recoveryCaseId + ")");
+        return Optional.of(request);
+    }
+
+    /**
+     * The amount that can be recovered from salary now: the balance, less any part an expense still in approval will
+     * cover (the same figure {@link #create} proposes). Never negative. Does not throw: the plan run uses it to cap a month.
+     */
+    BigDecimal recoverableNow(CashAdvance advance) {
+        BigDecimal balance = payrollPosting.currentBalance(advance).max(BigDecimal.ZERO);
+        if (settlementReadiness == null) {
+            return balance;
+        }
+        try {
+            return balance.min(settlementReadiness.settleable(advance)).max(BigDecimal.ZERO);
+        } catch (RuntimeException e) {
+            return balance;
+        }
+    }
+
+    /** The checks {@link #create} makes before any deduction: recoverable status and at least one linked expense. */
+    void assertCanDeduct(CashAdvance advance) {
+        if (!RECOVERABLE_STATUSES.contains(upper(advance.getStatus()))) {
+            throw new BusinessRuleViolationException("Salary deduction is not available for an advance in status " + advance.getStatus() + ".");
+        }
+        var utilization = settlementReadiness != null ? settlementReadiness.utilization(advance) : null;
+        if (utilization != null) {
+            settlementReadiness.assertHasLinkedExpense(utilization, "settling it");
+        } else if (adjustmentRepository.findByCashAdvance_AdvanceId(advance.getAdvanceId()).stream().noneMatch(a -> a.isActive())) {
+            throw new BusinessRuleViolationException("Link at least one expense to this advance before settling it. "
+                    + "Without a linked expense, the advance cannot be closed.");
+        }
+    }
+
+    /** True while a request for the advance is waiting for Payroll (or cancelled after Payroll may have acted). */
+    boolean hasOpenRequest(UUID advanceId) {
+        return requestRepository.findByAdvance_AdvanceIdOrderByRequestedAtDesc(advanceId).stream().anyMatch(SalaryDeductionRequest::isOpen);
+    }
+
+    /**
+     * Raises one installment's request: the same request and email as a single deduction, for the given month.
+     * The caller holds the advance lock and has capped {@code amount} at what is recoverable now. Empty when no payroll
+     * address is configured, so the installment stays scheduled for the next run.
+     */
+    Optional<SalaryDeductionRequest> initiateForInstallment(CashAdvance advance, BigDecimal amount, YearMonth month,
+                                                            LocalDate today, String actor, String note) {
+        String payrollEmail = policy.payrollReportEmail();
+        if (payrollEmail == null || payrollEmail.isBlank() || amount == null || amount.signum() <= 0) {
+            return Optional.empty();
+        }
+        SalaryDeductionRequest request = requestRepository.save(SalaryDeductionRequest.builder()
+                .payrollRequestId(newPayrollRequestId(today))
+                .advance(advance)
+                .employeeId(advance.getEmployeeId())
+                .requestedAmount(amount)
+                .payrollMonth(month.toString())
+                .status(SalaryDeductionRequest.PENDING_SEND)
+                .requestedBy(actor)
+                .requestedAt(LocalDateTime.now())
+                .sentToPayroll(false)
+                .outcomeRecorded(false)
+                .build());
+        OutboundEmail email = emailOutbox.enqueue(payrollEmail, requestSubject(request), requestBody(request, advance),
+                EMAIL_REQUEST, request.getPayrollRequestId());
+        request.setOutboundEmailId(email.getOutboundEmailId());
+        requestRepository.save(request);
+        balanceLedger.recordChange("SalaryDeductionRequest", request.getSalaryDeductionRequestId(), "SALARY_DEDUCTION_REQUESTED",
+                null, "Status: PENDING_SEND, Amount: " + amount.toPlainString() + ", Payroll month: " + month,
+                actor, note);
         return Optional.of(request);
     }
 
@@ -303,6 +379,9 @@ public class SalaryDeductionService {
         balanceLedger.recordChange("SalaryDeductionRequest", request.getSalaryDeductionRequestId(), "SALARY_DEDUCTION_CANCELLED",
                 "Status: " + previousStatus, "Status: CANCELLED, sent to payroll: " + request.isSentToPayroll(),
                 actor, cleanReason);
+        if (planTracker != null) {
+            planTracker.onCancelled(request, advance, actor);
+        }
         return toResponse(request, advance);
     }
 
@@ -397,6 +476,10 @@ public class SalaryDeductionService {
                         + ", shortfall: " + shortfall.toPlainString(),
                 actor, "Payroll result for " + request.getPayrollRequestId());
         sendResultConfirmation(request, advance, actualAmount, actor);
+        if (planTracker != null) {
+            // After the posting above, so the plan sees the balance the result left.
+            planTracker.onResult(request, advance, actualAmount, actor);
+        }
         return toResponse(request, advance);
     }
 

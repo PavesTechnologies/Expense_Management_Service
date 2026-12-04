@@ -869,9 +869,13 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
                 throw new BusinessRuleViolationException(
                         "A Cash Advance + Outstanding request is approved through the Finance allocation approval, which sets its rollover.");
             }
+            // The manager's set-off is put in place now, before the budget: the balance still owed on the earlier
+            // advance (up to the manager's figure) moves into this one, so disbursement pays only the difference.
+            BigDecimal setOffCarried = carryForwardService.applyManagerSetOff(entity, actingUser);
             // Final Finance/Admin approval consumes the selected Cost Center budget.
-            // Manager and Cost Center approvals only advance the workflow.
-            consumeCostCenterBudget(entity);
+            // Manager and Cost Center approvals only advance the workflow. Carried-in money was budgeted on its
+            // original advance, so only the new cash is charged here (as for a Cash Advance + Carry Forward request).
+            consumeCostCenterBudget(entity, setOffCarried);
 
             nextStatus = "APPROVED";
             // Freeze the approved amount. Disbursement pays this, and Finance cannot change it.
@@ -2064,11 +2068,16 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
                 exposure.potential(),
                 exposure.excessOverLimit(),
                 exposure.exceedsLimit(),
-                managerDecisionOf(advance));
+                managerDecisionOf(advance, carryForwardService.previewManagerSetOff(advance)));
     }
 
     /** The manager's recorded recommendation, or null when there is none yet. */
     static com.expense_management_service.dto.response.EmployeeAdvanceBalanceResponse.ManagerDecision managerDecisionOf(CashAdvance advance) {
+        return managerDecisionOf(advance, null);
+    }
+
+    static com.expense_management_service.dto.response.EmployeeAdvanceBalanceResponse.ManagerDecision managerDecisionOf(
+            CashAdvance advance, CashAdvanceCarryForwardService.SetOffPreview setOff) {
         boolean hasDecision = advance.getRecommendedTreatment() != null || advance.getManagerDecidedAt() != null;
         boolean hasException = advance.getExposureExceptionAt() != null;
         if (!hasDecision && !hasException) {
@@ -2088,7 +2097,9 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
                 advance.getExposureExceptionJustification(),
                 advance.getExposureExceptionBy(),
                 advance.getExposureExceptionAt(),
-                advance.getExposureExceptionAuthorizedBy() != null);
+                advance.getExposureExceptionAuthorizedBy() != null,
+                setOff == null ? null : setOff.amount(),
+                setOff == null ? null : setOff.blockedReason());
     }
 
     /** Statuses in which an advance is approved or pending but not disbursed: committed exposure. */
@@ -2710,6 +2721,10 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
      * availableBudget is the value that is reduced.
      */
     private void consumeCostCenterBudget(CashAdvance advance) {
+        consumeCostCenterBudget(advance, BigDecimal.ZERO);
+    }
+
+    private void consumeCostCenterBudget(CashAdvance advance, BigDecimal carriedIn) {
 
         if (advance == null) {
             throw new BusinessRuleViolationException(
@@ -2729,7 +2744,9 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         // Principal + fee: locked budget row, validation, atomic update and the fee record
         // all happen in CashAdvanceBudgetAllocator, inside this approval transaction.
-        cashAdvanceBudgetAllocator.allocateOnFinalApproval(advance, resolveCurrentFiscalYear());
+        BigDecimal carried = carriedIn == null ? BigDecimal.ZERO : carriedIn.max(BigDecimal.ZERO);
+        cashAdvanceBudgetAllocator.allocateOnFinalApproval(advance, resolveCurrentFiscalYear(),
+                advance.getAmount() == null ? null : advance.getAmount().subtract(carried));
     }
 
     /**

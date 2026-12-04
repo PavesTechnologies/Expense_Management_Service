@@ -138,6 +138,12 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
     private final CashAdvanceRepository cashAdvanceRepository;
     private final CashAdvanceBalanceCalculator balanceCalculator;
     private final CashAdvanceBalanceLedger cashAdvanceBalanceLedger;
+    /** An active installment plan keeps the advance open. Optional so tests built with mocks still work. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.repository.SalaryDeductionPlanRepository salaryDeductionPlanRepository;
+
+    /** Tax and client-billing details of an expense, checked as on a report line item. */
+    private final SupplementaryItemDetails itemDetails;
 
     // ---------------------------------------------------------------- eligibility
 
@@ -205,7 +211,9 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
                 .findBySourceAdvance_AdvanceIdAndStatusIn(advanceId, SupplementaryEligibility.CARRY_FORWARD_BLOCKING).isEmpty()
                 || !carryForwardRepository
                 .findByDestinationAdvance_AdvanceIdAndStatusIn(advanceId, SupplementaryEligibility.CARRY_FORWARD_BLOCKING).isEmpty();
-        return salaryOpen || recoveryOpen || carryOpen;
+        boolean planOpen = salaryDeductionPlanRepository != null && salaryDeductionPlanRepository.existsByAdvance_AdvanceIdAndStatus(
+                advanceId, com.expense_management_service.entity.SalaryDeductionPlan.ACTIVE);
+        return salaryOpen || recoveryOpen || carryOpen || planOpen;
     }
 
     record Eligibility(boolean eligible, String reason, BigDecimal amountOwed, boolean hasCashAdvance) {
@@ -539,6 +547,8 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
         item.setCurrencyCode(claim.getCurrencyCode());
         item.setEmployeePaymentMethod(request.employeePaymentMethod());
         item.setNotes(trimmedOrNull(request.notes()));
+        itemDetails.applyTax(item, request);
+        itemDetails.applyClient(item, request, report.getProjectId());
     }
 
     /**
@@ -1112,7 +1122,11 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
                 .map(i -> new SupplementaryClaimItemResponse(i.getClaimItemId(), i.getExpenseDate(), i.getCategoryId(),
                         i.getMerchantName(), i.getDescription(), i.getAmount(), i.getCurrencyCode(),
                         i.getEmployeePaymentMethod() == null ? null : i.getEmployeePaymentMethod().name(), i.getNotes(),
-                        receiptsByItem.getOrDefault(i.getClaimItemId(), List.of())))
+                        receiptsByItem.getOrDefault(i.getClaimItemId(), List.of()),
+                        i.getTaxCodeId(), i.getTaxCode(), i.getTaxRatePercent(), i.getCalculatedTaxAmount(), i.getTaxAmount(),
+                        i.getNetAmount(), i.getTaxSource() == null ? null : i.getTaxSource().name(), i.getTaxOverrideReason(),
+                        i.getRecoverableTaxAmount(), i.getSupplierGstin(), i.getInvoiceNumber(),
+                        i.getClientBillable(), i.getProjectId(), i.getResolvedClientId(), i.getResolvedClientName()))
                 .toList();
         List<SupplementaryClaimHistoryResponse> history = withHistory
                 ? historyRepository.findByClaim_ClaimIdOrderByCreatedAtAsc(claim.getClaimId()).stream()

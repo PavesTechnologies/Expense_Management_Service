@@ -203,6 +203,15 @@ public class ExpenseLineItem {
     private com.expense_management_service.enums.EmployeePaymentMethod employeePaymentMethod;
 
     /**
+     * The corporate card used, when {@link #employeePaymentMethod} is {@code COMPANY_CARD}; null otherwise. The report
+     * owner must have held this card on {@link #expenseDate} (see {@code CorporateCardServiceImpl.resolveCardForLine}).
+     */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "corporate_card_id")
+    @ToString.Exclude
+    private CorporateCard corporateCard;
+
+    /**
      * Frozen snapshot of the RMS client resolved for {@link #project} at the moment this line
      * item was last saved with {@code clientBillable = true} — deliberately independent of
      * whatever {@code ProjectCache}/RMS say afterward, so display and audit trail stay accurate

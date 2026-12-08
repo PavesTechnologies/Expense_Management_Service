@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -277,6 +278,16 @@ class CashAdvanceBalanceLedgerTest {
         org.springframework.test.util.ReflectionTestUtils.setField(ledger, "overdueWindowDays", 45);
 
         assertEquals("SETTLEMENT_PENDING", ledger.statusFor(advance, new BigDecimal("500.00"), 2));
+    }
+
+    @Test
+    void approvedButNeverPaidOut_isNeverOverdue_evenAfterTheTripWindow() {
+        // Client visit 3: approved for 2,000, trip ended long ago, but the cash was never disbursed - nothing is owed back.
+        CashAdvance advance = CashAdvance.builder().advanceId(UUID.randomUUID()).status("APPROVED")
+                .approvedAmount(new BigDecimal("2000.00"))
+                .expectedTripEndDate(java.time.LocalDate.now().minusDays(60)).build();
+
+        assertNotEquals("OVERDUE", ledger.statusFor(advance, new BigDecimal("2000.00"), 2));
     }
 
     @Test

@@ -237,7 +237,9 @@ public class FinanceVerificationServiceImpl implements FinanceVerificationServic
                 report.getSubmittedAt(),
                 instance.getLevelOrder(), pendingLineItems,
                 report.getCashAdvance() != null ? report.getCashAdvance().getAdvanceId() : null,
-                report.getTitle());
+                report.getTitle(),
+                report.getReimbursableAmount(),
+                report.getLateSubmissionReason());
     }
 
     /** Expense GL and, for recoverable tax, the tax code's input tax GL - split as the tax journal posts it. */
@@ -326,7 +328,13 @@ public class FinanceVerificationServiceImpl implements FinanceVerificationServic
                 report.getPaymentRoutingStatus() != null ? report.getPaymentRoutingStatus().name() : null,
                 report.getPaymentCompletedAt(),
                 report.getInvoiceHandoffStatus() != null ? report.getInvoiceHandoffStatus().name() : null,
-                report.getCashAdvance() != null ? report.getCashAdvance().getAdvanceId() : null);
+                report.getCashAdvance() != null ? report.getCashAdvance().getAdvanceId() : null,
+                report.getTitle(),
+                report.getSubmittedAt(),
+                report.getReimbursableAmount(),
+                // Only once AP has confirmed the payment, the same rule as the report's own payment confirmation.
+                report.getPaymentRoutingStatus() == com.expense_management_service.enums.PaymentRoutingStatus.PAYMENT_COMPLETED
+                        ? report.getPaidAmount() : null);
     }
 
     /**

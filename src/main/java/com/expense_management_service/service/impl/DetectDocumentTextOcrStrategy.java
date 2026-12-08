@@ -65,7 +65,7 @@ public class DetectDocumentTextOcrStrategy implements OcrDocumentStrategy {
 
         ParsedReceiptData data = new ParsedReceiptData(
                 null, null, null, null, currencyCode, null, null, null, null, confidenceScore,
-                FieldConfidence.empty(), List.of(), null, category);
+                FieldConfidence.empty(), List.of(), TaxExtractor.gstinInText(fullText), category);
         return new OcrExtractionResult(data, true, OCR_VERSION);
     }
 

@@ -45,7 +45,9 @@ public class CashAdvanceBalanceLedger {
     public String statusFor(CashAdvance advance, BigDecimal balance, int decimals) {
         // Overdue is derived from the records, not stored as a one-off flag. An open balance after the expense window has
         // ended is OVERDUE on every recompute, so a later balance change cannot silently clear it.
-        if (balance != null && balance.signum() > 0 && CashAdvanceExpenseWindow.isLocked(advance, LocalDateTime.now(), overdueWindowDays)) {
+        // Only money actually paid out can be overdue: an approved advance that was never disbursed owes nothing back.
+        if (balance != null && balance.signum() > 0 && advance.getDisbursedAt() != null
+                && CashAdvanceExpenseWindow.isLocked(advance, LocalDateTime.now(), overdueWindowDays)) {
             return "OVERDUE";
         }
         // Money carried forward from this advance and not yet taken in by a later one is still owed, so the advance stays

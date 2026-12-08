@@ -232,4 +232,42 @@ class CashAdvanceAccessTest {
 
         verify(cashAdvanceRepository).findByEmployeeId(eq(OTHER), any());
     }
+
+    // ---------------------------------------------------------------- request form profile
+
+    private static com.expense_management_service.security.CurrentUser tokenUser(String employeeId, UUID uuid, String email) {
+        return new com.expense_management_service.security.CurrentUser(uuid, null, employeeId, email, "Token Name", List.of(), List.of());
+    }
+
+    private static com.expense_management_service.entity.EmployeeCache cached(String id, String first, String last, String manager) {
+        return com.expense_management_service.entity.EmployeeCache.builder()
+                .employeeId(id).employeeUuid(UUID.randomUUID().toString()).firstName(first).lastName(last).managerEmployeeId(manager).build();
+    }
+
+    @Test
+    void myProfile_findsTheEmployee_whenTheTokenCarriesNoEmployeeId_byTheUserUuid() {
+        UUID uuid = UUID.randomUUID();
+        when(currentUserService.getCurrentUser()).thenReturn(tokenUser(null, uuid, "jagadish@example.com"));
+        when(employeeCacheRepository.findByEmployeeUuid(uuid.toString()))
+                .thenReturn(Optional.of(cached("5100031", "Jagadish Reddy", "Pannala", MANAGER)));
+        when(employeeCacheRepository.findByEmployeeId(MANAGER)).thenReturn(Optional.of(cached(MANAGER, "Rama", "Durgam", null)));
+
+        var profile = service.myProfile();
+
+        org.junit.jupiter.api.Assertions.assertEquals("5100031", profile.employeeId());
+        org.junit.jupiter.api.Assertions.assertEquals("Jagadish Reddy Pannala", profile.fullName());
+        org.junit.jupiter.api.Assertions.assertEquals("Rama Durgam", profile.managerName());
+    }
+
+    @Test
+    void myProfile_fallsBackToTheWorkEmail_andThenToTheTokenName() {
+        UUID uuid = UUID.randomUUID();
+        when(currentUserService.getCurrentUser()).thenReturn(tokenUser(null, uuid, "someone@example.com"));
+        when(employeeCacheRepository.findByEmployeeUuid(uuid.toString())).thenReturn(Optional.empty());
+        when(employeeCacheRepository.findFirstByWorkEmailIgnoreCase("someone@example.com")).thenReturn(Optional.empty());
+
+        var profile = service.myProfile();
+
+        org.junit.jupiter.api.Assertions.assertEquals("Token Name", profile.fullName());
+    }
 }

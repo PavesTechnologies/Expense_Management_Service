@@ -41,6 +41,13 @@ final class TaxExtractor {
     /** Indian GSTIN: 2-digit state code, 10-character PAN, entity digit, 'Z', check character. */
     private static final java.util.regex.Pattern GSTIN =
             java.util.regex.Pattern.compile("\\b\\d{2}[A-Z]{5}\\d{4}[A-Z][A-Z\\d]Z[A-Z\\d]\\b");
+    /**
+     * The same shape found inside printed text. No word boundaries: spaces are removed first (OCR often splits the
+     * number, "29ABCDE 1234F1Z5"), which also joins it to its label ("GST No 29..." becomes "GSTNO29..."), so a
+     * boundary would reject it. Only a digit right before the 2-digit state code is ruled out.
+     */
+    private static final java.util.regex.Pattern GSTIN_IN_TEXT =
+            java.util.regex.Pattern.compile("(?<!\\d)\\d{2}[A-Z]{5}\\d{4}[A-Z][A-Z\\d]Z[A-Z\\d]");
 
     /** Whether {@code value} (spaces ignored, any case) is GSTIN-shaped; returns it normalized, else null. */
     static String normalizeGstin(String value) {
@@ -81,27 +88,51 @@ final class TaxExtractor {
                 .toList();
     }
 
-    /** First GSTIN found in a GSTIN-labelled field, else anywhere in the fields' text. */
+    /**
+     * The supplier's GSTIN: first one in a GSTIN-labelled field (its value or label text), else the first in any
+     * field, else the first in the receipt's printed lines (the GSTIN line is often not one of Textract's summary
+     * fields). A receipt can also print the buyer's GSTIN; the supplier's sits in the header, so the earliest wins.
+     */
     String extractGstin(ExpenseFieldIndex index) {
         String anywhere = null;
         for (ExpenseField field : index.allFields()) {
-            String text = textOf(field);
-            if (text == null) {
-                continue;
-            }
-            java.util.regex.Matcher m = GSTIN.matcher(text.toUpperCase(Locale.ROOT).replaceAll("\\s", ""));
-            if (!m.find()) {
-                continue;
-            }
             String label = labelOf(field);
-            if (label != null && label.toUpperCase(Locale.ROOT).contains("GSTIN")) {
-                return m.group();
+            String found = gstinInText(textOf(field));
+            if (found == null) {
+                found = gstinInText(label);
+            }
+            if (found == null) {
+                continue;
+            }
+            String letters = label == null ? "" : label.toUpperCase(Locale.ROOT).replaceAll("[^A-Z]", "");
+            if (letters.contains("GSTIN") || letters.contains("GSTNO") || letters.contains("GSTNUMBER") || letters.contains("GSTREG")) {
+                return found;
             }
             if (anywhere == null) {
-                anywhere = m.group();
+                anywhere = found;
             }
         }
-        return anywhere;
+        if (anywhere != null) {
+            return anywhere;
+        }
+        for (software.amazon.awssdk.services.textract.model.Block block : index.blocks()) {
+            if (block.blockType() == software.amazon.awssdk.services.textract.model.BlockType.LINE) {
+                String found = gstinInText(block.text());
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** First GSTIN printed in {@code text} (spaces ignored, any case), else null. */
+    static String gstinInText(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        java.util.regex.Matcher m = GSTIN_IN_TEXT.matcher(text.toUpperCase(Locale.ROOT).replaceAll("\\s", ""));
+        return m.find() ? m.group() : null;
     }
 
     ExtractionResult<BigDecimal> extract(ExpenseFieldIndex index) {

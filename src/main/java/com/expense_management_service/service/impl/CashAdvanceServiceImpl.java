@@ -1596,6 +1596,10 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         for (CashAdvance advance : activeAdvances) {
 
+            // Nothing was paid out, so nothing is owed back: an approved advance that was never disbursed is never overdue.
+            if (advance.getDisbursedAt() == null) {
+                continue;
+            }
             // Overdue means: an open balance after the 30-day expense window (see CashAdvanceExpenseWindow), not the
             // user-entered settlement date. The ledger derives OVERDUE from the same rule, so the status is durable.
             if (!CashAdvanceExpenseWindow.isLocked(advance, now, overdueWindowDays)) {
@@ -2522,18 +2526,43 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
     @Override
     public EmployeeProfileResponse myProfile() {
-        String employeeId = currentUserService.getEmployeeId();
-        EmployeeCache me = employeeCacheRepository.findByEmployeeId(employeeId).orElse(null);
+        com.expense_management_service.security.CurrentUser user = currentUserService.getCurrentUser();
+        EmployeeCache me = findCachedSelf(user);
+        String employeeId = me != null ? me.getEmployeeId() : blankToNull(user.employeeId());
         String managerId = me == null ? null : me.getManagerEmployeeId();
         String managerName = managerId == null ? null
                 : employeeCacheRepository.findByEmployeeId(managerId).map(m -> joinName(m.getFirstName(), m.getLastName())).orElse(null);
+        String fullName = me != null ? joinName(me.getFirstName(), me.getLastName()) : null;
         return new EmployeeProfileResponse(
                 employeeId,
-                me == null ? null : joinName(me.getFirstName(), me.getLastName()),
+                fullName != null ? fullName : blankToNull(user.name()),
                 managerId,
                 managerName,
                 null,   // department name: the cache holds only an ID, so it is not shown until a name lookup exists
                 null);  // designation name: same
+    }
+
+    /**
+     * The signed-in user's employee record. Tokens differ: some carry the employee number, some its UUID, some neither,
+     * so this tries the employee id, then the id as a UUID, then the user's UUID, then the work email.
+     */
+    private EmployeeCache findCachedSelf(com.expense_management_service.security.CurrentUser user) {
+        String id = blankToNull(user.employeeId());
+        Optional<EmployeeCache> found = Optional.empty();
+        if (id != null) {
+            found = employeeCacheRepository.findByEmployeeId(id).or(() -> employeeCacheRepository.findByEmployeeUuid(id));
+        }
+        if (found.isEmpty() && user.uuid() != null) {
+            found = employeeCacheRepository.findByEmployeeUuid(user.uuid().toString());
+        }
+        if (found.isEmpty() && blankToNull(user.email()) != null) {
+            found = employeeCacheRepository.findFirstByWorkEmailIgnoreCase(user.email().trim());
+        }
+        return found.orElse(null);
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
     }
 
     private static String joinName(String first, String last) {

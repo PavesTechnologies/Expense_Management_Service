@@ -27,6 +27,9 @@ public interface SupplementaryClaimService {
 
     SupplementaryClaimResponse get(UUID claimId);
 
+    /** AP's read-only view of a claim that has an AP payment (requested or paid). Callers are AP_EXECUTIVE. */
+    SupplementaryClaimResponse getForPayment(UUID claimId);
+
     List<SupplementaryClaimResponse> listMine();
 
     /** Every supplementary claim raised against one of the caller's own reports. */

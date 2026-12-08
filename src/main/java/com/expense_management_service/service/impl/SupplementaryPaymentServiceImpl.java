@@ -79,7 +79,7 @@ public class SupplementaryPaymentServiceImpl implements SupplementaryPaymentServ
                 .reportNumber(claim.getClaimNumber())
                 .amount(payment.getAmount())
                 .currencyCode(payment.getCurrencyCode())
-                .link("/expense-management/ap/supplementary-payments")
+                .link("/expense-management/ap-payments/queue?tab=TO_PAY&type=SUPPLEMENTARY&pay=" + payment.getPaymentId())
                 .build());
     }
 

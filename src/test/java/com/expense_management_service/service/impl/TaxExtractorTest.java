@@ -158,6 +158,34 @@ class TaxExtractorTest {
     }
 
     @Test
+    void extractGstin_readsItWhenTheLabelIsPrintedInTheSameText() {
+        // "GST No 36..." with spaces removed is "GSTNO36...": it must still be found.
+        assertThat(extractor.extractGstin(indexOf(labeledField("Address", "GST No 36AABCB1234C1Z9", 90.0f))))
+                .isEqualTo("36AABCB1234C1Z9");
+    }
+
+    @Test
+    void extractGstin_readsANumberSplitBySpaces() {
+        assertThat(extractor.extractGstin(indexOf(labeledField("GSTIN", "36AABCB 1234C1Z9", 90.0f))))
+                .isEqualTo("36AABCB1234C1Z9");
+    }
+
+    @Test
+    void extractGstin_fallsBackToThePrintedLines_whenNoFieldHasIt() {
+        ExpenseFieldIndex index = TestExpenseFields.indexOf(
+                java.util.List.of(labeledField("Total", "409.50", 90.0f)),
+                java.util.List.of(TestExpenseFields.lineBlock("BYTE BEAN COFFEE", 0.05f),
+                        TestExpenseFields.lineBlock("GSTIN: 36AABCB1234C1Z9", 0.1f)));
+        assertThat(extractor.extractGstin(index)).isEqualTo("36AABCB1234C1Z9");
+    }
+
+    @Test
+    void gstinInText_readsTheFallbackOcrText() {
+        assertThat(TaxExtractor.gstinInText("BYTE BEAN COFFEE\nGSTIN:36AABCB1234C1Z9\nTotal 409.50")).isEqualTo("36AABCB1234C1Z9");
+        assertThat(TaxExtractor.gstinInText("Invoice 1234567890")).isNull();
+    }
+
+    @Test
     void extractGstin_returnsNull_whenNonePrinted() {
         assertThat(extractor.extractGstin(indexOf(labeledField("GST", "18.00", 90.0f)))).isNull();
     }

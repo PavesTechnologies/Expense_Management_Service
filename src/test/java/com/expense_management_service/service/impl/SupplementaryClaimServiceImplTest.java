@@ -89,6 +89,7 @@ class SupplementaryClaimServiceImplTest {
     @Mock CashAdvanceBalanceCalculator balanceCalculator;
     @Mock CashAdvanceBalanceLedger cashAdvanceBalanceLedger;
     @Mock SupplementaryItemDetails itemDetails;
+    @Mock com.expense_management_service.repository.SupplementaryPaymentRepository supplementaryPaymentRepository;
 
     @InjectMocks SupplementaryClaimServiceImpl service;
 
@@ -864,5 +865,22 @@ class SupplementaryClaimServiceImplTest {
 
         assertEquals(SupplementaryExpenseClaim.SETTLED, service.financeReview(claim.getClaimId(), Decision.APPROVE, null).status());
     }
-}
 
+    @Test
+    void getForPayment_hidesAClaimThatWasNeverSentForPayment() {
+        UUID claimId = UUID.randomUUID();
+        when(supplementaryPaymentRepository.existsByClaim_ClaimId(claimId)).thenReturn(false);
+
+        assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> service.getForPayment(claimId));
+        verify(claimRepository, never()).findById(any());
+    }
+
+    @Test
+    void getForPayment_returnsTheClaim_onceFinanceSentItForPayment() {
+        SupplementaryExpenseClaim claim = claim(SupplementaryExpenseClaim.SETTLED, settledReport(ReportStatus.APPROVED, new BigDecimal("100")));
+        when(supplementaryPaymentRepository.existsByClaim_ClaimId(claim.getClaimId())).thenReturn(true);
+        when(claimRepository.findById(claim.getClaimId())).thenReturn(Optional.of(claim));
+
+        assertEquals("SUP-TEST", service.getForPayment(claim.getClaimId()).claimNumber());
+    }
+}

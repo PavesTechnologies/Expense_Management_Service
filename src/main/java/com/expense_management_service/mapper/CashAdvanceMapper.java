@@ -130,7 +130,8 @@ public class CashAdvanceMapper {
                 // requestedAmount is stored on the first manager decision; before that the amount is what was requested.
                 entity.getRequestedAmount() != null ? entity.getRequestedAmount() : entity.getAmount(),
                 entity.getRecommendedTreatment(),
-                entity.getCarryForwardReadyAmount()
+                entity.getCarryForwardReadyAmount(),
+                entity.getRecommendedSetOffAmount()
         );
     }
 

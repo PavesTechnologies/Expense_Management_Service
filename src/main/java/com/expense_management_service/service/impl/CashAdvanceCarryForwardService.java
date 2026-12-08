@@ -310,6 +310,106 @@ public class CashAdvanceCarryForwardService {
         }
     }
 
+    /**
+     * The manager's set-off, put in place by Finance's final approval: the balance still owed on the earlier advance the
+     * manager named, up to the amount the manager set, is carried forward and moves into this advance in the same
+     * transaction. Disbursement then pays only the difference. Finance does not choose the figure.
+     *
+     * <p>If the earlier advance now owes less than the manager set (for example its expenses were approved meanwhile),
+     * only what is still owed moves, and the stored set-off records that figure, so disbursement pays exactly
+     * amount - carried in. Repeating the call moves nothing more (what already moved is subtracted first). Returns the
+     * total carried in by the set-off.
+     */
+    @Transactional
+    public BigDecimal applyManagerSetOff(CashAdvance destination, String approver) {
+        // A Finance login may have no employee id: record its actor id, so every movement names who approved it.
+        String actor = approver != null && !approver.isBlank() ? approver : currentUserService.getActorId();
+        if (actor == null || actor.isBlank()) {
+            actor = AUTO_ACTOR;
+        }
+        if (!enabled || destination.getEmployeeId() == null
+                || !"SET_OFF".equalsIgnoreCase(destination.getRecommendedTreatment())
+                || destination.getRecommendedSourceAdvanceId() == null) {
+            return CashAdvanceBalanceRules.carriedIn(destination);
+        }
+        BigDecimal recommended = destination.getRecommendedSetOffAmount() == null ? BigDecimal.ZERO : destination.getRecommendedSetOffAmount();
+        BigDecimal already = CashAdvanceBalanceRules.carriedIn(destination);
+        BigDecimal wanted = recommended.subtract(already);
+        if (wanted.signum() <= 0) {
+            return already;
+        }
+        CashAdvance source = lockAdvance(UUID.fromString(destination.getRecommendedSourceAdvanceId()));
+        if (!source.getEmployeeId().equals(destination.getEmployeeId()) || !currencyCode(source).equals(currencyCode(destination))) {
+            throw new BusinessRuleViolationException("The set-off source must be the same employee's advance in the same currency.");
+        }
+        String why = "Set off against advance " + destination.getAdvanceId() + " as approved by the manager";
+
+        // Hold what is still needed and still owed on the source (the same movement as Finance's carry-forward).
+        BigDecimal held = held(source);
+        if (held.compareTo(wanted) < 0) {
+            BigDecimal canHold = carryableNow(source);
+            BigDecimal more = wanted.subtract(held).min(canHold);
+            if (more.signum() > 0) {
+                assertSourceCanGiveBalance(source);
+                BigDecimal newBalance = CashAdvanceBalanceRules.requireNonNegative(outstanding(source).subtract(more), decimals(source));
+                source.setCarryForwardReadyAmount(held.add(more));
+                setBalanceKeepingReviewStatus(source, newBalance, "CASH_ADVANCE_CARRIED_FORWARD_OUT", actor, why);
+                source.setCarriedOutAmount(CashAdvanceBalanceRules.carriedOut(source).add(more));
+                cashAdvanceRepository.save(source);
+                balanceLedger.recordChange("CashAdvance", source.getAdvanceId(), "CARRY_FORWARD_HELD",
+                        "Held: " + held, "Held: " + source.getCarryForwardReadyAmount(), actor, why);
+            }
+        }
+
+        BigDecimal canCarry = destination.getAmount().subtract(already);
+        BigDecimal amount = held(source).min(wanted).min(canCarry);
+        if (amount.signum() > 0) {
+            takeHeld(source, destination, amount, actor, why, "set-off:" + destination.getAdvanceId() + ":" + source.getAdvanceId());
+        }
+        BigDecimal carried = CashAdvanceBalanceRules.carriedIn(destination);
+        if (carried.compareTo(recommended) != 0) {
+            // Less was still owed than the manager set: record the figure that actually moved, so disbursement pays
+            // amount - carried in and the set-off check at disbursement matches it.
+            balanceLedger.recordChange("CashAdvance", destination.getAdvanceId(), "SET_OFF_ADJUSTED_TO_BALANCE",
+                    "Set-off: " + recommended, "Set-off: " + carried, actor,
+                    "The earlier advance owed " + carried + " at approval, less than the " + recommended + " the manager set");
+            destination.setRecommendedSetOffAmount(carried);
+            cashAdvanceRepository.save(destination);
+        }
+        return carried;
+    }
+
+    /** What {@link #applyManagerSetOff} would carry in if Finance approved now, and why it cannot when it is blocked. */
+    public record SetOffPreview(BigDecimal amount, String blockedReason) {
+    }
+
+    /** Read-only twin of {@link #applyManagerSetOff}, for the figure Finance sees before approving. */
+    @Transactional(readOnly = true)
+    public SetOffPreview previewManagerSetOff(CashAdvance destination) {
+        BigDecimal already = CashAdvanceBalanceRules.carriedIn(destination);
+        if (!enabled || !"SET_OFF".equalsIgnoreCase(destination.getRecommendedTreatment())
+                || destination.getRecommendedSourceAdvanceId() == null) {
+            return new SetOffPreview(already, null);
+        }
+        BigDecimal recommended = destination.getRecommendedSetOffAmount() == null ? BigDecimal.ZERO : destination.getRecommendedSetOffAmount();
+        BigDecimal wanted = recommended.subtract(already);
+        if (wanted.signum() <= 0) {
+            return new SetOffPreview(already, null);
+        }
+        CashAdvance source = findAdvance(UUID.fromString(destination.getRecommendedSourceAdvanceId()));
+        BigDecimal held = held(source);
+        BigDecimal more = wanted.subtract(held).max(BigDecimal.ZERO).min(carryableNow(source).max(BigDecimal.ZERO));
+        if (more.signum() > 0) {
+            try {
+                assertSourceCanGiveBalance(source);
+            } catch (BusinessRuleViolationException e) {
+                return new SetOffPreview(already.add(held.min(wanted)), e.getMessage());
+            }
+        }
+        BigDecimal canCarry = destination.getAmount() == null ? BigDecimal.ZERO : destination.getAmount().subtract(already);
+        return new SetOffPreview(already.add(held.add(more).min(wanted).min(canCarry).max(BigDecimal.ZERO)), null);
+    }
+
     /** True when the carry-forward feature is switched on ({@code expense.carry-forward.enabled}). */
     public boolean isEnabled() {
         return enabled;

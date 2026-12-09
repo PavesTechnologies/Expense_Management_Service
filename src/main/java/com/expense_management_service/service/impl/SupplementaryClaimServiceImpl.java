@@ -1147,7 +1147,7 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
                 .collect(Collectors.toList())
                 : List.of();
         return new SupplementaryClaimResponse(claim.getClaimId(), claim.getClaimNumber(), report.getReportId(),
-                report.getReportNumber(), earliest(report.getTripStartDate(), report.getReportingPeriodStart()),
+                report.getReportNumber(), report.getTitle(), earliest(report.getTripStartDate(), report.getReportingPeriodStart()),
                 latest(report.getTripEndDate(), report.getReportingPeriodEnd()),
                 claim.getEmployeeId(), claim.getCreatedBy(), claim.isCreatedOnBehalf(),
                 claim.getCreationReason(), claim.getEmployeeConfirmedAt(), claim.getLateReasonCode(),

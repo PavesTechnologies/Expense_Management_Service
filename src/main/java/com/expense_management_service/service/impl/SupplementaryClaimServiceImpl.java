@@ -12,6 +12,7 @@ import com.expense_management_service.entity.AuditLog;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CashAdvanceAdjustment;
 import com.expense_management_service.entity.CashAdvanceCarryForward;
+import com.expense_management_service.repository.SupplementaryPaymentRepository;
 import com.expense_management_service.repository.CashAdvanceAdjustmentRepository;
 import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.entity.EmployeeCache;
@@ -133,6 +134,7 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
     private final ReceiptRepository receiptRepository;
     private final ReceiptOcrRepository receiptOcrRepository;
     private final SupplementaryPaymentService paymentService;
+    private final SupplementaryPaymentRepository supplementaryPaymentRepository;
     private final SupplementaryReceiptService receiptService;
     private final CashAdvanceAdjustmentRepository cashAdvanceAdjustmentRepository;
     private final CashAdvanceRepository cashAdvanceRepository;
@@ -854,6 +856,16 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
             throw new AccessDeniedException("You do not have access to this supplementary claim.");
         }
         return toResponse(claim, true);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public SupplementaryClaimResponse getForPayment(UUID claimId) {
+        // AP sees a claim only once Finance has sent it for payment; drafts and claims under review stay hidden.
+        if (!supplementaryPaymentRepository.existsByClaim_ClaimId(claimId)) {
+            throw new AccessDeniedException("This supplementary claim has not been sent for payment.");
+        }
+        return toResponse(findClaim(claimId), true);
     }
 
     @Override

@@ -2,7 +2,9 @@ package com.expense_management_service.controller;
 
 import com.expense_management_service.common.ApiResponse;
 import com.expense_management_service.dto.request.SupplementaryPaymentConfirmRequest;
+import com.expense_management_service.dto.response.SupplementaryClaimResponse;
 import com.expense_management_service.dto.response.SupplementaryPaymentResponse;
+import com.expense_management_service.service.SupplementaryClaimService;
 import com.expense_management_service.service.SupplementaryPaymentService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -25,6 +27,13 @@ import java.util.UUID;
 public class ApSupplementaryPaymentController {
 
     private final SupplementaryPaymentService service;
+    private final SupplementaryClaimService claimService;
+
+    /** The claim behind a payment (its expenses, totals and history), read-only, for the AP detail view. */
+    @GetMapping("/claims/{claimId}")
+    public ApiResponse<SupplementaryClaimResponse> claim(@PathVariable UUID claimId) {
+        return ApiResponse.success(claimService.getForPayment(claimId));
+    }
 
     @GetMapping("/queue")
     public ApiResponse<List<SupplementaryPaymentResponse>> queue() {

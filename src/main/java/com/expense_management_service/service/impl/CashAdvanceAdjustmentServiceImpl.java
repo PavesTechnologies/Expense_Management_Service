@@ -91,7 +91,9 @@ public class CashAdvanceAdjustmentServiceImpl implements CashAdvanceAdjustmentSe
         List<String> allowedStatuses = List.of(
                 "DISBURSED", "IN_PROGRESS", "RECONCILIATION_PENDING", "SUBMITTED_FOR_REVIEW",
                 "UNDER_REVIEW", "APPROVED", "SETTLEMENT_PENDING", "EXPENSE_SUBMITTED",
-                "EXPENSE_VERIFIED", "PARTIALLY_SETTLED", "PARTIALLY_ADJUSTED"
+                "EXPENSE_VERIFIED", "PARTIALLY_SETTLED", "PARTIALLY_ADJUSTED",
+                // Late bills on an overdue advance can be set against it; the advance stays OVERDUE until cleared.
+                "OVERDUE"
         );
         String advStatusUpper = (advance.getStatus() != null) ? advance.getStatus().toUpperCase() : "";
         if (!allowedStatuses.contains(advStatusUpper)) {

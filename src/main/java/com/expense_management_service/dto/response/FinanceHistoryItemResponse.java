@@ -30,6 +30,22 @@ public record FinanceHistoryItemResponse(
         /** NOT_APPLICABLE, or PENDING/COMPLETED for a client-billable report's invoice handoff. */
         String invoiceHandoffStatus,
         /** The cash advance this report settles, or null for an ordinary expense report. */
-        UUID cashAdvanceId
+        UUID cashAdvanceId,
+        String title,
+        LocalDateTime submittedAt,
+        /** What the company pays the employee: the total less what the linked cash advance covers. */
+        BigDecimal reimbursableAmount,
+        /** What AP confirmed paying; null until the payment is completed. */
+        BigDecimal amountPaid
 ) {
+    /** Shape before the title, submission date and payment figures were exposed. */
+    public FinanceHistoryItemResponse(UUID reportId, String reportNumber, String employeeId, BigDecimal totalAmount,
+                                      String currencyCode, String costCenterName, String reportStatus,
+                                      String verificationStatus, Integer levelOrder, String actedBy,
+                                      LocalDateTime actionedAt, String comment, String paymentRoutingStatus,
+                                      LocalDateTime paymentCompletedAt, String invoiceHandoffStatus, UUID cashAdvanceId) {
+        this(reportId, reportNumber, employeeId, totalAmount, currencyCode, costCenterName, reportStatus,
+                verificationStatus, levelOrder, actedBy, actionedAt, comment, paymentRoutingStatus, paymentCompletedAt,
+                invoiceHandoffStatus, cashAdvanceId, null, null, null, null);
+    }
 }

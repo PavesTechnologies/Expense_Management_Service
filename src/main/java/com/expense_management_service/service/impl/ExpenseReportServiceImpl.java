@@ -59,10 +59,14 @@ public class ExpenseReportServiceImpl implements ExpenseReportService {
     private final PolicyViolationRepository policyViolationRepository;
     private final com.expense_management_service.repository.CashAdvanceRepository cashAdvanceRepository;
 
-    /** Advance statuses in which the employee may attach expenses to settle it. */
+    /**
+     * Advance statuses in which the employee may attach expenses to settle it. OVERDUE is included: late bills are still
+     * the cheapest way to clear the money, the advance stays OVERDUE until its balance is zero, and the report carries a
+     * late-submission note for the approver.
+     */
     private static final java.util.Set<String> LINKABLE_ADVANCE_STATUSES = java.util.Set.of(
             "DISBURSED", "IN_PROGRESS", "EXPENSE_SUBMITTED", "EXPENSE_VERIFIED",
-            "SETTLEMENT_PENDING", "PARTIALLY_ADJUSTED", "PARTIALLY_SETTLED");
+            "SETTLEMENT_PENDING", "PARTIALLY_ADJUSTED", "PARTIALLY_SETTLED", "OVERDUE");
 
     /** Minimum character length for the business purpose free-text field — configurable per FR: "minimum 10 characters (configurable)". */
     @Value("${expense-report.business-purpose.min-length:10}")
@@ -128,6 +132,13 @@ public class ExpenseReportServiceImpl implements ExpenseReportService {
             throw new BusinessRuleViolationException(
                     "Expenses can be linked only to a disbursed advance awaiting settlement. Current status: "
                             + advance.getStatus());
+        }
+        // The status is not enough: expenses settle cash the employee actually received, so the advance must be paid out.
+        boolean paidOut = advance.getDisbursedAt() != null
+                || (advance.getDisbursedAmount() != null && advance.getDisbursedAmount().signum() > 0);
+        if (!paidOut) {
+            throw new BusinessRuleViolationException(
+                    "This cash advance has not been disbursed yet. An expense report can be linked once Finance pays it out.");
         }
         return advance;
     }

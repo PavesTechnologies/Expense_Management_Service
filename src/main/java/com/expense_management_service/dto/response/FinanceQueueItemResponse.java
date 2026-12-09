@@ -20,6 +20,18 @@ public record FinanceQueueItemResponse(
         /** The cash advance this report settles, or null for an ordinary expense report. */
         UUID cashAdvanceId,
         /** The report's own title, shown on My Approvals instead of a list of merchants. */
-        String title
+        String title,
+        /** What the company pays the employee: the total less what the linked cash advance covers (set at approval). */
+        BigDecimal reimbursableAmount,
+        /** The employee's reason when the report was submitted after its deadline; null when on time. */
+        String lateSubmissionReason
 ) {
+    /** Shape before the reimbursable amount and late reason were exposed. */
+    public FinanceQueueItemResponse(UUID reportId, String reportNumber, String employeeId, BigDecimal totalAmount,
+                                    String currencyCode, String costCenterName, String reportStatus,
+                                    LocalDateTime submittedAt, Integer levelOrder,
+                                    List<FinancePendingLineItemResponse> pendingLineItems, UUID cashAdvanceId, String title) {
+        this(reportId, reportNumber, employeeId, totalAmount, currencyCode, costCenterName, reportStatus, submittedAt,
+                levelOrder, pendingLineItems, cashAdvanceId, title, null, null);
+    }
 }

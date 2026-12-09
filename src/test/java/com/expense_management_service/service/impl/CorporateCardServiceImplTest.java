@@ -72,6 +72,7 @@ class CorporateCardServiceImplTest {
     @Mock private CashAdvanceRepository cashAdvanceRepository;
     @Mock private AuditLogRepository auditLogRepository;
     @Mock private CurrentUserService currentUserService;
+    @Mock private com.expense_management_service.service.NotificationService notificationService;
 
     private CorporateCardServiceImpl service;
     private CorporateCard card;
@@ -81,7 +82,7 @@ class CorporateCardServiceImplTest {
     void setUp() {
         service = new CorporateCardServiceImpl(cardRepository, assignmentRepository, glAccountRepository, currencyRepository,
                 employeeCacheRepository, expenseLineItemRepository, expenseReportRepository, cashAdvanceRepository, auditLogRepository,
-                currentUserService, new CorporateCardMapper());
+                currentUserService, new CorporateCardMapper(), notificationService);
         ReflectionTestUtils.setField(service, "clock",
                 Clock.fixed(TODAY.atStartOfDay(ZoneId.of("Asia/Kolkata")).toInstant(), ZoneId.of("Asia/Kolkata")));
 
@@ -502,5 +503,89 @@ class CorporateCardServiceImplTest {
         service.linkTrip(card.getCardId(), null, null);
 
         assertThat(current.hasTrip()).isFalse();
+    }
+
+    // ---------------------------------------------------------------- return tracking
+
+    private CorporateCardAssignment dueOn(LocalDate due) {
+        CorporateCardAssignment a = held(TODAY.minusDays(5), null);
+        a.setExpectedReturnDate(due);
+        return a;
+    }
+
+    @Test
+    void reportHandedBack_auditsAndNotifiesFinanceWithoutReturningTheCard() {
+        CorporateCardAssignment a = dueOn(TODAY);
+        when(currentUserService.getEmployeeId()).thenReturn(EMP);
+        when(assignmentRepository.findById(a.getAssignmentId())).thenReturn(Optional.of(a));
+
+        var response = service.reportHandedBack(a.getAssignmentId(), "Left it at the Finance desk");
+
+        assertThat(response.handBackReportedAt()).isNotNull();
+        assertThat(a.isCurrent()).isTrue();
+        ArgumentCaptor<com.expense_management_service.service.NotificationDraft> draft =
+                ArgumentCaptor.forClass(com.expense_management_service.service.NotificationDraft.class);
+        verify(notificationService).notifyRole(eq("FINANCE_EXECUTIVE"), draft.capture());
+        assertThat(draft.getValue().eventType()).isEqualTo("CORPORATE_CARD_HANDBACK_REPORTED");
+        assertThat(draft.getValue().message()).contains("Left it at the Finance desk");
+    }
+
+    @Test
+    void reportHandedBack_refusedForSomeoneElsesCard() {
+        CorporateCardAssignment a = dueOn(TODAY);
+        when(currentUserService.getEmployeeId()).thenReturn("9999999");
+        when(assignmentRepository.findById(a.getAssignmentId())).thenReturn(Optional.of(a));
+
+        assertThatThrownBy(() -> service.reportHandedBack(a.getAssignmentId(), null))
+                .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+    }
+
+    @Test
+    void reportHandedBack_refusedTwiceWithinADay() {
+        CorporateCardAssignment a = dueOn(TODAY);
+        when(currentUserService.getEmployeeId()).thenReturn(EMP);
+        when(assignmentRepository.findById(a.getAssignmentId())).thenReturn(Optional.of(a));
+        when(auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc(any(), any(), any()))
+                .thenReturn(List.of(com.expense_management_service.entity.AuditLog.builder()
+                        .entityId(a.getAssignmentId()).performedAt(TODAY.atStartOfDay().minusHours(2)).build()));
+
+        assertThatThrownBy(() -> service.reportHandedBack(a.getAssignmentId(), null))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("reminder");
+    }
+
+    @Test
+    void returnReminders_remindDueTomorrowAndOverdue_andSummariseOverdueForFinance() {
+        CorporateCardAssignment dueTomorrow = dueOn(TODAY.plusDays(1));
+        CorporateCardAssignment overdue = dueOn(TODAY.minusDays(3));
+        CorporateCardAssignment later = dueOn(TODAY.plusDays(10));
+        when(assignmentRepository.findByAssignedToIsNull()).thenReturn(List.of(dueTomorrow, overdue, later));
+
+        int sent = service.sendReturnReminders();
+
+        assertThat(sent).isEqualTo(3); // tomorrow + overdue to the employee, one summary to Finance
+        verify(notificationService, org.mockito.Mockito.times(2)).notifyEmployee(eq(EMP), any());
+        ArgumentCaptor<com.expense_management_service.service.NotificationDraft> draft =
+                ArgumentCaptor.forClass(com.expense_management_service.service.NotificationDraft.class);
+        verify(notificationService).notifyRole(eq("FINANCE_EXECUTIVE"), draft.capture());
+        assertThat(draft.getValue().title()).isEqualTo("1 company card is overdue");
+        assertThat(draft.getValue().message()).contains("3 days late");
+    }
+
+    @Test
+    void returnReminders_skipEmployeeWhoAlreadySaidTheyReturnedIt() {
+        CorporateCardAssignment overdue = dueOn(TODAY.minusDays(1));
+        when(assignmentRepository.findByAssignedToIsNull()).thenReturn(List.of(overdue));
+        when(auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc(any(), any(), any()))
+                .thenReturn(List.of(com.expense_management_service.entity.AuditLog.builder()
+                        .entityId(overdue.getAssignmentId()).performedAt(TODAY.atStartOfDay()).build()));
+
+        service.sendReturnReminders();
+
+        verify(notificationService, never()).notifyEmployee(any(), any());
+        ArgumentCaptor<com.expense_management_service.service.NotificationDraft> draft =
+                ArgumentCaptor.forClass(com.expense_management_service.service.NotificationDraft.class);
+        verify(notificationService).notifyRole(eq("FINANCE_EXECUTIVE"), draft.capture());
+        assertThat(draft.getValue().message()).contains("employee says it was handed back");
     }
 }

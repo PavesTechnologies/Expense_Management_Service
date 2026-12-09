@@ -34,12 +34,14 @@ public record CorporateCardResponse(
 ) {
     /**
      * The current holder. {@code trip} is the trip the card was given for (null when none was named);
-     * {@code overdue} is true once the expected return date has passed.
+     * {@code overdue} is true once the expected return date has passed. {@code handBackReportedAt} is when the holder
+     * said they handed the card back (Finance still confirms by unassigning); null when they have not.
      */
     public record Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom,
-                         CorporateCardTripResponse trip, LocalDate expectedReturnDate, boolean overdue) {
+                         CorporateCardTripResponse trip, LocalDate expectedReturnDate, boolean overdue,
+                         java.time.LocalDateTime handBackReportedAt) {
         public Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom) {
-            this(assignmentId, employeeId, employeeName, assignedFrom, null, null, false);
+            this(assignmentId, employeeId, employeeName, assignedFrom, null, null, false, null);
         }
     }
 }

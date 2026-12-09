@@ -38,7 +38,10 @@ import com.expense_management_service.repository.GlAccountRepository;
 import com.expense_management_service.security.CurrentUser;
 import com.expense_management_service.security.CurrentUserService;
 import com.expense_management_service.security.RoleConstants;
+import com.expense_management_service.enums.NotificationCategory;
 import com.expense_management_service.service.CorporateCardService;
+import com.expense_management_service.service.NotificationDraft;
+import com.expense_management_service.service.NotificationService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -115,6 +118,18 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     private final AuditLogRepository auditLogRepository;
     private final CurrentUserService currentUserService;
     private final CorporateCardMapper mapper;
+    private final NotificationService notificationService;
+
+    /** Where card notifications send the employee / Finance. */
+    static final String CARDS_LINK = "/expense-management/corporate-cards";
+    static final String EVENT_ASSIGNED = "CORPORATE_CARD_ASSIGNED";
+    static final String EVENT_RETURNED = "CORPORATE_CARD_RETURNED";
+    /** Employee says they handed the card back; stored as an audit row on the assignment (no schema change). */
+    static final String EVENT_HANDBACK = "CORPORATE_CARD_HANDBACK_REPORTED";
+    static final String EVENT_RETURN_DUE = "CORPORATE_CARD_RETURN_DUE";
+    static final String EVENT_OVERDUE = "CORPORATE_CARD_OVERDUE";
+    static final String ASSIGNMENT_ENTITY = "CorporateCardAssignment";
+    private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("dd MMM yyyy, HH:mm");
 
     /** The business clock (business time zone). Tests replace it. */
     @Autowired
@@ -172,12 +187,14 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .collect(Collectors.toMap(a -> a.getCard().getCardId(), Function.identity(), (a, b) -> a));
         Map<String, String> names = employeeNames(holders.values().stream().map(CorporateCardAssignment::getEmployeeId).toList());
         Map<UUID, CorporateCardTripResponse> trips = tripsOf(holders.values());
+        Map<UUID, LocalDateTime> handBacks = handBacksOf(holders.values());
         LocalDate today = LocalDate.now(clock);
         return cardRepository.findAllByOrderByNicknameAsc().stream()
                 .map(card -> {
                     CorporateCardAssignment holder = holders.get(card.getCardId());
                     return holder == null ? mapper.toResponse(card, null, null)
-                            : mapper.toResponse(card, holder, names.get(holder.getEmployeeId()), trips.get(holder.getAssignmentId()), today);
+                            : mapper.toResponse(card, holder, names.get(holder.getEmployeeId()), trips.get(holder.getAssignmentId()),
+                            today, handBacks.get(holder.getAssignmentId()));
                 })
                 .toList();
     }
@@ -279,6 +296,29 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 trimToNull(request.notes()));
         log.info("Assigned corporate card {} to employee {} from {} (trip {})", cardId, employeeId, from,
                 trip == null ? "-" : trip.id());
+
+        // Tell the employee their card is ready; Finance's open Corporate Cards pages refresh on the team push.
+        String forWhat = trip != null ? " for trip " + tripLabel(trip) : "";
+        NotificationDraft assigned = NotificationDraft.builder()
+                .category(NotificationCategory.COMPLETED)
+                .eventType(EVENT_ASSIGNED)
+                .title("Company card assigned: " + card.displayLabel())
+                .message("Finance assigned " + card.displayLabel() + " to you from " + DAY.format(from) + forWhat
+                        + (expectedReturn != null ? ". Return it to Finance by " + DAY.format(expectedReturn) : "")
+                        + ". When you add a card expense, choose How did you pay? → Company card → this card.")
+                .actorName(fullName(employee))
+                .statusLabel("Card assigned")
+                .actionLabel("View my cards")
+                .link(CARDS_LINK)
+                .build();
+        notificationService.notifyEmployee(employeeId, assigned);
+        notificationService.notifyRole(NotificationService.ROLE_FINANCE, assigned.toBuilder()
+                .category(NotificationCategory.INFO)
+                .title("Card " + card.displayLabel() + " assigned to " + fullName(employee))
+                .message(card.displayLabel() + " was assigned to " + fullName(employee) + " from " + DAY.format(from)
+                        + forWhat + ". Any card request for this trip is now handled.")
+                .actionLabel("Open Corporate Cards")
+                .build());
         return mapper.toAssignmentResponse(saved, fullName(employee), trip, LocalDate.now(clock), List.of());
     }
 
@@ -312,6 +352,18 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         String name = employeeName(holder.getEmployeeId());
         audit(cardId, "CORPORATE_CARD_UNASSIGNED", name + " (" + holder.getEmployeeId() + ")", "returned " + returnDate, reason);
         log.info("Unassigned corporate card {} from employee {} (returned {})", cardId, holder.getEmployeeId(), returnDate);
+        notificationService.notifyEmployee(holder.getEmployeeId(), NotificationDraft.builder()
+                .category(NotificationCategory.INFO)
+                .eventType(EVENT_RETURNED)
+                .title("Company card returned: " + card.displayLabel())
+                .message("Finance recorded " + card.displayLabel() + " as returned on " + DAY.format(returnDate)
+                        + ". It can no longer be chosen for new expenses after that date."
+                        + (reason != null ? " Note: " + reason : ""))
+                .actorName(name)
+                .statusLabel("Card returned")
+                .actionLabel("View my cards")
+                .link(CARDS_LINK)
+                .build());
         return mapper.toAssignmentResponse(saved, name, tripsOf(List.of(saved)).get(saved.getAssignmentId()),
                 today, usageOf(saved));
     }
@@ -417,11 +469,13 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         ExpenseReport forReport = report;
         List<CorporateCardAssignment> rows = assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(owner);
         Map<UUID, CorporateCardTripResponse> trips = tripsOf(rows);
+        Map<UUID, LocalDateTime> handBacks = handBacksOf(rows.stream().filter(CorporateCardAssignment::isCurrent).toList());
         return rows.stream()
                 .map(a -> {
                     CorporateCardTripResponse trip = trips.get(a.getAssignmentId());
                     String reason = unavailableReason(a, onDate, forReport, trip);
-                    return mapper.toEmployeeResponse(a, onDate != null && reason == null, trip, reason);
+                    return mapper.toEmployeeResponse(a, onDate != null && reason == null, trip, reason,
+                            handBacks.get(a.getAssignmentId()));
                 })
                 .sorted(Comparator.comparing(EmployeeCorporateCardResponse::selectable).reversed()
                         .thenComparing(Comparator.comparing(EmployeeCorporateCardResponse::current).reversed()))
@@ -751,6 +805,142 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         return card.displayLabel() + ", type " + card.getCardType()
                 + ", GL " + (card.getGlAccount() != null ? card.getGlAccount().getGlAccountCode() : "-")
                 + ", limit " + (card.getCreditLimit() != null ? card.getCreditLimit().toPlainString() : "-");
+    }
+
+    // ------------------------------------------------------------------ return tracking
+
+    @Override
+    public EmployeeCorporateCardResponse reportHandedBack(UUID assignmentId, String note) {
+        String me = currentUserService.getEmployeeId();
+        CorporateCardAssignment holding = assignmentRepository.findById(assignmentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Card assignment not found with id: " + assignmentId));
+        if (me == null || !me.equals(holding.getEmployeeId())) {
+            throw new AccessDeniedException("You can only report the return of a card assigned to you.");
+        }
+        CorporateCard card = holding.getCard();
+        if (!holding.isCurrent()) {
+            throw new BusinessRuleViolationException("Finance already recorded " + card.displayLabel() + " as returned on "
+                    + DAY.format(holding.getAssignedTo()) + ".");
+        }
+        LocalDateTime now = LocalDateTime.now(clock);
+        LocalDateTime last = handBacksOf(List.of(holding)).get(assignmentId);
+        if (last != null && last.plusHours(24).isAfter(now)) {
+            throw new BusinessRuleViolationException("You told Finance on " + WHEN.format(last)
+                    + ". They will confirm once they check the card. You can send a reminder after "
+                    + WHEN.format(last.plusHours(24)) + ".");
+        }
+
+        String cleanNote = trimToNull(note);
+        String name = employeeName(me);
+        auditLogRepository.save(AuditLog.builder()
+                .entityName(ASSIGNMENT_ENTITY)
+                .entityId(assignmentId)
+                .action(EVENT_HANDBACK)
+                .newValue(name + " (" + me + ") says " + card.displayLabel() + " was handed back to Finance")
+                .reason(cleanNote)
+                .performedBy(currentUserService.getActorId())
+                .performedAt(now)
+                .source(AuditSource.EMPLOYEE)
+                .build());
+        notificationService.notifyRole(NotificationService.ROLE_FINANCE, NotificationDraft.builder()
+                .category(NotificationCategory.ACTION_REQUIRED)
+                .eventType(EVENT_HANDBACK)
+                .title((last != null ? "Reminder: " : "") + name + " handed back " + card.displayLabel())
+                .message(name + " says they handed back " + card.displayLabel() + "."
+                        + (cleanNote != null ? " Note: " + cleanNote : "")
+                        + " Check you have the card, then click Unassign on it to record the return.")
+                .actorName(name)
+                .statusLabel("Return to confirm")
+                .actionLabel("Confirm return")
+                .link(CARDS_LINK + "?filter=ASSIGNED")
+                .build());
+        log.info("Employee {} reported handing back corporate card {} (assignment {})", me, card.getCardId(), assignmentId);
+        return mapper.toEmployeeResponse(holding, false, tripsOf(List.of(holding)).get(assignmentId), null, now);
+    }
+
+    @Override
+    public int sendReturnReminders() {
+        LocalDate today = LocalDate.now(clock);
+        List<CorporateCardAssignment> held = assignmentRepository.findByAssignedToIsNull().stream()
+                .filter(a -> a.getExpectedReturnDate() != null && a.getCard() != null)
+                .toList();
+        if (held.isEmpty()) {
+            return 0;
+        }
+        Map<String, String> names = employeeNames(held.stream().map(CorporateCardAssignment::getEmployeeId).toList());
+        Map<UUID, LocalDateTime> handBacks = handBacksOf(held);
+        int sent = 0;
+        List<String> overdueLines = new ArrayList<>();
+
+        for (CorporateCardAssignment a : held) {
+            LocalDate due = a.getExpectedReturnDate();
+            String label = a.getCard().displayLabel();
+            String name = names.getOrDefault(a.getEmployeeId(), a.getEmployeeId());
+            boolean saidReturned = handBacks.containsKey(a.getAssignmentId());
+
+            if (due.equals(today.plusDays(1)) || due.equals(today)) {
+                boolean tomorrow = due.isAfter(today);
+                notificationService.notifyEmployee(a.getEmployeeId(), NotificationDraft.builder()
+                        .category(NotificationCategory.ACTION_REQUIRED)
+                        .eventType(EVENT_RETURN_DUE)
+                        .title("Return " + label + (tomorrow ? " by tomorrow" : " today"))
+                        .message("Please hand " + label + " back to Finance by " + DAY.format(due)
+                                + ". Once you have, click \"I've handed it back\" on Corporate Cards so Finance can confirm.")
+                        .statusLabel(tomorrow ? "Due tomorrow" : "Due today")
+                        .actionLabel("View my cards")
+                        .link(CARDS_LINK)
+                        .build());
+                sent++;
+            } else if (CorporateCardMapper.isOverdue(a, today)) {
+                long days = java.time.temporal.ChronoUnit.DAYS.between(due, today);
+                overdueLines.add(name + " - " + label + ", due " + DAY.format(due) + " (" + days + " day" + (days == 1 ? "" : "s")
+                        + " late" + (saidReturned ? "; employee says it was handed back" : "") + ")");
+                if (!saidReturned) { // they already did their part; Finance has to confirm
+                    notificationService.notifyEmployee(a.getEmployeeId(), NotificationDraft.builder()
+                            .category(NotificationCategory.ACTION_REQUIRED)
+                            .eventType(EVENT_OVERDUE)
+                            .title("Overdue: return " + label)
+                            .message(label + " was due back to Finance on " + DAY.format(due) + " (" + days + " day"
+                                    + (days == 1 ? "" : "s") + " ago). Please return it, or ask Finance to extend the date."
+                                    + " If you already returned it, click \"I've handed it back\" on Corporate Cards.")
+                            .statusLabel("Overdue")
+                            .actionLabel("View my cards")
+                            .link(CARDS_LINK)
+                            .build());
+                    sent++;
+                }
+            }
+        }
+
+        if (!overdueLines.isEmpty()) {
+            notificationService.notifyRole(NotificationService.ROLE_FINANCE, NotificationDraft.builder()
+                    .category(NotificationCategory.ACTION_REQUIRED)
+                    .eventType(EVENT_OVERDUE)
+                    .title(overdueLines.size() + " company card" + (overdueLines.size() == 1 ? " is" : "s are") + " overdue")
+                    .message("Not yet returned: " + String.join("; ", overdueLines)
+                            + ". Collect them, or unassign the ones you already have.")
+                    .statusLabel("Overdue")
+                    .actionLabel("View overdue cards")
+                    .link(CARDS_LINK + "?filter=OVERDUE")
+                    .build());
+            sent++;
+        }
+        log.info("Corporate card return reminders: {} notification(s), {} overdue card(s)", sent, overdueLines.size());
+        return sent;
+    }
+
+    /** When each holding's holder last said they handed the card back (only holdings that have such a report). */
+    private Map<UUID, LocalDateTime> handBacksOf(Collection<CorporateCardAssignment> holdings) {
+        List<UUID> ids = holdings.stream().map(CorporateCardAssignment::getAssignmentId).filter(Objects::nonNull).toList();
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        Map<UUID, LocalDateTime> out = new LinkedHashMap<>();
+        auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc(ASSIGNMENT_ENTITY, EVENT_HANDBACK, ids)
+                .stream()
+                .filter(row -> row.getPerformedAt() != null)
+                .forEach(row -> out.putIfAbsent(row.getEntityId(), row.getPerformedAt()));
+        return out;
     }
 
     private void audit(UUID cardId, String action, String oldValue, String newValue, String reason) {

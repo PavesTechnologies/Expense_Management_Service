@@ -11,8 +11,10 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Employees ask Finance for a company card before a trip. Finance still chooses the card and assigns it
- * ({@link CorporateCardService#assign}); a request only notifies them.
+ * Employees ask for a company card before a trip. The request goes to their reporting manager first; once the manager
+ * approves it, it reaches Finance (Finance Executive, Finance and Admin inboxes and the Corporate Cards pending list).
+ * Finance still chooses the card and assigns it ({@link CorporateCardService#assign}); a request only notifies them.
+ * An employee with no reporting manager on record goes straight to Finance.
  * <p>
  * Two ways to ask, both before the trip ends:
  * <ul>
@@ -32,7 +34,10 @@ public interface CorporateCardTripRequestService {
     /** Whether the caller can request a card for their trip, and why not. */
     CorporateCardTripRequestStatus status(String tripType, UUID tripId);
 
-    /** Records the request and notifies Finance and Admin. Refused when {@link #status} says it cannot be sent. */
+    /**
+     * Records the request and notifies the reporting manager (a reminder after the manager approved goes to Finance).
+     * Refused when {@link #status} says it cannot be sent.
+     */
     CorporateCardTripRequestStatus request(CorporateCardTripRequest request);
 
     /** Request a card for an upcoming trip that has no report or advance yet. */
@@ -49,8 +54,22 @@ public interface CorporateCardTripRequestService {
     CorporateCardPlannedTripResponse plannedRequest(UUID requestId);
 
     /**
-     * Requests from the last 60 days still waiting for a card, oldest first: no card assigned for them since the
-     * request, and the trip neither ended nor closed. One row per trip (its latest request).
+     * Requests from the last 60 days approved by the reporting manager and still waiting for a card, oldest first: no
+     * card assigned for them since the request, and the trip neither ended nor closed. One row per trip (its latest
+     * request).
      */
     List<CorporateCardPendingRequest> pendingRequests();
+
+    /**
+     * Requests from the caller's direct reports waiting for the caller's decision as their reporting manager, oldest
+     * first. Same window and "still open" rules as {@link #pendingRequests}.
+     */
+    List<CorporateCardPendingRequest> managerPendingRequests();
+
+    /**
+     * The reporting manager approves (it then goes to Finance) or rejects (a reason is required; the employee is told
+     * and can ask again) a request waiting for them. {@code requestId} is the {@code requestId} of
+     * {@link #managerPendingRequests}.
+     */
+    CorporateCardPendingRequest decide(UUID requestId, boolean approve, String note);
 }

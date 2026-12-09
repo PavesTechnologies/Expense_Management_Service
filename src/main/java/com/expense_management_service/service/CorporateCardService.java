@@ -64,6 +64,18 @@ public interface CorporateCardService {
     /** Cards currently held by the calling manager's direct reports. */
     List<CorporateCardResponse> teamCards();
 
+    /**
+     * Employee: tell Finance they handed back a card they still hold. Nothing changes on the card; Finance confirms by
+     * unassigning it. Refused for a card the caller does not hold, and repeated at most once a day.
+     */
+    EmployeeCorporateCardResponse reportHandedBack(UUID assignmentId, String note);
+
+    /**
+     * Daily job: reminds holders whose card is due back tomorrow or is overdue, and sends Finance one summary of the
+     * overdue cards. Returns how many notifications were sent.
+     */
+    int sendReturnReminders();
+
     // ---- Expense lines ----
 
     /**

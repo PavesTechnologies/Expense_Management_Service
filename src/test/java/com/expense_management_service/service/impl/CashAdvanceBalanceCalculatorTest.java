@@ -123,6 +123,58 @@ class CashAdvanceBalanceCalculatorTest {
         assertNull(n.stored());
         assertNull(n.difference());
         assertFalse(found.stream().anyMatch(x -> x.advanceId().equals(ok)));
+        assertEquals(CashAdvanceBalanceCalculator.Drift.BALANCE_MISMATCH, d.problem());
+        assertEquals(CashAdvanceBalanceCalculator.Drift.BALANCE_NOT_STORED, n.problem());
+    }
+
+    @Test
+    void findDrift_flagsClosedAdvanceWithNoSettlementRecords_evenThoughStoredBalanceIsZero() {
+        // The unexplained-closure case: CLOSED with balance 0, but no offset or repayment accounts for the amount.
+        UUID id = UUID.randomUUID();
+        CashAdvance closed = advance(id, "18000.00", "0.00");
+        closed.setStatus("CLOSED");
+        closed.setAdvanceNumber("CA-77");
+        when(adjustmentRepository.findByCashAdvance_AdvanceIdIn(any())).thenReturn(List.of());
+        when(repaymentRepository.findByCashAdvance_AdvanceIdIn(any())).thenReturn(List.of());
+
+        List<CashAdvanceBalanceCalculator.Drift> found = calculator().findDrift(List.of(closed));
+
+        assertEquals(1, found.size());
+        CashAdvanceBalanceCalculator.Drift d = found.get(0);
+        assertEquals(CashAdvanceBalanceCalculator.Drift.CLOSED_WITH_BALANCE_OWED, d.problem());
+        assertEquals("CA-77", d.advanceNumber());
+        assertEquals("CLOSED", d.status());
+        assertEquals(0, new BigDecimal("18000.00").compareTo(d.computed()));
+    }
+
+    @Test
+    void findDrift_flagsClosedWithBalanceOwed_evenWhenStoredBalanceAgrees() {
+        UUID id = UUID.randomUUID();
+        CashAdvance closed = advance(id, "1000.00", "400.00");   // records also say 400
+        closed.setStatus("CLOSED");
+        when(adjustmentRepository.findByCashAdvance_AdvanceIdIn(any())).thenReturn(List.of(offset(closed, "600.00", false)));
+        when(repaymentRepository.findByCashAdvance_AdvanceIdIn(any())).thenReturn(List.of());
+
+        List<CashAdvanceBalanceCalculator.Drift> found = calculator().findDrift(List.of(closed));
+
+        assertEquals(1, found.size());
+        assertEquals(CashAdvanceBalanceCalculator.Drift.CLOSED_WITH_BALANCE_OWED, found.get(0).problem());
+        assertEquals(0, BigDecimal.ZERO.compareTo(found.get(0).difference()));
+    }
+
+    @Test
+    void findDrift_ignoresProperlyClosedAdvance_andSubUnitResidue() {
+        UUID settled = UUID.randomUUID();
+        UUID residue = UUID.randomUUID();
+        CashAdvance a = advance(settled, "1000.00", "0.00");
+        a.setStatus("CLOSED");
+        CashAdvance b = advance(residue, "1000.004", "0.004");   // rounds to 0.00 at INR precision
+        b.setStatus("CLOSED");
+        when(adjustmentRepository.findByCashAdvance_AdvanceIdIn(any())).thenReturn(List.of(
+                offset(a, "700.00", false), offset(b, "1000.00", false)));
+        when(repaymentRepository.findByCashAdvance_AdvanceIdIn(any())).thenReturn(List.of(repayment(a, "300.00")));
+
+        assertTrue(calculator().findDrift(List.of(a, b)).isEmpty());
     }
 
     @Test

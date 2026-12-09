@@ -26,6 +26,8 @@ public record EmployeeCorporateCardResponse(
         CorporateCardTripResponse trip,
         LocalDate expectedReturnDate,
         /** Why the card cannot be chosen on the asked date/report; null when it can (or nothing was asked). */
-        String unavailableReason
+        String unavailableReason,
+        /** When the employee told Finance they handed this card back; null when they have not (or it is returned). */
+        java.time.LocalDateTime handBackReportedAt
 ) {
 }

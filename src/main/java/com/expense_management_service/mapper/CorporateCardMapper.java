@@ -34,6 +34,13 @@ public class CorporateCardMapper {
     /** {@code trip} is the holder's trip (null when none); {@code today} decides whether the card is overdue. */
     public CorporateCardResponse toResponse(CorporateCard card, CorporateCardAssignment current, String holderName,
                                             CorporateCardTripResponse trip, LocalDate today) {
+        return toResponse(card, current, holderName, trip, today, null);
+    }
+
+    /** As above; {@code handBackReportedAt} is when the holder said they handed the card back (null when not). */
+    public CorporateCardResponse toResponse(CorporateCard card, CorporateCardAssignment current, String holderName,
+                                            CorporateCardTripResponse trip, LocalDate today,
+                                            java.time.LocalDateTime handBackReportedAt) {
         var gl = card.getGlAccount();
         var currency = card.getCurrency();
         return new CorporateCardResponse(
@@ -56,7 +63,7 @@ public class CorporateCardMapper {
                 card.displayLabel(),
                 current == null ? null : new CorporateCardResponse.Holder(current.getAssignmentId(),
                         current.getEmployeeId(), holderName, current.getAssignedFrom(),
-                        trip, current.getExpectedReturnDate(), isOverdue(current, today)),
+                        trip, current.getExpectedReturnDate(), isOverdue(current, today), handBackReportedAt),
                 card.getCreatedBy(),
                 card.getCreatedAt(),
                 card.getUpdatedAt());
@@ -96,6 +103,12 @@ public class CorporateCardMapper {
 
     public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable,
                                                             CorporateCardTripResponse trip, String unavailableReason) {
+        return toEmployeeResponse(a, selectable, trip, unavailableReason, null);
+    }
+
+    public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable,
+                                                            CorporateCardTripResponse trip, String unavailableReason,
+                                                            java.time.LocalDateTime handBackReportedAt) {
         CorporateCard card = a.getCard();
         return new EmployeeCorporateCardResponse(
                 card.getCardId(),
@@ -113,7 +126,8 @@ public class CorporateCardMapper {
                 selectable,
                 trip,
                 a.getExpectedReturnDate(),
-                selectable ? null : unavailableReason);
+                selectable ? null : unavailableReason,
+                a.isCurrent() ? handBackReportedAt : null);
     }
 
     /** Still held after the day it was due back. False when no date was given or {@code today} is unknown. */

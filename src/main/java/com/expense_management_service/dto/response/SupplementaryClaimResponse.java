@@ -11,6 +11,8 @@ public record SupplementaryClaimResponse(
         String claimNumber,
         UUID reportId,
         String reportNumber,
+        /** The original report's title, so the employee sees what the claim is for instead of a reference number. */
+        String reportTitle,
         /** Start and end of the original report's trip or event period. Expense dates must fall inside it. */
         LocalDate reportTripStart,
         LocalDate reportTripEnd,

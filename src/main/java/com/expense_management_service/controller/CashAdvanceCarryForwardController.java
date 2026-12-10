@@ -28,7 +28,7 @@ import org.springframework.web.bind.annotation.RequestParam;
  * Carry-forward of a cash advance's unspent balance to another advance. Proposal is open to the employee and Finance;
  * approval and rejection are open to the source advance's manager and Finance; reversal is Finance only. The server
  * refuses approval by the requester and approval by anyone other than the source's manager or Finance.
- * The feature is off until {@code expense.carry-forward.enabled=true}.
+ * The feature is on by default; the server setting {@code expense.carry-forward.enabled=false} turns it off.
  */
 @RestController
 @RequestMapping("/xms/cash-advance-carry-forwards")

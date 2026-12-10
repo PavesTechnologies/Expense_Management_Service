@@ -46,7 +46,8 @@ import com.expense_management_service.dto.response.CarryForwardReadyResponse;
  * amount to the destination's {@code carriedInAmount}. The destination's obligation includes that amount when it is
  * disbursed. Reversal undoes both sides, with its own audit entries; no row is deleted.
  *
- * <p>The whole feature is off until {@code expense.carry-forward.enabled=true}, because the review-cycle boundaries
+ * <p>The feature is on by default; {@code expense.carry-forward.enabled=false} switches it off (a server setting, not
+ * something an employee can change). It was originally gated because the review-cycle boundaries
  * that gate cross-cycle allocations are not confirmed by Finance yet.
  */
 @Service
@@ -73,7 +74,7 @@ public class CashAdvanceCarryForwardService {
     private final CurrentUserService currentUserService;
     private final com.expense_management_service.repository.CashAdvanceAdjustmentRepository adjustmentRepository;
 
-    @Value("${expense.carry-forward.enabled:false}")
+    @Value("${expense.carry-forward.enabled:true}")
     private boolean enabled = false;
 
     /**

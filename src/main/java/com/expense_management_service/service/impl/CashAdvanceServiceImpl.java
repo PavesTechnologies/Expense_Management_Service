@@ -131,6 +131,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         validateRoundAmount(request.amount());
 
         CashAdvance entity = cashAdvanceMapper.toEntity(request);
+        assertSettlementAfterTrip(entity);
         entity.setRequestedAmount(request.amount());
 
         Currency currency = findCurrency(request.currencyId());
@@ -230,6 +231,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         validateAndExtractFutureDate(request);
 
         cashAdvanceMapper.updateEntity(entity, request);
+        assertSettlementAfterTrip(entity);
         applyAllocationRules(entity, request);
         // Same default as create: an edit that doesn't send baseAmount must not blank it.
         if (entity.getBaseAmount() == null) {
@@ -674,6 +676,9 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
                     "Settlement due date must be a future date."
             );
         }
+
+        // A draft saved before this rule existed is checked again here, so it cannot go to approval with a bad date.
+        assertSettlementAfterTrip(entity);
 
         resolveAndSetManager(entity);
 
@@ -1727,6 +1732,20 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         return dueDate;
     }
 
+
+    /**
+     * The advance is settled with the trip's bills, so it cannot fall due before the trip is over: the settlement date
+     * must be after the expected trip end. Skipped when either date is not given.
+     */
+    private void assertSettlementAfterTrip(CashAdvance entity) {
+        LocalDate due = entity.getSettlementDueDate();
+        LocalDate tripEnd = entity.getExpectedTripEndDate();
+        if (due != null && tripEnd != null && !due.isAfter(tripEnd)) {
+            throw new BusinessRuleViolationException(
+                    "Settlement date must be after the trip ends (" + tripEnd + ")."
+            );
+        }
+    }
 
     // ============================================================
     // MANAGER

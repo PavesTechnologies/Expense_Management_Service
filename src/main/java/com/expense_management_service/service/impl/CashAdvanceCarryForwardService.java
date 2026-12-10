@@ -410,6 +410,13 @@ public class CashAdvanceCarryForwardService {
         return new SetOffPreview(already.add(held.add(more).min(wanted).min(canCarry).max(BigDecimal.ZERO)), null);
     }
 
+    /** Logs at startup whether carry-forward is on, so a "disabled" error can be traced to the running config. */
+    @jakarta.annotation.PostConstruct
+    void logEnabled() {
+        org.slf4j.LoggerFactory.getLogger(CashAdvanceCarryForwardService.class)
+                .info("Carry-forward feature (expense.carry-forward.enabled): {}", enabled ? "ENABLED" : "DISABLED");
+    }
+
     /** True when the carry-forward feature is switched on ({@code expense.carry-forward.enabled}). */
     public boolean isEnabled() {
         return enabled;

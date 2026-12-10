@@ -274,6 +274,43 @@ class CashAdvanceServiceImplTest {
     }
 
     @Test
+    void submit_isRefused_whenSettlementDateIsBeforeTheTripEnds() {
+        CashAdvance advance = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("1500.00"))
+                .currency(testCurrency)
+                .expectedTripStartDate(LocalDate.now().plusDays(2))
+                .expectedTripEndDate(LocalDate.now().plusDays(20))
+                .settlementDueDate(LocalDate.now().plusDays(3))
+                .status("DRAFT")
+                .build();
+        when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
+
+        BusinessRuleViolationException ex =
+                assertThrows(BusinessRuleViolationException.class, () -> cashAdvanceService.submit(advanceId));
+        assertTrue(ex.getMessage().contains("after the trip ends"));
+        verify(cashAdvanceRepository, never()).save(any(CashAdvance.class));
+    }
+
+    @Test
+    void submit_isRefused_whenSettlementDateIsTheTripEndDay() {
+        LocalDate tripEnd = LocalDate.now().plusDays(10);
+        CashAdvance advance = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("1500.00"))
+                .currency(testCurrency)
+                .expectedTripEndDate(tripEnd)
+                .settlementDueDate(tripEnd)
+                .status("DRAFT")
+                .build();
+        when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
+
+        assertThrows(BusinessRuleViolationException.class, () -> cashAdvanceService.submit(advanceId));
+    }
+
+    @Test
     void approve_shouldChangeStatusToPendingFinanceApprovalWhenManagerApproves() {
         CashAdvance advance = CashAdvance.builder()
                 .advanceId(advanceId)

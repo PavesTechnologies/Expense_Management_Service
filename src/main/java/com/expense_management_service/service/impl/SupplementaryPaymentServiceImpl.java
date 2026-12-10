@@ -221,6 +221,9 @@ public class SupplementaryPaymentServiceImpl implements SupplementaryPaymentServ
                 p.getRequestedAt(), p.getPaidBy(), p.getPaidAt(), p.getBankReference(), p.getPaymentMethod(),
                 p.getPaymentDate(),
                 p.getClaim().getOriginal() == null ? null : p.getClaim().getOriginal().getReportNumber(),
+                p.getClaim().getOriginal() == null ? null : p.getClaim().getOriginal().getTitle(),
+                p.getClaim().getOriginal() == null || p.getClaim().getOriginal().getCostCenter() == null
+                        ? null : p.getClaim().getOriginal().getCostCenter().getCostCenterName(),
                 p.getClaim().getTotalAmount(),
                 p.getClaim().getAdvanceOffsetAmount() == null ? BigDecimal.ZERO : p.getClaim().getAdvanceOffsetAmount(),
                 p.getClaim().getSubmittedAt(),

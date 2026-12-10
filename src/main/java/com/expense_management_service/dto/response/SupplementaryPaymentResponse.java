@@ -24,6 +24,9 @@ public record SupplementaryPaymentResponse(
         LocalDate paymentDate,
         /** The settled report the missed expenses belong to. */
         String reportNumber,
+        /** The settled report's title and cost center, so AP sees what the claim is for without a reference number. */
+        String reportTitle,
+        String costCenterName,
         /** What the employee claimed in total; amount = claimTotal - advanceOffsetAmount. */
         BigDecimal claimTotal,
         /** Part of the claim set against the cash advance's carried-forward balance (zero when none). */

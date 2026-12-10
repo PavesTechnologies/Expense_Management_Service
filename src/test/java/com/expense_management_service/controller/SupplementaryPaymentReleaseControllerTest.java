@@ -3,6 +3,7 @@ package com.expense_management_service.controller;
 import com.expense_management_service.config.SecurityConfig;
 import com.expense_management_service.security.JwtAuthConverter;
 import com.expense_management_service.service.ReceiptReleaseService;
+import com.expense_management_service.service.SupplementaryClaimService;
 import com.expense_management_service.service.SupplementaryPaymentService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -37,6 +38,10 @@ class SupplementaryPaymentReleaseControllerTest {
 
     @MockitoBean
     private ReceiptReleaseService releaseService;
+
+    /** The AP controller also serves the claim detail behind each payment. */
+    @MockitoBean
+    private SupplementaryClaimService claimService;
 
     @MockitoBean
     private JwtDecoder jwtDecoder;

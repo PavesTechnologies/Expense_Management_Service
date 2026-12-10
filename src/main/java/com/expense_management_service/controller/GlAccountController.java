@@ -46,7 +46,8 @@ public class GlAccountController {
     }
 
     @GetMapping("/active")
-    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','MANAGER')")
+    // FINANCE_EXECUTIVE: picks the settlement GL account when adding / editing a corporate card.
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE','MANAGER')")
     public ApiResponse<List<GlAccountResponse>> getActive() {
         return ApiResponse.success(glAccountService.getActiveAccounts());
     }

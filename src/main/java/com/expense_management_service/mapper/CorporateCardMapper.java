@@ -41,7 +41,6 @@ public class CorporateCardMapper {
     public CorporateCardResponse toResponse(CorporateCard card, CorporateCardAssignment current, String holderName,
                                             CorporateCardTripResponse trip, LocalDate today,
                                             java.time.LocalDateTime handBackReportedAt) {
-        var gl = card.getGlAccount();
         var currency = card.getCurrency();
         return new CorporateCardResponse(
                 card.getCardId(),
@@ -51,9 +50,6 @@ public class CorporateCardMapper {
                 card.getNetwork() != null ? card.getNetwork().name() : null,
                 card.getIssuingBank(),
                 card.getCardType() != null ? card.getCardType().name() : null,
-                gl != null ? gl.getGlAccountId() : null,
-                gl != null ? gl.getGlAccountCode() : null,
-                gl != null ? gl.getGlAccountName() : null,
                 currency != null ? currency.getCurrencyId() : null,
                 currency != null ? currency.getCurrencyCode() : null,
                 card.getCreditLimit(),

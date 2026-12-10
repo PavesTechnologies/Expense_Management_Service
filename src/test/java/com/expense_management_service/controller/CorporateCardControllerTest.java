@@ -58,19 +58,19 @@ class CorporateCardControllerTest {
 
     private static CorporateCardResponse sample() {
         return new CorporateCardResponse(UUID.randomUUID(), "Travel Pool 1", "4321", "•••• 4321", "VISA", "HDFC Bank",
-                "SHARED_POOL", UUID.randomUUID(), "GL-2100", "Card liability", null, null, null, "ACTIVE", null, null,
+                "SHARED_POOL", null, null, null, "ACTIVE", null, null,
                 "HDFC Bank VISA •••• 4321 (Travel Pool 1)", null, "9000001", LocalDateTime.now(), LocalDateTime.now());
     }
 
     private String body() throws Exception {
         return objectMapper.writeValueAsString(new CorporateCardRequest("Travel Pool 1", "4321", CardNetwork.VISA,
-                "HDFC Bank", CorporateCardType.SHARED_POOL, UUID.randomUUID(), null, null, null));
+                "HDFC Bank", CorporateCardType.SHARED_POOL, null, null, null));
     }
 
     @Test
-    void create_allowedForAdminAndFinance() throws Exception {
+    void create_allowedForAdminFinanceAndFinanceExecutive() throws Exception {
         when(corporateCardService.create(any())).thenReturn(sample());
-        for (String role : List.of(ROLE_ADMIN, ROLE_FINANCE)) {
+        for (String role : List.of(ROLE_ADMIN, ROLE_FINANCE, ROLE_FINANCE_EXECUTIVE)) {
             mockMvc.perform(post("/xms/admin/corporate-cards").with(jwt().authorities(new SimpleGrantedAuthority(role)))
                             .contentType("application/json").content(body()))
                     .andExpect(status().isCreated())
@@ -79,8 +79,8 @@ class CorporateCardControllerTest {
     }
 
     @Test
-    void create_forbiddenForEmployeeManagerAndFinanceExecutive() throws Exception {
-        for (String role : List.of(ROLE_GENERAL, ROLE_MANAGER, ROLE_FINANCE_EXECUTIVE)) {
+    void create_forbiddenForEmployeeAndManager() throws Exception {
+        for (String role : List.of(ROLE_GENERAL, ROLE_MANAGER)) {
             mockMvc.perform(post("/xms/admin/corporate-cards").with(jwt().authorities(new SimpleGrantedAuthority(role)))
                             .contentType("application/json").content(body()))
                     .andExpect(status().isForbidden());

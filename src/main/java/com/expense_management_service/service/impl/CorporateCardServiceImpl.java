@@ -20,7 +20,6 @@ import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.Currency;
 import com.expense_management_service.entity.EmployeeCache;
 import com.expense_management_service.entity.ExpenseReport;
-import com.expense_management_service.entity.GlAccount;
 import com.expense_management_service.enums.AuditSource;
 import com.expense_management_service.enums.CorporateCardStatus;
 import com.expense_management_service.enums.EmployeePaymentMethod;
@@ -34,7 +33,6 @@ import com.expense_management_service.repository.CurrencyRepository;
 import com.expense_management_service.repository.EmployeeCacheRepository;
 import com.expense_management_service.repository.ExpenseLineItemRepository;
 import com.expense_management_service.repository.ExpenseReportRepository;
-import com.expense_management_service.repository.GlAccountRepository;
 import com.expense_management_service.security.CurrentUser;
 import com.expense_management_service.security.CurrentUserService;
 import com.expense_management_service.security.RoleConstants;
@@ -96,7 +94,6 @@ import java.util.stream.Collectors;
 public class CorporateCardServiceImpl implements CorporateCardService {
 
     static final String ENTITY = "CorporateCard";
-    private static final String GL_ACTIVE = "ACTIVE";
     private static final String EMPLOYMENT_ACTIVE = "Active";
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("dd MMM yyyy");
     /** Reports that are finished or dead: a card is never given for them. */
@@ -109,7 +106,6 @@ public class CorporateCardServiceImpl implements CorporateCardService {
 
     private final CorporateCardRepository cardRepository;
     private final CorporateCardAssignmentRepository assignmentRepository;
-    private final GlAccountRepository glAccountRepository;
     private final CurrencyRepository currencyRepository;
     private final EmployeeCacheRepository employeeCacheRepository;
     private final ExpenseLineItemRepository expenseLineItemRepository;
@@ -144,7 +140,6 @@ public class CorporateCardServiceImpl implements CorporateCardService {
 
         CorporateCard card = new CorporateCard();
         mapper.applyRequest(card, request);
-        card.setGlAccount(findActiveGlAccount(request.glAccountId()));
         card.setCurrency(findCurrency(request.currencyId()));
         card.setStatus(CorporateCardStatus.ACTIVE);
         card.setCreatedBy(currentUserService.getActorId());
@@ -166,7 +161,6 @@ public class CorporateCardServiceImpl implements CorporateCardService {
 
         String before = describe(card);
         mapper.applyRequest(card, request);
-        card.setGlAccount(findActiveGlAccount(request.glAccountId()));
         card.setCurrency(findCurrency(request.currencyId()));
 
         CorporateCard saved = cardRepository.save(card);
@@ -435,12 +429,18 @@ public class CorporateCardServiceImpl implements CorporateCardService {
             return List.of();
         }
         String id = employeeId.trim();
+        LocalDate today = LocalDate.now(clock);
         List<CorporateCardTripResponse> trips = new ArrayList<>();
-        expenseReportRepository.findByEmployeeIdAndReportStatusNotIn(id, CLOSED_TRIP_REPORTS)
-                .forEach(r -> trips.add(toTrip(r)));
+        // Only upcoming or ongoing trips: a trip whose end date has passed is done, even if its status is still open.
+        expenseReportRepository.findByEmployeeIdAndReportStatusNotIn(id, CLOSED_TRIP_REPORTS).stream()
+                .map(CorporateCardServiceImpl::toTrip)
+                .filter(t -> t.endDate() == null || !t.endDate().isBefore(today))
+                .forEach(trips::add);
         cashAdvanceRepository.findByEmployeeId(id).stream()
                 .filter(a -> !isClosedAdvance(a))
-                .forEach(a -> trips.add(toTrip(a)));
+                .map(CorporateCardServiceImpl::toTrip)
+                .filter(t -> t.endDate() == null || !t.endDate().isBefore(today))
+                .forEach(trips::add);
         trips.sort(Comparator.comparing(CorporateCardTripResponse::startDate, Comparator.nullsLast(Comparator.reverseOrder()))
                 .thenComparing(CorporateCardTripResponse::reference, Comparator.nullsLast(Comparator.naturalOrder())));
         return trips;
@@ -766,14 +766,6 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .orElseThrow(() -> new ResourceNotFoundException("Corporate card not found with id: " + cardId));
     }
 
-    private GlAccount findActiveGlAccount(UUID glAccountId) {
-        GlAccount gl = glAccountRepository.findById(glAccountId)
-                .orElseThrow(() -> new ResourceNotFoundException("GL account not found with id: " + glAccountId));
-        if (gl.getStatus() != null && !GL_ACTIVE.equalsIgnoreCase(gl.getStatus())) {
-            throw new IllegalArgumentException("GL account " + gl.getGlAccountCode() + " is not active.");
-        }
-        return gl;
-    }
 
     private Currency findCurrency(UUID currencyId) {
         if (currencyId == null) {
@@ -803,8 +795,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
 
     private String describe(CorporateCard card) {
         return card.displayLabel() + ", type " + card.getCardType()
-                + ", GL " + (card.getGlAccount() != null ? card.getGlAccount().getGlAccountCode() : "-")
-                + ", limit " + (card.getCreditLimit() != null ? card.getCreditLimit().toPlainString() : "-");
+                        + ", limit " + (card.getCreditLimit() != null ? card.getCreditLimit().toPlainString() : "-");
     }
 
     // ------------------------------------------------------------------ return tracking

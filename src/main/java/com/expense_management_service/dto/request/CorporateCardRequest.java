@@ -21,8 +21,6 @@ public record CorporateCardRequest(
         @NotNull CardNetwork network,
         @NotBlank @Size(max = 100) String issuingBank,
         @NotNull CorporateCardType cardType,
-        /** The corporate card liability GL account. */
-        @NotNull UUID glAccountId,
         UUID currencyId,
         @DecimalMin(value = "0.00", inclusive = false, message = "must be greater than 0") BigDecimal creditLimit,
         @Size(max = 500) String notes

@@ -12,7 +12,6 @@ import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.EmployeeCache;
-import com.expense_management_service.entity.GlAccount;
 import com.expense_management_service.enums.CardNetwork;
 import com.expense_management_service.enums.CorporateCardStatus;
 import com.expense_management_service.enums.CorporateCardType;
@@ -26,7 +25,6 @@ import com.expense_management_service.repository.CurrencyRepository;
 import com.expense_management_service.repository.EmployeeCacheRepository;
 import com.expense_management_service.repository.ExpenseLineItemRepository;
 import com.expense_management_service.repository.ExpenseReportRepository;
-import com.expense_management_service.repository.GlAccountRepository;
 import com.expense_management_service.security.CurrentUser;
 import com.expense_management_service.security.CurrentUserService;
 import org.junit.jupiter.api.BeforeEach;
@@ -64,7 +62,6 @@ class CorporateCardServiceImplTest {
 
     @Mock private CorporateCardRepository cardRepository;
     @Mock private CorporateCardAssignmentRepository assignmentRepository;
-    @Mock private GlAccountRepository glAccountRepository;
     @Mock private CurrencyRepository currencyRepository;
     @Mock private EmployeeCacheRepository employeeCacheRepository;
     @Mock private ExpenseLineItemRepository expenseLineItemRepository;
@@ -76,20 +73,18 @@ class CorporateCardServiceImplTest {
 
     private CorporateCardServiceImpl service;
     private CorporateCard card;
-    private GlAccount gl;
 
     @BeforeEach
     void setUp() {
-        service = new CorporateCardServiceImpl(cardRepository, assignmentRepository, glAccountRepository, currencyRepository,
+        service = new CorporateCardServiceImpl(cardRepository, assignmentRepository, currencyRepository,
                 employeeCacheRepository, expenseLineItemRepository, expenseReportRepository, cashAdvanceRepository, auditLogRepository,
                 currentUserService, new CorporateCardMapper(), notificationService);
         ReflectionTestUtils.setField(service, "clock",
                 Clock.fixed(TODAY.atStartOfDay(ZoneId.of("Asia/Kolkata")).toInstant(), ZoneId.of("Asia/Kolkata")));
 
-        gl = GlAccount.builder().glAccountId(UUID.randomUUID()).glAccountCode("GL-2100").glAccountName("Card liability").status("ACTIVE").build();
         card = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Travel Pool 1").lastFour("4321")
                 .network(CardNetwork.VISA).issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL)
-                .glAccount(gl).status(CorporateCardStatus.ACTIVE).build();
+                .status(CorporateCardStatus.ACTIVE).build();
 
         when(currentUserService.getCurrentUser()).thenReturn(new CurrentUser(UUID.randomUUID(), 1L, "9000001",
                 "fin@example.com", "Finance User", List.of("FINANCE"), List.of()));
@@ -97,14 +92,13 @@ class CorporateCardServiceImplTest {
         when(cardRepository.findById(card.getCardId())).thenReturn(Optional.of(card));
         when(cardRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(assignmentRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-        when(glAccountRepository.findById(gl.getGlAccountId())).thenReturn(Optional.of(gl));
         when(employeeCacheRepository.findByEmployeeId(EMP)).thenReturn(Optional.of(
                 EmployeeCache.builder().employeeId(EMP).firstName("Ravi").lastName("Kumar").employmentStatus("Active").build()));
     }
 
     private CorporateCardRequest request(String nickname) {
         return new CorporateCardRequest(nickname, "4321", CardNetwork.VISA, "HDFC Bank", CorporateCardType.SHARED_POOL,
-                gl.getGlAccountId(), null, null, null);
+                null, null, null);
     }
 
     private CorporateCardAssignment held(LocalDate from, LocalDate to) {
@@ -128,13 +122,6 @@ class CorporateCardServiceImplTest {
         assertThatThrownBy(() -> service.create(request("Another name")))
                 .isInstanceOf(DuplicateResourceException.class)
                 .hasMessageContaining("ending 4321");
-    }
-
-    @Test
-    void create_refusesInactiveGlAccount() {
-        gl.setStatus("INACTIVE");
-        assertThatThrownBy(() -> service.create(request("New card")))
-                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

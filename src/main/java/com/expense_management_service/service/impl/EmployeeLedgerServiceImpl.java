@@ -1,0 +1,309 @@
+package com.expense_management_service.service.impl;
+
+import com.expense_management_service.dto.response.EmployeeLedgerResponse;
+import com.expense_management_service.dto.response.EmployeeLedgerResponse.Entry;
+import com.expense_management_service.entity.ApPaymentAllocation;
+import com.expense_management_service.entity.ApPaymentBatch;
+import com.expense_management_service.entity.AuditLog;
+import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.CashAdvanceAdjustment;
+import com.expense_management_service.entity.CashAdvanceRepayment;
+import com.expense_management_service.entity.EmployeeCache;
+import com.expense_management_service.entity.ExpenseReport;
+import com.expense_management_service.entity.SupplementaryPayment;
+import com.expense_management_service.enums.PaymentRoutingStatus;
+import com.expense_management_service.repository.EmployeeCacheRepository;
+import com.expense_management_service.security.CurrentUserService;
+import com.expense_management_service.service.EmployeeLedgerService;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import jakarta.persistence.TypedQuery;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Builds money ledgers from records that already exist; it writes nothing and needs no table of its own.
+ *
+ * <p>Sources, counted the same way as the employee dashboard so the two always agree:
+ * <ul>
+ *   <li>IN (paid to the employee): advance cash paid out ({@link CashAdvance#getDisbursedAt()}), AP reimbursement
+ *       allocations in a recorded batch, paid late-bill (supplementary) payments, and older reports marked paid that
+ *       have no allocation rows.</li>
+ *   <li>OUT (paid back by the employee): advance repayments; a repayment posted by payroll is a salary deduction.</li>
+ *   <li>MEMO: active (not reversed) bills settled against an advance. No cash moves, so the balance does not change.</li>
+ * </ul>
+ * One employee's ledger and Finance's ledger of everyone are the same lines; the second also names the employee and
+ * who recorded each payment.
+ */
+@Service
+@RequiredArgsConstructor
+@Transactional(readOnly = true)
+public class EmployeeLedgerServiceImpl implements EmployeeLedgerService {
+
+    static final String IN = "IN";
+    static final String OUT = "OUT";
+    static final String MEMO = "MEMO";
+
+    private final CurrentUserService currentUserService;
+    private final EmployeeCacheRepository employeeCacheRepository;
+
+    @PersistenceContext
+    private EntityManager em;
+
+    @Value("${exchange.rate.base-currency}")
+    private String baseCurrencyCode;
+
+    @Override
+    public EmployeeLedgerResponse myLedger(LocalDate from, LocalDate to) {
+        String me = currentUserService.getEmployeeId();
+        // Some accounts' tokens carry no employee_id claim. Such a caller has no ledger of their own: return an empty
+        // one. Never fall through to the all-employees query, which would show them everyone's money.
+        if (me == null || me.isBlank()) {
+            return build(List.of(), from, to, baseCurrencyCode);
+        }
+        return build(collect(me.trim()), from, to, baseCurrencyCode);
+    }
+
+    @Override
+    public EmployeeLedgerResponse teamLedger(LocalDate from, LocalDate to, String employeeId) {
+        List<Entry> lines = employeeId == null || employeeId.isBlank() ? collectEveryone() : collect(employeeId.trim());
+        return build(withNames(lines), from, to, baseCurrencyCode);
+    }
+
+    /** Finance only: every employee's lines. Kept apart from {@link #collect} so no missing ID can ever reach it. */
+    private List<Entry> collectEveryone() {
+        return collectFor(null);
+    }
+
+    /** One employee's lines. Refuses a missing ID instead of widening to everyone. */
+    private List<Entry> collect(String employeeId) {
+        if (employeeId == null || employeeId.isBlank()) {
+            throw new IllegalArgumentException("An employee ID is required for a single-employee ledger");
+        }
+        return collectFor(employeeId);
+    }
+
+    /** Every line for one employee, or for all employees when {@code employeeId} is null. Not yet sorted. */
+    private List<Entry> collectFor(String employeeId) {
+        List<Entry> all = new ArrayList<>();
+
+        // ---- Cash advances paid out. Who paid each one out is on its disbursement audit record.
+        List<CashAdvance> advances = query(
+                "select a from CashAdvance a where a.disbursedAt is not null", "a.employeeId", employeeId, CashAdvance.class);
+        Map<UUID, String> disbursedBy = disbursedBy(advances.stream().map(CashAdvance::getAdvanceId).toList());
+        for (CashAdvance a : advances) {
+            BigDecimal paid = a.getDisbursedAmount() != null ? a.getDisbursedAmount() : nz(a.getAmount());
+            // An advance funded only by a balance carried in pays out no new cash.
+            if (paid.signum() == 0) continue;
+            all.add(entry(a.getDisbursedAt(), "ADVANCE_DISBURSED", IN, a.getAdvanceNumber(),
+                    join("Cash advance paid out", a.getPurpose(), a.getDisbursementReference()),
+                    paid, "ADVANCE", a.getAdvanceId(), a.getEmployeeId(), disbursedBy.get(a.getAdvanceId())));
+        }
+
+        // ---- Money returned on advances, in cash or through payroll.
+        for (CashAdvanceRepayment r : query(
+                "select r from CashAdvanceRepayment r join fetch r.cashAdvance a where 1 = 1", "a.employeeId", employeeId,
+                CashAdvanceRepayment.class)) {
+            if (r.getAmount() == null) continue;
+            boolean payroll = CashAdvancePayrollPosting.PAYMENT_MODE.equalsIgnoreCase(r.getPaymentMethod())
+                    || CashAdvancePayrollPosting.PAYMENT_MODE.equalsIgnoreCase(r.getPaymentMode());
+            LocalDateTime when = r.getRepaidAt() != null ? r.getRepaidAt()
+                    : r.getTransferDate() != null ? r.getTransferDate().atStartOfDay() : null;
+            CashAdvance a = r.getCashAdvance();
+            all.add(entry(when, payroll ? "SALARY_DEDUCTION" : "ADVANCE_RETURNED", OUT, a.getAdvanceNumber(),
+                    join(payroll ? "Deducted from salary" : "Advance cash returned", r.getPaymentReference()),
+                    r.getAmount(), "ADVANCE", a.getAdvanceId(), a.getEmployeeId(), r.getRepaidBy()));
+        }
+
+        // ---- Bills settled against an advance (memo: no cash moves).
+        for (CashAdvanceAdjustment adj : query(
+                "select j from CashAdvanceAdjustment j join fetch j.cashAdvance a left join fetch j.report where j.reversed = false",
+                "a.employeeId", employeeId, CashAdvanceAdjustment.class)) {
+            if (adj.getAdjustedAmount() == null) continue;
+            ExpenseReport report = adj.getReport();
+            CashAdvance a = adj.getCashAdvance();
+            all.add(entry(adj.getAdjustedAt(), "SETTLED_FROM_ADVANCE", MEMO,
+                    report != null ? report.getReportNumber() : a.getAdvanceNumber(),
+                    "Bills settled from advance " + nzs(a.getAdvanceNumber()), adj.getAdjustedAmount(),
+                    report != null ? "REPORT" : "ADVANCE", report != null ? report.getReportId() : a.getAdvanceId(),
+                    a.getEmployeeId(), null));
+        }
+
+        // ---- Reimbursements paid by AP, one line per allocation in a recorded batch. Late-bill allocations are left out
+        // here: they are listed once below, from their supplementary payment.
+        Set<UUID> reportsWithAllocations = new HashSet<>();
+        TypedQuery<ApPaymentAllocation> allocQuery = em.createQuery("""
+                        select x from ApPaymentAllocation x join fetch x.batch b join fetch x.report r
+                        where x.supplementaryClaim is null and b.status = :recorded
+                        """ + (employeeId != null ? " and r.employeeId = :emp" : ""), ApPaymentAllocation.class)
+                .setParameter("recorded", ApPaymentBatch.RECORDED);
+        if (employeeId != null) allocQuery.setParameter("emp", employeeId);
+        for (ApPaymentAllocation alloc : allocQuery.getResultList()) {
+            ExpenseReport r = alloc.getReport();
+            reportsWithAllocations.add(r.getReportId());
+            if (alloc.getAmount() == null) continue;
+            ApPaymentBatch b = alloc.getBatch();
+            LocalDateTime when = b.getPaymentDate() != null ? b.getPaymentDate().atStartOfDay() : b.getRecordedAt();
+            all.add(entry(when, "REIMBURSEMENT_PAID", IN, r.getReportNumber(),
+                    join("Reimbursement paid to bank", b.getBankReference()),
+                    alloc.getAmount(), "REPORT", r.getReportId(), r.getEmployeeId(), b.getRecordedBy()));
+        }
+        // Older reports marked paid before allocation rows existed: one line for the amount AP confirmed.
+        TypedQuery<ExpenseReport> paidQuery = em.createQuery(
+                        "select r from ExpenseReport r where r.paymentRoutingStatus = :done"
+                                + (employeeId != null ? " and r.employeeId = :emp" : ""), ExpenseReport.class)
+                .setParameter("done", PaymentRoutingStatus.PAYMENT_COMPLETED);
+        if (employeeId != null) paidQuery.setParameter("emp", employeeId);
+        for (ExpenseReport r : paidQuery.getResultList()) {
+            if (reportsWithAllocations.contains(r.getReportId())) continue;
+            BigDecimal amount = r.getPaidAmount() != null ? r.getPaidAmount() : r.getReimbursableAmount();
+            if (amount == null || amount.signum() == 0) continue;
+            all.add(entry(r.getPaymentCompletedAt(), "REIMBURSEMENT_PAID", IN, r.getReportNumber(),
+                    "Reimbursement paid to bank", amount, "REPORT", r.getReportId(), r.getEmployeeId(),
+                    r.getPaymentCompletedBy()));
+        }
+
+        // ---- Late bills (supplementary claims) paid by AP.
+        TypedQuery<SupplementaryPayment> lateQuery = em.createQuery("""
+                        select p from SupplementaryPayment p join fetch p.claim c where p.status = :paid
+                        """ + (employeeId != null ? " and c.employeeId = :emp" : ""), SupplementaryPayment.class)
+                .setParameter("paid", SupplementaryPayment.PAID);
+        if (employeeId != null) lateQuery.setParameter("emp", employeeId);
+        for (SupplementaryPayment p : lateQuery.getResultList()) {
+            if (p.getAmount() == null) continue;
+            LocalDateTime when = p.getPaidAt() != null ? p.getPaidAt()
+                    : p.getPaymentDate() != null ? p.getPaymentDate().atStartOfDay() : null;
+            all.add(entry(when, "LATE_BILL_PAID", IN, p.getClaim().getClaimNumber(),
+                    join("Late bill paid to bank", p.getBankReference()),
+                    p.getAmount(), "CLAIM", p.getClaim().getClaimId(), p.getClaim().getEmployeeId(), p.getPaidBy()));
+        }
+        return all;
+    }
+
+    /** Runs {@code jpql}, narrowed to one employee when {@code employeeId} is set. The JPQL must already have a where. */
+    private <T> List<T> query(String jpql, String employeeField, String employeeId, Class<T> type) {
+        TypedQuery<T> q = em.createQuery(employeeId != null ? jpql + " and " + employeeField + " = :emp" : jpql, type);
+        if (employeeId != null) q.setParameter("emp", employeeId);
+        return q.getResultList();
+    }
+
+    /** Who paid out each advance, from its latest disbursement audit record. */
+    private Map<UUID, String> disbursedBy(List<UUID> advanceIds) {
+        Map<UUID, String> result = new HashMap<>();
+        if (advanceIds.isEmpty()) return result;
+        // Ordered oldest first, so the latest record wins.
+        for (int i = 0; i < advanceIds.size(); i += 1000) {
+            em.createQuery("""
+                            select l from AuditLog l where l.entityName = 'CashAdvance' and l.action = 'CASH_ADVANCE_DISBURSED'
+                            and l.entityId in :ids order by l.performedAt asc
+                            """, AuditLog.class)
+                    .setParameter("ids", advanceIds.subList(i, Math.min(advanceIds.size(), i + 1000)))
+                    .getResultList()
+                    .forEach(l -> result.put(l.getEntityId(), l.getPerformedBy()));
+        }
+        return result;
+    }
+
+    /** Fills in employee names and turns "processed by" IDs into names, from the employee cache. */
+    private List<Entry> withNames(List<Entry> entries) {
+        Set<String> ids = new HashSet<>();
+        entries.forEach(e -> {
+            if (e.employeeId() != null) ids.add(e.employeeId());
+            if (e.processedBy() != null) ids.add(e.processedBy());
+        });
+        Map<String, String> names = new HashMap<>();
+        if (!ids.isEmpty()) {
+            for (EmployeeCache c : employeeCacheRepository.findByEmployeeIdIn(ids)) {
+                String name = (nzs(c.getFirstName()) + " " + nzs(c.getLastName())).trim();
+                if (!name.isEmpty()) names.put(c.getEmployeeId(), name);
+            }
+        }
+        return entries.stream().map(e -> new Entry(e.date(), e.type(), e.direction(), e.reference(), e.description(),
+                e.amountIn(), e.amountOut(), e.memoAmount(), e.runningBalance(), e.linkType(), e.linkId(),
+                e.employeeId(), names.getOrDefault(e.employeeId(), e.employeeId()),
+                e.processedBy() == null ? null : names.getOrDefault(e.processedBy(), e.processedBy()),
+                e.processedById())).toList();
+    }
+
+    /**
+     * Sorts the lines, sums everything before {@code from} into the opening balance, keeps the lines inside the range
+     * and gives each its running balance. Lines without a date cannot be placed in time, so they sort last and count
+     * only when no {@code to} date is set. Package-private so it can be tested without a database.
+     */
+    static EmployeeLedgerResponse build(List<Entry> all, LocalDate from, LocalDate to, String currency) {
+        LocalDateTime start = from != null ? from.atStartOfDay() : null;
+        LocalDateTime end = to != null ? to.atTime(LocalTime.MAX) : null;
+        List<Entry> sorted = all.stream()
+                .sorted(Comparator.comparing(Entry::date, Comparator.nullsLast(Comparator.naturalOrder())))
+                .toList();
+
+        BigDecimal opening = BigDecimal.ZERO;
+        for (Entry e : sorted) {
+            if (start != null && e.date() != null && e.date().isBefore(start)) {
+                opening = opening.add(net(e));
+            }
+        }
+        BigDecimal balance = opening;
+        BigDecimal totalIn = BigDecimal.ZERO;
+        BigDecimal totalOut = BigDecimal.ZERO;
+        BigDecimal totalMemo = BigDecimal.ZERO;
+        List<Entry> visible = new ArrayList<>();
+        for (Entry e : sorted) {
+            if (start != null && e.date() != null && e.date().isBefore(start)) continue;
+            if (end != null && (e.date() == null || e.date().isAfter(end))) continue;
+            balance = balance.add(net(e));
+            totalIn = totalIn.add(nz(e.amountIn()));
+            totalOut = totalOut.add(nz(e.amountOut()));
+            totalMemo = totalMemo.add(nz(e.memoAmount()));
+            visible.add(new Entry(e.date(), e.type(), e.direction(), e.reference(), e.description(),
+                    e.amountIn(), e.amountOut(), e.memoAmount(), balance, e.linkType(), e.linkId(),
+                    e.employeeId(), e.employeeName(), e.processedBy(), e.processedById()));
+        }
+        return new EmployeeLedgerResponse(currency, from, to, opening, totalIn, totalOut, totalMemo, balance, visible);
+    }
+
+    static Entry entry(LocalDateTime date, String type, String direction, String reference, String description,
+                       BigDecimal amount, String linkType, UUID linkId, String employeeId, String processedBy) {
+        return new Entry(date, type, direction, reference, description,
+                IN.equals(direction) ? amount : null,
+                OUT.equals(direction) ? amount : null,
+                MEMO.equals(direction) ? amount : null,
+                null, linkType, linkId, employeeId, null, processedBy, processedBy);
+    }
+
+    private static BigDecimal net(Entry e) {
+        return nz(e.amountIn()).subtract(nz(e.amountOut()));
+    }
+
+    private static BigDecimal nz(BigDecimal v) {
+        return v == null ? BigDecimal.ZERO : v;
+    }
+
+    private static String nzs(String v) {
+        return v == null ? "" : v;
+    }
+
+    /** "Label · detail · detail", skipping blank details. */
+    private static String join(String label, String... details) {
+        StringBuilder sb = new StringBuilder(label);
+        for (String d : details) {
+            if (d != null && !d.isBlank()) sb.append(" · ").append(d.trim());
+        }
+        return sb.toString();
+    }
+}

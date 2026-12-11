@@ -57,12 +57,6 @@ public class CorporateCard {
     @Column(name = "card_type", length = 20, nullable = false)
     private CorporateCardType cardType;
 
-    /** The corporate card liability account that card spend is posted against. */
-    @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "gl_account_id", nullable = false)
-    @ToString.Exclude
-    private GlAccount glAccount;
-
     /** Billing currency of the card. Optional. */
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "currency_id")

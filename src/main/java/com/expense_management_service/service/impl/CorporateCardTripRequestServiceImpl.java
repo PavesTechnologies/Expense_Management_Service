@@ -1,0 +1,834 @@
+package com.expense_management_service.service.impl;
+
+import com.expense_management_service.common.exception.BusinessRuleViolationException;
+import com.expense_management_service.common.exception.ResourceNotFoundException;
+import com.expense_management_service.dto.request.CorporateCardPlannedTripRequest;
+import com.expense_management_service.dto.request.CorporateCardTripRequest;
+import com.expense_management_service.dto.response.CorporateCardPendingRequest;
+import com.expense_management_service.dto.response.CorporateCardPlannedTripResponse;
+import com.expense_management_service.dto.response.CorporateCardTripRequestStatus;
+import com.expense_management_service.dto.response.CorporateCardTripResponse;
+import com.expense_management_service.entity.AuditLog;
+import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.entity.EmployeeCache;
+import com.expense_management_service.entity.ExpenseReport;
+import com.expense_management_service.enums.AuditSource;
+import com.expense_management_service.enums.CorporateCardRequestStage;
+import com.expense_management_service.enums.CorporateCardStatus;
+import com.expense_management_service.enums.NotificationCategory;
+import com.expense_management_service.repository.AuditLogRepository;
+import com.expense_management_service.repository.CashAdvanceRepository;
+import com.expense_management_service.repository.CorporateCardAssignmentRepository;
+import com.expense_management_service.repository.EmployeeCacheRepository;
+import com.expense_management_service.repository.ExpenseReportRepository;
+import com.expense_management_service.security.CurrentUserService;
+import com.expense_management_service.security.RoleConstants;
+import com.expense_management_service.service.CorporateCardTripRequestService;
+import com.expense_management_service.service.NotificationDraft;
+import com.expense_management_service.service.NotificationService;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+
+/**
+ * Company card requests, always made <b>before</b> the trip (the expense report is normally raised after it).
+ * <p>
+ * Rules:
+ * <ol>
+ *   <li>Trip request (from a cash advance, or an expense report drafted before the trip): only the owner can ask,
+ *       only for an open trip, and only until the trip's end date.</li>
+ *   <li>Upcoming-trip request (no report or advance yet): dates and purpose only; the trip must not have ended and
+ *       cannot start more than a year ahead. Finance assigns the card for those dates without a trip link, so the
+ *       expense report raised after the trip can use it.</li>
+ *   <li>Not when the employee already holds an active card meant for this trip: one linked to it, or one without a
+ *       trip link that they keep through the trip's dates (a card due back before the trip ends does not count).</li>
+ *   <li>At most one request per trip (or per same dates) every 24 hours; a later one acts as a reminder.</li>
+ *   <li>Each request is one audit log row (entity {@value #ENTITY}) and goes to the employee's reporting manager
+ *       first. The manager's approval or rejection is another audit row on the same id. Only an approved request
+ *       reaches the Finance Executive, Finance and Admin inboxes (with a link that opens Corporate Cards with the
+ *       request filled in) and Finance's pending list. With no reporting manager on record, the request is approved
+ *       automatically and goes straight to Finance.</li>
+ *   <li>A rejected request can be sent again at once; it goes back to the manager. Once the manager has approved a
+ *       trip, later reminders for it go to Finance.</li>
+ * </ol>
+ * Nothing new is stored: there is no request table, so no schema change.
+ */
+@Service
+@RequiredArgsConstructor
+@Transactional
+@Slf4j
+public class CorporateCardTripRequestServiceImpl implements CorporateCardTripRequestService {
+
+    static final String ENTITY = "CorporateCardRequest";
+    static final String ACTION = "CORPORATE_CARD_REQUESTED";
+    static final String ACTION_PLANNED = "CORPORATE_CARD_REQUESTED_PLANNED";
+    static final String ACTION_MANAGER_APPROVED = "CORPORATE_CARD_MANAGER_APPROVED";
+    static final String ACTION_MANAGER_REJECTED = "CORPORATE_CARD_MANAGER_REJECTED";
+    /** Who the automatic approval is recorded as when the employee has no reporting manager. */
+    static final String SYSTEM_ACTOR = "SYSTEM";
+    /** Where the reporting manager decides (the Approvals page lists card requests above its table). */
+    static final String MANAGER_LINK = "/expense-management/approvals?cardRequests=1";
+    static final Duration REMINDER_AFTER = Duration.ofHours(24);
+    private static final int MAX_DAYS_AHEAD = 365;
+    private static final int LIST_DAYS = 60;
+    private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("dd MMM yyyy, HH:mm");
+    private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("dd MMM yyyy");
+    /** Local Jackson 2 mapper (the context bean is Jackson 3), as in OllamaLlmClient. */
+    private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules()
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS); // "2026-12-10", readable in the audit trail
+
+    private final ExpenseReportRepository expenseReportRepository;
+    private final CashAdvanceRepository cashAdvanceRepository;
+    private final CorporateCardAssignmentRepository assignmentRepository;
+    private final EmployeeCacheRepository employeeCacheRepository;
+    private final AuditLogRepository auditLogRepository;
+    private final CurrentUserService currentUserService;
+    private final NotificationService notificationService;
+
+    /** The business clock. Tests replace it. */
+    @Autowired
+    private Clock clock = Clock.systemDefaultZone();
+
+    /** The trip being asked about, already checked to belong to the caller. */
+    private record Trip(CorporateCardTripResponse view, ExpenseReport report, boolean closed, String ownerId) {
+    }
+
+    /** A cash advance or report a request was made for, whoever owns it. */
+    private record TripRef(CorporateCardTripResponse view, String ownerId, boolean closed) {
+    }
+
+    /** What an upcoming-trip request stores in the audit row's {@code newValue}. */
+    record PlannedDetails(String employeeId, LocalDate startDate, LocalDate endDate, String purpose) {
+    }
+
+    /** Where a request stands with the reporting manager, and the manager's note on their decision. */
+    record Approval(CorporateCardRequestStage stage, String note, LocalDateTime decidedAt) {
+        static final Approval PENDING = new Approval(CorporateCardRequestStage.PENDING_MANAGER, null, null);
+    }
+
+    // ------------------------------------------------------------------ request for a report / advance
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<CorporateCardTripResponse> myRequestableAdvances() {
+        String me = callerEmployeeId();
+        LocalDate today = LocalDate.now(clock);
+        return cashAdvanceRepository.findByEmployeeId(me).stream()
+                .filter(a -> !CorporateCardServiceImpl.isClosedAdvance(a))
+                .map(CorporateCardServiceImpl::toTrip)
+                .filter(t -> t.endDate() == null || !t.endDate().isBefore(today))
+                .sorted(Comparator.comparing(CorporateCardTripResponse::startDate, Comparator.nullsLast(Comparator.reverseOrder())))
+                .toList();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public CorporateCardTripRequestStatus status(String tripType, UUID tripId) {
+        return statusOf(loadOwnTrip(tripType, tripId));
+    }
+
+    @Override
+    public CorporateCardTripRequestStatus request(CorporateCardTripRequest request) {
+        Trip trip = loadOwnTrip(request.tripType(), request.tripId());
+        CorporateCardTripRequestStatus status = statusOf(trip);
+        if (!status.canRequest()) {
+            throw new BusinessRuleViolationException(status.reason());
+        }
+
+        String note = trimToNull(request.note());
+        String employeeName = employeeName(trip.ownerId());
+        String label = CorporateCardServiceImpl.tripLabel(trip.view());
+        LocalDateTime now = LocalDateTime.now(clock);
+
+        AuditLog row = AuditLog.builder()
+                .entityName(ENTITY)
+                .entityId(trip.view().id())
+                .action(ACTION)
+                .newValue(employeeName + " (" + trip.ownerId() + ") asked for a company card for trip " + label)
+                .reason(note)
+                .performedBy(currentUserService.getActorId())
+                .performedAt(now)
+                .source(AuditSource.EMPLOYEE)
+                .build();
+        auditLogRepository.save(row);
+
+        boolean reminder = status.lastRequestedAt() != null;
+        Approval approval;
+        if (status.stage() == CorporateCardRequestStage.PENDING_FINANCE) {
+            // The manager already approved this trip: the reminder goes to Finance.
+            notifyFinance(financeDraft(row, true));
+            approval = new Approval(CorporateCardRequestStage.PENDING_FINANCE, status.stageNote(), null);
+        } else {
+            String dates = dateRange(trip.view().startDate(), trip.view().endDate());
+            approval = sendToManager(row, trip.ownerId(), employeeName,
+                    "trip " + label + (dates != null ? " (" + dates + ")" : ""), note,
+                    reminder && status.stage() == CorporateCardRequestStage.PENDING_MANAGER);
+        }
+
+        log.info("Employee {} requested a corporate card for {} {}", trip.ownerId(), trip.view().type(), trip.view().id());
+        return new CorporateCardTripRequestStatus(trip.view(), false, waitMessage(now, approval), now, null,
+                approval.stage(), approval.note());
+    }
+
+    // ------------------------------------------------------------------ request for an upcoming trip
+
+    @Override
+    public CorporateCardPlannedTripResponse requestPlanned(CorporateCardPlannedTripRequest request) {
+        String me = callerEmployeeId();
+        LocalDate today = LocalDate.now(clock);
+        LocalDate start = request.startDate();
+        LocalDate end = request.endDate();
+        if (end.isBefore(start)) {
+            throw new IllegalArgumentException("The trip end date cannot be before its start date.");
+        }
+        if (end.isBefore(today)) {
+            throw new BusinessRuleViolationException("This trip has already ended. A company card is requested before the "
+                    + "trip; for expenses you already paid, choose how you really paid on your expense report.");
+        }
+        if (start.isAfter(today.plusDays(MAX_DAYS_AHEAD))) {
+            throw new IllegalArgumentException("The trip starts more than a year from now. Request the card closer to the trip.");
+        }
+
+        CorporateCardAssignment held = currentActiveCards(me).stream()
+                .filter(a -> !a.hasTrip() && covers(a, start, end))
+                .findFirst()
+                .orElse(null);
+        if (held != null) {
+            throw new BusinessRuleViolationException("You already hold " + held.getCard().displayLabel()
+                    + ", which you can use on this trip. Choose it under How did you pay? → Company card.");
+        }
+
+        LocalDateTime now = LocalDateTime.now(clock);
+        CorporateCardPlannedTripResponse recent = myPlanned(me, now.minus(REMINDER_AFTER)).stream()
+                .filter(r -> start.equals(r.startDate()) && end.equals(r.endDate()))
+                .filter(r -> r.stage() != CorporateCardRequestStage.MANAGER_REJECTED) // rejected: may ask again
+                .findFirst()
+                .orElse(null);
+        if (recent != null) {
+            throw new BusinessRuleViolationException(waitMessage(recent.requestedAt(),
+                    new Approval(recent.stage(), recent.stageNote(), null)));
+        }
+
+        String purpose = request.purpose().trim();
+        String note = trimToNull(request.note());
+        String employeeName = employeeName(me);
+        UUID requestId = UUID.randomUUID();
+        AuditLog row = AuditLog.builder()
+                .entityName(ENTITY)
+                .entityId(requestId)
+                .action(ACTION_PLANNED)
+                .newValue(toJson(new PlannedDetails(me, start, end, purpose)))
+                .reason(note)
+                .performedBy(currentUserService.getActorId())
+                .performedAt(now)
+                .source(AuditSource.EMPLOYEE)
+                .build();
+        auditLogRepository.save(row);
+
+        Approval approval = sendToManager(row, me, employeeName, purpose + " (" + dateRange(start, end) + ")", note, false);
+
+        log.info("Employee {} requested a corporate card for an upcoming trip {} to {}", me, start, end);
+        return new CorporateCardPlannedTripResponse(requestId, me, employeeName, start, end, purpose, note, now, null,
+                approval.stage(), approval.note());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<CorporateCardPlannedTripResponse> myPlannedRequests() {
+        String me = callerEmployeeId();
+        LocalDateTime since = LocalDateTime.now(clock).minusDays(LIST_DAYS);
+        List<CorporateCardPlannedTripResponse> all = new ArrayList<>(myPlanned(me, since));
+        all.addAll(myTripRequests(me, since));
+        all.sort(Comparator.comparing(CorporateCardPlannedTripResponse::requestedAt,
+                Comparator.nullsLast(Comparator.reverseOrder())));
+        return all;
+    }
+
+    /**
+     * The caller's requests made for a cash advance or report (latest per trip), shaped like upcoming-trip requests:
+     * {@code requestId} is the trip id, {@code purpose} the trip label.
+     */
+    private List<CorporateCardPlannedTripResponse> myTripRequests(String me, LocalDateTime since) {
+        Map<UUID, AuditLog> latest = new LinkedHashMap<>();
+        auditLogRepository.search(ENTITY, null, ACTION, currentUserService.getActorId(), null, since, null, null,
+                        PageRequest.of(0, 50)).getContent().stream()
+                .filter(row -> ACTION.equals(row.getAction()) && row.getEntityId() != null)
+                .forEach(row -> latest.putIfAbsent(row.getEntityId(), row));
+        String name = employeeName(me);
+        List<CorporateCardAssignment> assignments = assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(me);
+        List<CorporateCardPlannedTripResponse> out = new ArrayList<>();
+        for (AuditLog row : latest.values()) {
+            UUID id = row.getEntityId();
+            CorporateCardTripResponse view = cashAdvanceRepository.findById(id)
+                    .filter(a -> me.equals(a.getEmployeeId()))
+                    .map(CorporateCardServiceImpl::toTrip)
+                    .orElseGet(() -> expenseReportRepository.findById(id)
+                            .filter(r -> me.equals(r.getEmployeeId()))
+                            .map(CorporateCardServiceImpl::toTrip)
+                            .orElse(null));
+            if (view == null) {
+                continue; // deleted since
+            }
+            LocalDateTime at = row.getPerformedAt();
+            String card = assignments.stream()
+                    .filter(a -> a.getAssignedAt() == null || at == null || !a.getAssignedAt().isBefore(at))
+                    .filter(a -> id.equals(a.getTripCashAdvanceId()) || id.equals(a.getTripReportId())
+                            || (!a.hasTrip() && covers(a, view.startDate(), view.endDate())))
+                    .map(a -> a.getCard().displayLabel())
+                    .findFirst()
+                    .orElse(null);
+            Approval approval = approvalOf(id);
+            out.add(new CorporateCardPlannedTripResponse(id, me, name, view.startDate(), view.endDate(),
+                    CorporateCardServiceImpl.tripLabel(view), row.getReason(), at, card, approval.stage(), approval.note()));
+        }
+        return out;
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public CorporateCardPlannedTripResponse plannedRequest(UUID requestId) {
+        List<AuditLog> rows = auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(ENTITY, requestId);
+        return rows.stream()
+                .filter(a -> ACTION_PLANNED.equals(a.getAction()))
+                .findFirst()
+                .map(row -> toPlanned(row, approvalOf(rows)))
+                .orElseThrow(() -> new ResourceNotFoundException("Card request not found with id: " + requestId));
+    }
+
+    // ------------------------------------------------------------------ reporting manager
+
+    /**
+     * Sends a just-recorded request to the employee's reporting manager. With no manager on record (or the employee
+     * being their own manager), the request is approved automatically and goes straight to Finance.
+     */
+    private Approval sendToManager(AuditLog requestRow, String employeeId, String employeeName, String what,
+                                   String note, boolean reminder) {
+        String managerId = managerOf(employeeId);
+        if (managerId == null || managerId.equals(employeeId)) {
+            String why = "No reporting manager on record, so the request went straight to Finance.";
+            auditLogRepository.save(AuditLog.builder()
+                    .entityName(ENTITY)
+                    .entityId(requestRow.getEntityId())
+                    .action(ACTION_MANAGER_APPROVED)
+                    .newValue(why)
+                    .performedBy(SYSTEM_ACTOR)
+                    .performedAt(requestRow.getPerformedAt())
+                    .source(AuditSource.SYSTEM)
+                    .build());
+            notifyFinance(financeDraft(requestRow, reminder));
+            return new Approval(CorporateCardRequestStage.PENDING_FINANCE, why, requestRow.getPerformedAt());
+        }
+        notificationService.notifyEmployee(managerId, NotificationDraft.builder()
+                .category(NotificationCategory.ACTION_REQUIRED)
+                .eventType(requestRow.getAction())
+                .title((reminder ? "Reminder: " : "") + employeeName + " asked for a company card")
+                .message(employeeName + " asked for a company card for " + what + "."
+                        + (note != null ? " Note: " + note : "")
+                        + " Approve it to send it to Finance, who will assign a card, or reject it with a reason.")
+                .actorName(employeeName)
+                .statusLabel("Waiting for your approval")
+                .actionLabel("Review request")
+                .link(MANAGER_LINK)
+                .build());
+        return Approval.PENDING;
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<CorporateCardPendingRequest> managerPendingRequests() {
+        String me = callerEmployeeId();
+        LocalDate today = LocalDate.now(clock);
+        return recentByRequest().values().stream()
+                .filter(rows -> approvalOf(rows).stage() == CorporateCardRequestStage.PENDING_MANAGER)
+                .map(rows -> pendingOf(latestRequest(rows), today))
+                .filter(Objects::nonNull)
+                .filter(p -> me.equals(managerOf(p.employeeId())))
+                .sorted(Comparator.comparing(CorporateCardPendingRequest::requestedAt,
+                        Comparator.nullsLast(Comparator.naturalOrder())))
+                .toList();
+    }
+
+    @Override
+    public CorporateCardPendingRequest decide(UUID requestId, boolean approve, String note) {
+        String me = callerEmployeeId();
+        List<AuditLog> rows = auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(ENTITY, requestId);
+        AuditLog requestRow = latestRequest(rows);
+        if (requestRow == null) {
+            throw new ResourceNotFoundException("Card request not found with id: " + requestId);
+        }
+        CorporateCardPendingRequest pending = pendingOf(requestRow, LocalDate.now(clock));
+        if (pending == null) {
+            throw new BusinessRuleViolationException("This request is no longer waiting: the trip has ended or closed, "
+                    + "or a card was already assigned for it.");
+        }
+        if (!me.equals(managerOf(pending.employeeId()))) {
+            throw new AccessDeniedException("Only " + pending.employeeName() + "'s reporting manager can decide this request.");
+        }
+        Approval approval = approvalOf(rows);
+        if (approval.stage() != CorporateCardRequestStage.PENDING_MANAGER) {
+            throw new BusinessRuleViolationException(approval.stage() == CorporateCardRequestStage.PENDING_FINANCE
+                    ? "This request is already approved and with Finance."
+                    : "This request was already rejected.");
+        }
+        String reason = trimToNull(note);
+        if (!approve && reason == null) {
+            throw new IllegalArgumentException("Give a reason for rejecting the request; the employee will see it.");
+        }
+
+        String managerName = employeeName(me);
+        auditLogRepository.save(AuditLog.builder()
+                .entityName(ENTITY)
+                .entityId(requestId)
+                .action(approve ? ACTION_MANAGER_APPROVED : ACTION_MANAGER_REJECTED)
+                .newValue((approve ? "Approved" : "Rejected") + " by reporting manager " + managerName + " (" + me + ")")
+                .reason(reason)
+                .performedBy(currentUserService.getActorId())
+                .performedAt(LocalDateTime.now(clock))
+                .source(AuditSource.EMPLOYEE)
+                .build());
+
+        String dates = dateRange(pending.startDate(), pending.endDate());
+        String what = pending.title() + (dates != null ? " (" + dates + ")" : "");
+        if (approve) {
+            NotificationDraft toFinance = financeDraft(requestRow, false);
+            notifyFinance(toFinance.toBuilder()
+                    .message(toFinance.message() + " Approved by " + managerName + (reason != null ? ": " + reason : "") + ".")
+                    .build());
+            notificationService.notifyEmployee(pending.employeeId(), NotificationDraft.builder()
+                    .category(NotificationCategory.PENDING)
+                    .eventType(ACTION_MANAGER_APPROVED)
+                    .title("Company card request approved by your manager")
+                    .message(managerName + " approved your company card request for " + what
+                            + ". Finance will choose a card and assign it to you."
+                            + (reason != null ? " Note: " + reason : ""))
+                    .actorName(managerName)
+                    .statusLabel("Waiting for Finance")
+                    .link("/expense-management/corporate-cards")
+                    .build());
+        } else {
+            notificationService.notifyEmployee(pending.employeeId(), NotificationDraft.builder()
+                    .category(NotificationCategory.FAILED)
+                    .eventType(ACTION_MANAGER_REJECTED)
+                    .title("Company card request rejected by your manager")
+                    .message(managerName + " rejected your company card request for " + what + ". Reason: " + reason)
+                    .actorName(managerName)
+                    .statusLabel("Rejected")
+                    .link("/expense-management/corporate-cards")
+                    .build());
+        }
+        log.info("Manager {} {} the corporate card request {}", me, approve ? "approved" : "rejected", requestId);
+        return pending;
+    }
+
+    // ------------------------------------------------------------------ Finance: what is waiting
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<CorporateCardPendingRequest> pendingRequests() {
+        LocalDate today = LocalDate.now(clock);
+        // Finance sees a request only once the reporting manager has approved it.
+        return recentByRequest().values().stream()
+                .filter(rows -> approvalOf(rows).stage() == CorporateCardRequestStage.PENDING_FINANCE)
+                .map(rows -> pendingOf(latestRequest(rows), today))
+                .filter(Objects::nonNull)
+                .sorted(Comparator.comparing(CorporateCardPendingRequest::requestedAt,
+                        Comparator.nullsLast(Comparator.naturalOrder())))
+                .toList();
+    }
+
+    /** The last 60 days of request and decision rows, grouped per request id (trip or upcoming-trip request), newest first. */
+    private Map<UUID, List<AuditLog>> recentByRequest() {
+        Map<UUID, List<AuditLog>> byId = new LinkedHashMap<>();
+        auditLogRepository.search(ENTITY, null, null, null, null,
+                        LocalDateTime.now(clock).minusDays(LIST_DAYS), null, null, PageRequest.of(0, 500)).getContent()
+                .stream()
+                .filter(row -> row.getEntityId() != null)
+                .forEach(row -> byId.computeIfAbsent(row.getEntityId(), k -> new ArrayList<>()).add(row));
+        return byId;
+    }
+
+    /** The request as a still-open pending row, whoever must act on it; null when it is no longer waiting. */
+    private CorporateCardPendingRequest pendingOf(AuditLog requestRow, LocalDate today) {
+        if (requestRow == null) {
+            return null;
+        }
+        return ACTION_PLANNED.equals(requestRow.getAction()) ? pendingPlanned(requestRow, today) : pendingTrip(requestRow, today);
+    }
+
+    private CorporateCardPendingRequest pendingPlanned(AuditLog row, LocalDate today) {
+        CorporateCardPlannedTripResponse r = toPlanned(row, Approval.PENDING); // the stage is not part of the pending row
+        if (r == null || r.assignedCard() != null || r.endDate() == null || r.endDate().isBefore(today)) {
+            return null;
+        }
+        return new CorporateCardPendingRequest(CorporateCardPendingRequest.UPCOMING_TRIP, r.requestId(), null,
+                r.employeeId(), r.employeeName(), r.purpose(), r.startDate(), r.endDate(), r.note(), r.requestedAt());
+    }
+
+    private CorporateCardPendingRequest pendingTrip(AuditLog row, LocalDate today) {
+        UUID id = row.getEntityId();
+        TripRef trip = tripRef(id);
+        if (trip == null) {
+            return null; // deleted since
+        }
+        CorporateCardTripResponse view = trip.view();
+        String owner = trip.ownerId();
+        if (trip.closed() || owner == null || (view.endDate() != null && view.endDate().isBefore(today))) {
+            return null;
+        }
+        LocalDateTime requestedAt = row.getPerformedAt();
+        boolean served = assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(owner).stream()
+                .filter(a -> a.getAssignedAt() == null || requestedAt == null || !a.getAssignedAt().isBefore(requestedAt))
+                .anyMatch(a -> id.equals(a.getTripCashAdvanceId()) || id.equals(a.getTripReportId())
+                        || (!a.hasTrip() && covers(a, view.startDate(), view.endDate())));
+        if (served) {
+            return null;
+        }
+        return new CorporateCardPendingRequest(view.type(), id, id, owner, employeeName(owner),
+                CorporateCardServiceImpl.tripLabel(view), view.startDate(), view.endDate(), row.getReason(), requestedAt);
+    }
+
+    /**
+     * True when a holding is meant to cover the trip: the card was handed over by the trip's end and is kept until the
+     * trip ends. "Kept until" is the return date once handed back, otherwise the expected return date Finance set (a
+     * card given for an earlier trip is due back at that trip's end, so it does not cover a later trip). A holding with
+     * neither date is open-ended and covers any trip; unknown trip dates do not rule a card out.
+     */
+    private static boolean covers(CorporateCardAssignment a, LocalDate start, LocalDate end) {
+        boolean handedOverInTime = end == null || !a.getAssignedFrom().isAfter(end);
+        LocalDate keptUntil = a.getAssignedTo() != null ? a.getAssignedTo() : a.getExpectedReturnDate();
+        LocalDate lastTripDay = end != null ? end : start;
+        boolean keptLongEnough = keptUntil == null || lastTripDay == null || !keptUntil.isBefore(lastTripDay);
+        return handedOverInTime && keptLongEnough;
+    }
+
+    // ------------------------------------------------------------------ approval stage
+
+    private static boolean isRequest(String action) {
+        return ACTION.equals(action) || ACTION_PLANNED.equals(action);
+    }
+
+    private static boolean isDecision(String action) {
+        return ACTION_MANAGER_APPROVED.equals(action) || ACTION_MANAGER_REJECTED.equals(action);
+    }
+
+    /** The newest request row among {@code rows} (newest first); null if none. */
+    private static AuditLog latestRequest(List<AuditLog> rows) {
+        return rows.stream().filter(r -> isRequest(r.getAction())).findFirst().orElse(null);
+    }
+
+    /**
+     * Where a request stands, from its audit rows (any order). No decision yet: with the manager. Approved: with
+     * Finance (also for later reminders on the same trip). Rejected: rejected, unless the employee asked again after.
+     */
+    static Approval approvalOf(List<AuditLog> rows) {
+        LocalDateTime lastAsked = rows.stream()
+                .filter(r -> isRequest(r.getAction()))
+                .map(AuditLog::getPerformedAt)
+                .filter(Objects::nonNull)
+                .max(Comparator.naturalOrder())
+                .orElse(null);
+        AuditLog decision = rows.stream()
+                .filter(r -> isDecision(r.getAction()))
+                .max(Comparator.comparing(AuditLog::getPerformedAt, Comparator.nullsFirst(Comparator.naturalOrder())))
+                .orElse(null);
+        if (decision == null) {
+            return Approval.PENDING;
+        }
+        if (ACTION_MANAGER_APPROVED.equals(decision.getAction())) {
+            return new Approval(CorporateCardRequestStage.PENDING_FINANCE, decision.getReason(), decision.getPerformedAt());
+        }
+        boolean askedAgain = lastAsked != null && decision.getPerformedAt() != null && lastAsked.isAfter(decision.getPerformedAt());
+        return askedAgain ? Approval.PENDING
+                : new Approval(CorporateCardRequestStage.MANAGER_REJECTED, decision.getReason(), decision.getPerformedAt());
+    }
+
+    private Approval approvalOf(UUID requestId) {
+        return approvalOf(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(ENTITY, requestId));
+    }
+
+    /** The employee's reporting manager (their employee id) from the employee cache; null if none on record. */
+    private String managerOf(String employeeId) {
+        if (employeeId == null) {
+            return null;
+        }
+        return employeeCacheRepository.findByEmployeeId(employeeId)
+                .map(EmployeeCache::getManagerEmployeeId)
+                .map(String::trim)
+                .filter(id -> !id.isEmpty())
+                .orElse(null);
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    /** The Finance notification for a request the manager approved (or one that needs no approval). */
+    private NotificationDraft financeDraft(AuditLog requestRow, boolean reminder) {
+        String note = requestRow.getReason();
+        if (ACTION_PLANNED.equals(requestRow.getAction())) {
+            PlannedDetails d = readPlanned(requestRow);
+            String employeeName = d != null ? employeeName(d.employeeId()) : "An employee";
+            String what = d != null ? d.purpose() + " (" + dateRange(d.startDate(), d.endDate()) + ")" : "an upcoming trip";
+            return NotificationDraft.builder()
+                    .category(NotificationCategory.ACTION_REQUIRED)
+                    .eventType(ACTION_PLANNED)
+                    .title((reminder ? "Reminder: c" : "C") + "ompany card requested for an upcoming trip")
+                    .message(employeeName + " asked for a company card for " + what + "."
+                            + (note != null ? " Note: " + note : "")
+                            + " Assign a card for these dates; their expense report after the trip can then use it.")
+                    .actorName(employeeName)
+                    .statusLabel("Card requested")
+                    .actionLabel("Assign a card")
+                    .link("/expense-management/corporate-cards?cardRequestId=" + requestRow.getEntityId())
+                    .build();
+        }
+        TripRef trip = tripRef(requestRow.getEntityId());
+        CorporateCardTripResponse view = trip != null ? trip.view() : null;
+        String owner = trip != null ? trip.ownerId() : null;
+        String employeeName = owner != null ? employeeName(owner) : "An employee";
+        String label = view != null ? CorporateCardServiceImpl.tripLabel(view) : "a trip";
+        String dates = view != null ? dateRange(view.startDate(), view.endDate()) : null;
+        return NotificationDraft.builder()
+                .category(NotificationCategory.ACTION_REQUIRED)
+                .eventType(ACTION)
+                .title((reminder ? "Reminder: company card requested for " : "Company card requested for ") + label)
+                .message(employeeName + " asked for a company card for trip " + label
+                        + (dates != null ? " (" + dates + ")" : "") + "."
+                        + (note != null ? " Note: " + note : "")
+                        + " Choose an available card and assign it for this trip.")
+                .actorName(employeeName)
+                .statusLabel("Card requested")
+                .actionLabel("Assign a card")
+                .link(view == null ? "/expense-management/corporate-cards"
+                        : "/expense-management/corporate-cards?cardRequestFor=" + owner
+                        + "&tripType=" + view.type() + "&tripId=" + view.id())
+                .build();
+    }
+
+    /** The cash advance or report with this id, whoever owns it; null when it was deleted. */
+    private TripRef tripRef(UUID id) {
+        CashAdvance advance = cashAdvanceRepository.findById(id).orElse(null);
+        if (advance != null) {
+            return new TripRef(CorporateCardServiceImpl.toTrip(advance), advance.getEmployeeId(),
+                    CorporateCardServiceImpl.isClosedAdvance(advance));
+        }
+        ExpenseReport report = expenseReportRepository.findById(id).orElse(null);
+        if (report == null) {
+            return null;
+        }
+        return new TripRef(CorporateCardServiceImpl.toTrip(report), report.getEmployeeId(),
+                report.getReportStatus() != null && CorporateCardServiceImpl.CLOSED_TRIP_REPORTS.contains(report.getReportStatus()));
+    }
+
+    /** Finance Executive, Finance (manager) and Admin inboxes. */
+    private void notifyFinance(NotificationDraft draft) {
+        notificationService.notifyRole(NotificationService.ROLE_FINANCE, draft);
+        notificationService.notifyRole(RoleConstants.FINANCE, draft);
+        notificationService.notifyRole(NotificationService.ROLE_ADMIN, draft);
+    }
+
+    private String callerEmployeeId() {
+        String me = currentUserService.getEmployeeId();
+        if (me == null || me.isBlank()) {
+            throw new AccessDeniedException("Your login has no employee ID, so a card cannot be requested.");
+        }
+        return me;
+    }
+
+    private Trip loadOwnTrip(String tripType, UUID tripId) {
+        String me = callerEmployeeId();
+        if (CorporateCardTripResponse.EXPENSE_REPORT.equals(tripType)) {
+            ExpenseReport report = expenseReportRepository.findById(tripId)
+                    .orElseThrow(() -> new ResourceNotFoundException("ExpenseReport not found with id: " + tripId));
+            assertOwner(report.getEmployeeId(), me);
+            boolean closed = report.getReportStatus() != null
+                    && CorporateCardServiceImpl.CLOSED_TRIP_REPORTS.contains(report.getReportStatus());
+            return new Trip(CorporateCardServiceImpl.toTrip(report), report, closed, me);
+        }
+        if (CorporateCardTripResponse.CASH_ADVANCE.equals(tripType)) {
+            CashAdvance advance = cashAdvanceRepository.findById(tripId)
+                    .orElseThrow(() -> new ResourceNotFoundException("CashAdvance not found with id: " + tripId));
+            assertOwner(advance.getEmployeeId(), me);
+            return new Trip(CorporateCardServiceImpl.toTrip(advance), null, CorporateCardServiceImpl.isClosedAdvance(advance), me);
+        }
+        throw new IllegalArgumentException("Trip type must be EXPENSE_REPORT or CASH_ADVANCE.");
+    }
+
+    private static void assertOwner(String ownerId, String me) {
+        if (!Objects.equals(ownerId, me)) {
+            throw new AccessDeniedException("You can only request a company card for your own trip.");
+        }
+    }
+
+    private CorporateCardTripRequestStatus statusOf(Trip trip) {
+        List<AuditLog> rows = auditLogRepository
+                .findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(ENTITY, trip.view().id());
+        LocalDateTime last = rows.stream()
+                .filter(a -> ACTION.equals(a.getAction()))
+                .map(AuditLog::getPerformedAt)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(null);
+        Approval approval = last != null ? approvalOf(rows) : null;
+        CorporateCardRequestStage stage = approval != null ? approval.stage() : null;
+        String stageNote = approval != null ? approval.note() : null;
+
+        if (trip.closed()) {
+            return new CorporateCardTripRequestStatus(trip.view(), false, "This trip is "
+                    + humanStatus(trip.view().status()) + ". A card can only be requested for an open trip.", last, null,
+                    stage, stageNote);
+        }
+        LocalDate end = trip.view().endDate();
+        if (end != null && end.isBefore(LocalDate.now(clock))) {
+            return new CorporateCardTripRequestStatus(trip.view(), false, "This trip ended on " + DAY.format(end)
+                    + ". A company card is requested before the trip.", last, null, stage, stageNote);
+        }
+
+        CorporateCardAssignment held = currentActiveCards(trip.ownerId()).stream()
+                .filter(a -> usableOn(a, trip))
+                .findFirst()
+                .orElse(null);
+        if (held != null) {
+            String card = held.getCard().displayLabel();
+            return new CorporateCardTripRequestStatus(trip.view(), false, "You already hold " + card
+                    + ", which can be used on this trip. Choose it under How did you pay? → Company card.", last, card,
+                    stage, stageNote);
+        }
+
+        // A rejected request can be sent again at once. Otherwise one request (or reminder) per 24 hours, counted from
+        // the later of the last request and the manager's approval.
+        if (last != null && stage != CorporateCardRequestStage.MANAGER_REJECTED) {
+            LocalDateTime since = approval.decidedAt() != null && approval.decidedAt().isAfter(last) ? approval.decidedAt() : last;
+            if (since.plus(REMINDER_AFTER).isAfter(LocalDateTime.now(clock))) {
+                return new CorporateCardTripRequestStatus(trip.view(), false, waitMessage(since, approval), last, null,
+                        stage, stageNote);
+            }
+        }
+        return new CorporateCardTripRequestStatus(trip.view(), true, null, last, null, stage, stageNote);
+    }
+
+    private List<CorporateCardAssignment> currentActiveCards(String employeeId) {
+        return assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(employeeId).stream()
+                .filter(CorporateCardAssignment::isCurrent)
+                .filter(a -> a.getCard() != null && a.getCard().getStatus() == CorporateCardStatus.ACTIVE)
+                .toList();
+    }
+
+    /**
+     * True when a card held under {@code a} is already meant for this trip, so another card should not be asked for:
+     * a card linked to this trip (or to the report's cash advance), or an unlinked card kept through the trip's dates.
+     */
+    private static boolean usableOn(CorporateCardAssignment a, Trip trip) {
+        if (!a.hasTrip()) {
+            return covers(a, trip.view().startDate(), trip.view().endDate());
+        }
+        UUID id = trip.view().id();
+        if (CorporateCardTripResponse.EXPENSE_REPORT.equals(trip.view().type())) {
+            if (id.equals(a.getTripReportId())) {
+                return true;
+            }
+            CashAdvance advance = trip.report() != null ? trip.report().getCashAdvance() : null;
+            return advance != null && advance.getAdvanceId().equals(a.getTripCashAdvanceId());
+        }
+        return id.equals(a.getTripCashAdvanceId());
+    }
+
+    /** The employee's upcoming-trip requests made since {@code since}, newest first. */
+    private List<CorporateCardPlannedTripResponse> myPlanned(String employeeId, LocalDateTime since) {
+        return auditLogRepository.search(ENTITY, null, ACTION_PLANNED, currentUserService.getActorId(), null, since, null,
+                        null, PageRequest.of(0, 50)).getContent().stream()
+                .map(row -> toPlanned(row, approvalOf(row.getEntityId())))
+                .filter(Objects::nonNull)
+                .filter(r -> employeeId.equals(r.employeeId()))
+                .toList();
+    }
+
+    /** Reads an upcoming-trip audit row; null when it cannot be read. */
+    private CorporateCardPlannedTripResponse toPlanned(AuditLog row, Approval approval) {
+        PlannedDetails d = readPlanned(row);
+        if (d == null) {
+            return null;
+        }
+        return new CorporateCardPlannedTripResponse(row.getEntityId(), d.employeeId(), employeeName(d.employeeId()),
+                d.startDate(), d.endDate(), d.purpose(), row.getReason(), row.getPerformedAt(),
+                assignedSince(d, row.getPerformedAt()), approval.stage(), approval.note());
+    }
+
+    private static PlannedDetails readPlanned(AuditLog row) {
+        try {
+            return JSON.readValue(row.getNewValue(), PlannedDetails.class);
+        } catch (JsonProcessingException | IllegalArgumentException ex) {
+            log.warn("Unreadable card request {}", row.getEntityId());
+            return null;
+        }
+    }
+
+    /**
+     * The card assigned to the employee after the request, without a trip link, for a period that overlaps the trip;
+     * null if none. A card linked to another trip does not count: it cannot be charged on this one.
+     */
+    private String assignedSince(PlannedDetails d, LocalDateTime requestedAt) {
+        return assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(d.employeeId()).stream()
+                .filter(a -> a.getAssignedAt() == null || requestedAt == null || !a.getAssignedAt().isBefore(requestedAt))
+                .filter(a -> !a.hasTrip())
+                .filter(a -> covers(a, d.startDate(), d.endDate()))
+                .map(a -> a.getCard().displayLabel())
+                .findFirst()
+                .orElse(null);
+    }
+
+    private static String toJson(PlannedDetails details) {
+        try {
+            return JSON.writeValueAsString(details);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Could not record the card request", ex);
+        }
+    }
+
+    private static String waitMessage(LocalDateTime since, Approval approval) {
+        String after = " You can send a reminder after " + WHEN.format(since.plus(REMINDER_AFTER)) + ".";
+        if (approval != null && approval.stage() == CorporateCardRequestStage.PENDING_FINANCE) {
+            return "Your card request is approved and with Finance, who will assign a card." + after;
+        }
+        return "You asked your reporting manager for a card on " + WHEN.format(since)
+                + ". Once they approve it, it goes to Finance." + after;
+    }
+
+    private static String dateRange(LocalDate start, LocalDate end) {
+        if (start == null && end == null) {
+            return null;
+        }
+        return (start != null ? DAY.format(start) : "?") + " to " + (end != null ? DAY.format(end) : "?");
+    }
+
+    private static String humanStatus(String status) {
+        return status == null ? "closed" : status.replace('_', ' ').toLowerCase();
+    }
+
+    private String employeeName(String employeeId) {
+        return employeeCacheRepository.findByEmployeeId(employeeId).map(CorporateCardServiceImpl::fullName).orElse(employeeId);
+    }
+
+    private static String trimToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+}

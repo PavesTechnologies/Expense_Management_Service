@@ -23,6 +23,7 @@ import java.util.UUID;
 import static com.expense_management_service.security.RoleConstants.ROLE_ADMIN;
 import static com.expense_management_service.security.RoleConstants.ROLE_GENERAL;
 import static com.expense_management_service.security.RoleConstants.ROLE_FINANCE;
+import static com.expense_management_service.security.RoleConstants.ROLE_FINANCE_EXECUTIVE;
 import static com.expense_management_service.security.RoleConstants.ROLE_MANAGER;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -123,6 +124,17 @@ class GlAccountControllerTest {
 
         mockMvc.perform(get("/xms/admin/gl-accounts/active")
                         .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_MANAGER))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].status").value("ACTIVE"));
+    }
+
+    @Test
+    void getActive_returns200_forFinanceExecutive() throws Exception {
+        // Finance Executive picks the settlement GL account when adding a corporate card.
+        when(glAccountService.getActiveAccounts()).thenReturn(List.of(sampleResponse(UUID.randomUUID())));
+
+        mockMvc.perform(get("/xms/admin/gl-accounts/active")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_FINANCE_EXECUTIVE))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[0].status").value("ACTIVE"));
     }

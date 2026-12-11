@@ -17,6 +17,10 @@ public interface AuditLogRepository extends JpaRepository<AuditLog, UUID> {
     /** History of one record, newest first. */
     List<AuditLog> findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(String entityName, UUID entityId);
 
+    /** One action recorded against any of the given records, newest first. */
+    List<AuditLog> findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc(String entityName, String action,
+                                                                                java.util.Collection<UUID> entityIds);
+
     /**
      * The audit trail, newest first, with every filter optional ({@code q} is already lower-cased
      * and wrapped in %; {@code to} is exclusive).

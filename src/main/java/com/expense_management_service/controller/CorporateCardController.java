@@ -4,10 +4,15 @@ import com.expense_management_service.common.ApiResponse;
 import com.expense_management_service.dto.request.CorporateCardAssignRequest;
 import com.expense_management_service.dto.request.CorporateCardRequest;
 import com.expense_management_service.dto.request.CorporateCardStatusRequest;
+import com.expense_management_service.dto.request.CorporateCardTripLinkRequest;
 import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
 import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
+import com.expense_management_service.dto.response.CorporateCardTripResponse;
+import com.expense_management_service.dto.response.CorporateCardPendingRequest;
+import com.expense_management_service.dto.response.CorporateCardPlannedTripResponse;
 import com.expense_management_service.service.CorporateCardService;
+import com.expense_management_service.service.CorporateCardTripRequestService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -27,16 +32,17 @@ import java.util.UUID;
 public class CorporateCardController {
 
     private final CorporateCardService corporateCardService;
+    private final CorporateCardTripRequestService tripRequestService;
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    @PreAuthorize("hasAnyRole('ADMIN','FINANCE')")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
     public ApiResponse<CorporateCardResponse> create(@Valid @RequestBody CorporateCardRequest request) {
         return ApiResponse.success("Corporate card added", corporateCardService.create(request));
     }
 
     @PutMapping("/{cardId}")
-    @PreAuthorize("hasAnyRole('ADMIN','FINANCE')")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
     public ApiResponse<CorporateCardResponse> update(@PathVariable UUID cardId, @Valid @RequestBody CorporateCardRequest request) {
         return ApiResponse.success("Corporate card updated", corporateCardService.update(cardId, request));
     }
@@ -68,17 +74,50 @@ public class CorporateCardController {
     }
 
     @PostMapping("/{cardId}/assign")
-    @PreAuthorize("hasAnyRole('ADMIN','FINANCE')")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
     public ApiResponse<CorporateCardAssignmentResponse> assign(@PathVariable UUID cardId,
                                                                @Valid @RequestBody CorporateCardAssignRequest request) {
         return ApiResponse.success("Card assigned", corporateCardService.assign(cardId, request));
     }
 
     @PostMapping("/{cardId}/unassign")
-    @PreAuthorize("hasAnyRole('ADMIN','FINANCE')")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
     public ApiResponse<CorporateCardAssignmentResponse> unassign(@PathVariable UUID cardId,
                                                                  @Valid @RequestBody(required = false) CorporateCardUnassignRequest request) {
         return ApiResponse.success("Card unassigned", corporateCardService.unassign(cardId, request));
+    }
+
+    /** Link the card's current holder to one of their trips, change it, or remove it (empty body / both ids null). */
+    @PutMapping("/{cardId}/trip")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<CorporateCardResponse> linkTrip(@PathVariable UUID cardId,
+                                                       @RequestBody(required = false) CorporateCardTripLinkRequest request) {
+        boolean unlink = request == null || (request.tripReportId() == null && request.tripCashAdvanceId() == null);
+        CorporateCardResponse card = unlink
+                ? corporateCardService.linkTrip(cardId, null, null)
+                : corporateCardService.linkTrip(cardId, request.tripReportId(), request.tripCashAdvanceId());
+        return ApiResponse.success(unlink ? "Trip link removed" : "Card linked to the trip", card);
+    }
+
+    /** The employee's open trips (expense reports and cash advances) a card can be given for. */
+    @GetMapping("/trip-options")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<List<CorporateCardTripResponse>> tripOptions(@RequestParam String employeeId) {
+        return ApiResponse.success(corporateCardService.tripOptions(employeeId));
+    }
+
+    /** Employees' card requests still waiting for a card (no card assigned since, trip not ended or closed). */
+    @GetMapping("/requests")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<List<CorporateCardPendingRequest>> pendingRequests() {
+        return ApiResponse.success(tripRequestService.pendingRequests());
+    }
+
+    /** An employee's upcoming-trip card request, opened from Finance's notification. */
+    @GetMapping("/requests/{requestId}")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<CorporateCardPlannedTripResponse> cardRequest(@PathVariable UUID requestId) {
+        return ApiResponse.success(tripRequestService.plannedRequest(requestId));
     }
 
     @GetMapping("/{cardId}/assignments")

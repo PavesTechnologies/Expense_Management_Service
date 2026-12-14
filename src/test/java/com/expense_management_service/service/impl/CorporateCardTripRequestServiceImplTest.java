@@ -139,11 +139,11 @@ class CorporateCardTripRequestServiceImplTest {
     }
 
     @Test
-    void planned_refusedWhenAlreadyHoldingCardWithoutTrip() {
+    void planned_allowedEvenWhenAlreadyHoldingCardWithoutTrip() {
         when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(null, null)));
-        assertThatThrownBy(() -> service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12))))
-                .isInstanceOf(BusinessRuleViolationException.class)
-                .hasMessageContaining("already hold");
+        var result = service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12)));
+        assertThat(result.requestId()).isNotNull();
+        verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), any());
     }
 
     @Test
@@ -341,14 +341,18 @@ class CorporateCardTripRequestServiceImplTest {
     }
 
     @Test
-    void request_refusedWhenUnlinkedCardIsKeptThroughThisTrip() {
-        CorporateCardAssignment forThisTrip = held(null, null);
-        forThisTrip.setExpectedReturnDate(LocalDate.of(2026, 12, 9));
-        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(forThisTrip));
+    void request_allowedWhenUnlinkedCardIsKeptThroughThisTrip_andNamesIt() {
+        CorporateCardAssignment general = held(null, null);
+        general.setExpectedReturnDate(LocalDate.of(2026, 12, 9));
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(general));
 
         var status = service.status("EXPENSE_REPORT", report.getReportId());
-        assertThat(status.canRequest()).isFalse();
-        assertThat(status.heldCardLabel()).contains("4321");
+        assertThat(status.canRequest()).isTrue();
+        assertThat(status.heldCardLabel()).isNull();
+        assertThat(status.otherCardLabel()).contains("4321");
+
+        var sent = service.request(req());
+        assertThat(sent.otherCardLabel()).contains("4321");
     }
 
     @Test

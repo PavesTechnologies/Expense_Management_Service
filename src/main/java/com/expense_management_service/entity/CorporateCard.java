@@ -63,6 +63,14 @@ public class CorporateCard {
     @ToString.Exclude
     private Currency currency;
 
+    /**
+     * Legacy settlement GL account. V54 drops this column, but it is still NOT NULL on databases where V54 has not
+     * been run, so a new card must carry a value or the insert fails. Not used anywhere else; set once on create.
+     */
+    @Column(name = "gl_account_id", updatable = false)
+    @ToString.Exclude
+    private UUID legacyGlAccountId;
+
     @Column(name = "credit_limit", precision = 19, scale = 4)
     private BigDecimal creditLimit;
 

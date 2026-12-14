@@ -143,6 +143,11 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         card.setCurrency(findCurrency(request.currencyId()));
         card.setStatus(CorporateCardStatus.ACTIVE);
         card.setCreatedBy(currentUserService.getActorId());
+        // Fill the legacy NOT NULL gl_account_id column (see CorporateCard#legacyGlAccountId).
+        List<UUID> glAccountIds = cardRepository.findActiveGlAccountIdsForLegacyColumn();
+        if (glAccountIds != null && !glAccountIds.isEmpty()) {
+            card.setLegacyGlAccountId(glAccountIds.get(0));
+        }
 
         CorporateCard saved = cardRepository.save(card);
         audit(saved.getCardId(), "CORPORATE_CARD_CREATED", null, saved.displayLabel(), null);

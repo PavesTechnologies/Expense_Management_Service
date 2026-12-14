@@ -46,7 +46,7 @@ class EmployeeLedgerControllerTest {
         LocalDate to = LocalDate.of(2026, 12, 31);
         when(employeeLedgerService.myLedger(eq(from), eq(to))).thenReturn(new EmployeeLedgerResponse(
                 "INR", from, to, BigDecimal.ZERO, new BigDecimal("1000"), new BigDecimal("200"), BigDecimal.ZERO,
-                new BigDecimal("800"), List.of()));
+                new BigDecimal("800"), List.of(), BigDecimal.ZERO, BigDecimal.ZERO));
 
         mockMvc.perform(get("/xms/employee/ledger/me").param("from", "2026-01-01").param("to", "2026-12-31")
                         .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL))))

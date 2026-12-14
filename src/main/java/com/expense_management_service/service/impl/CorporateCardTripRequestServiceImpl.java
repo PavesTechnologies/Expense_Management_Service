@@ -61,8 +61,9 @@ import java.util.UUID;
  *   <li>Upcoming-trip request (no report or advance yet): dates and purpose only; the trip must not have ended and
  *       cannot start more than a year ahead. Finance assigns the card for those dates without a trip link, so the
  *       expense report raised after the trip can use it.</li>
- *   <li>Not when the employee already holds an active card meant for this trip: one linked to it, or one without a
- *       trip link that they keep through the trip's dates (a card due back before the trip ends does not count).</li>
+ *   <li>Not when Finance already gave the employee a card for this very trip (linked to it, or to the report's cash
+ *       advance). A general card they hold (no trip link) does not stop a request: they may ask for another card for
+ *       the trip; the status names the card they hold so the page can say so.</li>
  *   <li>At most one request per trip (or per same dates) every 24 hours; a later one acts as a reminder.</li>
  *   <li>Each request is one audit log row (entity {@value #ENTITY}) and goes to the employee's reporting manager
  *       first. The manager's approval or rejection is another audit row on the same id. Only an approved request
@@ -188,7 +189,7 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
 
         log.info("Employee {} requested a corporate card for {} {}", trip.ownerId(), trip.view().type(), trip.view().id());
         return new CorporateCardTripRequestStatus(trip.view(), false, waitMessage(now, approval), now, null,
-                approval.stage(), approval.note());
+                approval.stage(), approval.note(), status.otherCardLabel());
     }
 
     // ------------------------------------------------------------------ request for an upcoming trip
@@ -210,14 +211,7 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
             throw new IllegalArgumentException("The trip starts more than a year from now. Request the card closer to the trip.");
         }
 
-        CorporateCardAssignment held = currentActiveCards(me).stream()
-                .filter(a -> !a.hasTrip() && covers(a, start, end))
-                .findFirst()
-                .orElse(null);
-        if (held != null) {
-            throw new BusinessRuleViolationException("You already hold " + held.getCard().displayLabel()
-                    + ", which you can use on this trip. Choose it under How did you pay? → Company card.");
-        }
+        // A card the employee already holds does not stop the request: they may need another one for this trip.
 
         LocalDateTime now = LocalDateTime.now(clock);
         CorporateCardPlannedTripResponse recent = myPlanned(me, now.minus(REMINDER_AFTER)).stream()
@@ -695,24 +689,32 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         if (trip.closed()) {
             return new CorporateCardTripRequestStatus(trip.view(), false, "This trip is "
                     + humanStatus(trip.view().status()) + ". A card can only be requested for an open trip.", last, null,
-                    stage, stageNote);
+                    stage, stageNote, null);
         }
         LocalDate end = trip.view().endDate();
         if (end != null && end.isBefore(LocalDate.now(clock))) {
             return new CorporateCardTripRequestStatus(trip.view(), false, "This trip ended on " + DAY.format(end)
-                    + ". A company card is requested before the trip.", last, null, stage, stageNote);
+                    + ". A company card is requested before the trip.", last, null, stage, stageNote, null);
         }
 
-        CorporateCardAssignment held = currentActiveCards(trip.ownerId()).stream()
-                .filter(a -> usableOn(a, trip))
+        List<CorporateCardAssignment> active = currentActiveCards(trip.ownerId());
+        // A card Finance already gave for this very trip: nothing more to ask for.
+        CorporateCardAssignment forThisTrip = active.stream()
+                .filter(a -> a.hasTrip() && usableOn(a, trip))
                 .findFirst()
                 .orElse(null);
-        if (held != null) {
-            String card = held.getCard().displayLabel();
-            return new CorporateCardTripRequestStatus(trip.view(), false, "You already hold " + card
-                    + ", which can be used on this trip. Choose it under How did you pay? → Company card.", last, card,
-                    stage, stageNote);
+        if (forThisTrip != null) {
+            String card = forThisTrip.getCard().displayLabel();
+            return new CorporateCardTripRequestStatus(trip.view(), false, "Finance already gave you " + card
+                    + " for this trip. Choose it under How did you pay? → Company card.", last, card,
+                    stage, stageNote, null);
         }
+        // A general card kept through the trip can be used on it, but the employee may still ask for another one.
+        String otherCard = active.stream()
+                .filter(a -> !a.hasTrip() && usableOn(a, trip))
+                .map(a -> a.getCard().displayLabel())
+                .findFirst()
+                .orElse(null);
 
         // A rejected request can be sent again at once. Otherwise one request (or reminder) per 24 hours, counted from
         // the later of the last request and the manager's approval.
@@ -720,10 +722,10 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
             LocalDateTime since = approval.decidedAt() != null && approval.decidedAt().isAfter(last) ? approval.decidedAt() : last;
             if (since.plus(REMINDER_AFTER).isAfter(LocalDateTime.now(clock))) {
                 return new CorporateCardTripRequestStatus(trip.view(), false, waitMessage(since, approval), last, null,
-                        stage, stageNote);
+                        stage, stageNote, otherCard);
             }
         }
-        return new CorporateCardTripRequestStatus(trip.view(), true, null, last, null, stage, stageNote);
+        return new CorporateCardTripRequestStatus(trip.view(), true, null, last, null, stage, stageNote, otherCard);
     }
 
     private List<CorporateCardAssignment> currentActiveCards(String employeeId) {

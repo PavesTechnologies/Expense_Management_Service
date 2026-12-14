@@ -45,7 +45,7 @@ class FinanceLedgerControllerTest {
     void teamLedger_returns200_forFinance_andPassesEmployee() throws Exception {
         when(employeeLedgerService.teamLedger(isNull(), isNull(), eq("EMP-7"))).thenReturn(new EmployeeLedgerResponse(
                 "INR", null, null, BigDecimal.ZERO, new BigDecimal("5000"), BigDecimal.ZERO, BigDecimal.ZERO,
-                new BigDecimal("5000"), List.of()));
+                new BigDecimal("5000"), List.of(), BigDecimal.ZERO, BigDecimal.ZERO));
 
         mockMvc.perform(get("/xms/finance/ledger").param("employeeId", "EMP-7")
                         .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_FINANCE))))

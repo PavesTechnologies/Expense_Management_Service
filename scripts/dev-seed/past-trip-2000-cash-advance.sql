@@ -4,13 +4,13 @@
 --   * Trip cost / advance amount: 2000 INR.
 --   * Status IN_PROGRESS (approved and disbursed, linkable to an expense report).
 --   * Trip 23-25 Nov 2026, so the 30-day expense window (trip end + 30 days = 25 Dec) is still open.
---   * settlement_due_date = 2026-12-24 (future).
+--   * needed_by_date = 2026-11-26; settlement_due_date = 2026-12-25 (future, the last day of the expense window).
 --   * Cost center budget is NOT charged (budget_fiscal_year stays NULL).
 -- Rollback: past-trip-2000-cash-advance-rollback.sql.
 
 SET @emp      = '5100014';
 SET @mgr      = '5100023';
-SET @finance  = 'SEED-FINANCE';
+SET @finance  = '5100031'; -- Jagadish Reddy Pannala (Finance), so the advance shows on his Finance page
 SET @currency = UNHEX('957eac81b81d4d2c8d936bb3c979dbf4'); -- INR
 SET @cc       = UNHEX('071e031ba9e84b7ab23ed53b7bdea90e'); -- Eng
 SET @adv      = UNHEX('b72b59af32da456997ee3e3b31e54dd3');
@@ -27,12 +27,12 @@ INSERT INTO cash_advance (advance_id, version, advance_number, employee_id, mana
     disbursement_transfer_details, disbursement_payee_upi_id, disbursement_acknowledged_by,
     disbursement_confirmation_note, expense_deadline_reopened, created_at, updated_at)
 VALUES
--- P: Pune client visit, 2000 INR, UPI. Trip 23-25 Nov. Settle by 24 Dec.
+-- P: Hyderabad client workshop, 2000 INR, UPI. Trip 23-25 Nov. Needed by 26 Nov. Settle by 25 Dec.
 (@adv, 0, 'ADV-2026-2027-38A06186', @emp, @mgr,
-    '[SEED] Pune client visit', 'Client visit - local travel and meals', 'SEED-1201 P',
+    'Hyderabad client workshop', 'Client workshop - local travel, stay and meals', 'SEED-1201 P',
     2000.0000, 2000.0000, 2000.0000, 2000.0000, 2000.0000, 2000.0000, 0.0000, 0.0000, @currency, @cc,
     'IN_PROGRESS', 'COMPLETE_NEW', 0.0000, 2000.0000, 'Short client visit, no other open advances.',
-    '2026-11-22', '2026-12-24', '2026-11-23', '2026-11-25',
+    '2026-11-26', '2026-12-25', '2026-11-23', '2026-11-25',
     'FULL_ADVANCE', 2000.0000, 'Approved in full for client visit.', @mgr, '2026-11-19 11:00:00',
     '2026-11-21 12:00:00', 'UPI', '2026-11-21', 'SEEDUPI20261121', NULL, 'sindhu.seed@upi', NULL,
     'Seed: UPI payment', b'0', '2026-11-18 10:00:00', '2026-11-21 12:00:00');

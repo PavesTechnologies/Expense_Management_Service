@@ -1,6 +1,7 @@
 package com.expense_management_service.concurrency;
 
 import com.expense_management_service.service.impl.CashAdvanceBalanceCalculator;
+import com.expense_management_service.service.NotificationService;
 import com.expense_management_service.service.impl.CashAdvanceBalanceDriftService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -12,6 +13,7 @@ import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabas
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -43,6 +45,7 @@ class CashAdvanceDriftMysqlTest {
 
     @Autowired CashAdvanceBalanceDriftService driftService;
     @Autowired JdbcTemplate jdbc;
+    @MockitoBean NotificationService notificationService;
 
     private byte[] currencyId;
     private byte[] costCenterId;

@@ -161,4 +161,7 @@ public interface ExpenseReportRepository extends JpaRepository<ExpenseReport, UU
             Pageable pageable);
 
     List<ExpenseReport> findByEmployeeIdInAndReportStatusNot(Collection<String> employeeIds, ReportStatus reportStatus);
+
+    /** The employee's reports except those in the given statuses (e.g. the trips a corporate card can be given for). */
+    List<ExpenseReport> findByEmployeeIdAndReportStatusNotIn(String employeeId, Collection<ReportStatus> statuses);
 }

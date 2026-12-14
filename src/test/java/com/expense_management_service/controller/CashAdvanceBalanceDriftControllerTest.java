@@ -69,14 +69,17 @@ class CashAdvanceBalanceDriftControllerTest {
     void finance_getsEachMismatch_withAdvanceIdStoredCalculatedAndDifference() throws Exception {
         UUID advanceId = UUID.fromString("11111111-2222-3333-4444-555555555555");
         when(driftService.findDrift()).thenReturn(List.of(new CashAdvanceBalanceCalculator.Drift(
-                advanceId, "EMP001", new BigDecimal("900.00"), new BigDecimal("700.00"), new BigDecimal("200.00"))));
+                advanceId, "EMP001", new BigDecimal("900.00"), new BigDecimal("700.00"), new BigDecimal("200.00"),
+                "CA-101", "SETTLEMENT_PENDING", CashAdvanceBalanceCalculator.Drift.BALANCE_MISMATCH)));
 
         mockMvc.perform(get(PATH).with(jwt().authorities(new SimpleGrantedAuthority(ROLE_FINANCE))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[0].advanceId").value(advanceId.toString()))
                 .andExpect(jsonPath("$.data[0].stored").value(900.00))
                 .andExpect(jsonPath("$.data[0].computed").value(700.00))
-                .andExpect(jsonPath("$.data[0].difference").value(200.00));
+                .andExpect(jsonPath("$.data[0].difference").value(200.00))
+                .andExpect(jsonPath("$.data[0].advanceNumber").value("CA-101"))
+                .andExpect(jsonPath("$.data[0].problem").value("BALANCE_MISMATCH"));
     }
 
     @Test

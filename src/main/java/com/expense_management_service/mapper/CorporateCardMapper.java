@@ -3,10 +3,15 @@ package com.expense_management_service.mapper;
 import com.expense_management_service.dto.request.CorporateCardRequest;
 import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
+import com.expense_management_service.dto.response.CorporateCardTripResponse;
+import com.expense_management_service.dto.response.CorporateCardUsageResponse;
 import com.expense_management_service.dto.response.EmployeeCorporateCardResponse;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import org.springframework.stereotype.Component;
+
+import java.time.LocalDate;
+import java.util.List;
 
 @Component
 public class CorporateCardMapper {
@@ -23,7 +28,19 @@ public class CorporateCardMapper {
     }
 
     public CorporateCardResponse toResponse(CorporateCard card, CorporateCardAssignment current, String holderName) {
-        var gl = card.getGlAccount();
+        return toResponse(card, current, holderName, null, null);
+    }
+
+    /** {@code trip} is the holder's trip (null when none); {@code today} decides whether the card is overdue. */
+    public CorporateCardResponse toResponse(CorporateCard card, CorporateCardAssignment current, String holderName,
+                                            CorporateCardTripResponse trip, LocalDate today) {
+        return toResponse(card, current, holderName, trip, today, null);
+    }
+
+    /** As above; {@code handBackReportedAt} is when the holder said they handed the card back (null when not). */
+    public CorporateCardResponse toResponse(CorporateCard card, CorporateCardAssignment current, String holderName,
+                                            CorporateCardTripResponse trip, LocalDate today,
+                                            java.time.LocalDateTime handBackReportedAt) {
         var currency = card.getCurrency();
         return new CorporateCardResponse(
                 card.getCardId(),
@@ -33,9 +50,6 @@ public class CorporateCardMapper {
                 card.getNetwork() != null ? card.getNetwork().name() : null,
                 card.getIssuingBank(),
                 card.getCardType() != null ? card.getCardType().name() : null,
-                gl != null ? gl.getGlAccountId() : null,
-                gl != null ? gl.getGlAccountCode() : null,
-                gl != null ? gl.getGlAccountName() : null,
                 currency != null ? currency.getCurrencyId() : null,
                 currency != null ? currency.getCurrencyCode() : null,
                 card.getCreditLimit(),
@@ -44,13 +58,20 @@ public class CorporateCardMapper {
                 card.getNotes(),
                 card.displayLabel(),
                 current == null ? null : new CorporateCardResponse.Holder(current.getAssignmentId(),
-                        current.getEmployeeId(), holderName, current.getAssignedFrom()),
+                        current.getEmployeeId(), holderName, current.getAssignedFrom(),
+                        trip, current.getExpectedReturnDate(), isOverdue(current, today), handBackReportedAt),
                 card.getCreatedBy(),
                 card.getCreatedAt(),
                 card.getUpdatedAt());
     }
 
     public CorporateCardAssignmentResponse toAssignmentResponse(CorporateCardAssignment a, String employeeName) {
+        return toAssignmentResponse(a, employeeName, null, null, List.of());
+    }
+
+    public CorporateCardAssignmentResponse toAssignmentResponse(CorporateCardAssignment a, String employeeName,
+                                                                CorporateCardTripResponse trip, LocalDate today,
+                                                                List<CorporateCardUsageResponse> usage) {
         return new CorporateCardAssignmentResponse(
                 a.getAssignmentId(),
                 a.getCard().getCardId(),
@@ -65,10 +86,25 @@ public class CorporateCardMapper {
                 a.getNotes(),
                 a.getUnassignedBy(),
                 a.getUnassignedAt(),
-                a.getUnassignReason());
+                a.getUnassignReason(),
+                trip,
+                a.getExpectedReturnDate(),
+                isOverdue(a, today),
+                usage == null ? List.of() : usage);
     }
 
     public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable) {
+        return toEmployeeResponse(a, selectable, null, null);
+    }
+
+    public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable,
+                                                            CorporateCardTripResponse trip, String unavailableReason) {
+        return toEmployeeResponse(a, selectable, trip, unavailableReason, null);
+    }
+
+    public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable,
+                                                            CorporateCardTripResponse trip, String unavailableReason,
+                                                            java.time.LocalDateTime handBackReportedAt) {
         CorporateCard card = a.getCard();
         return new EmployeeCorporateCardResponse(
                 card.getCardId(),
@@ -83,7 +119,17 @@ public class CorporateCardMapper {
                 a.getAssignedFrom(),
                 a.getAssignedTo(),
                 a.isCurrent(),
-                selectable);
+                selectable,
+                trip,
+                a.getExpectedReturnDate(),
+                selectable ? null : unavailableReason,
+                a.isCurrent() ? handBackReportedAt : null);
+    }
+
+    /** Still held after the day it was due back. False when no date was given or {@code today} is unknown. */
+    public static boolean isOverdue(CorporateCardAssignment a, LocalDate today) {
+        return a != null && a.isCurrent() && today != null && a.getExpectedReturnDate() != null
+                && today.isAfter(a.getExpectedReturnDate());
     }
 
     private static String trimToNull(String value) {

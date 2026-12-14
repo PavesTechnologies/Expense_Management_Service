@@ -1,0 +1,24 @@
+package com.expense_management_service.dto.request;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
+
+import java.time.LocalDate;
+
+/**
+ * An employee asks Finance for a company card for an upcoming trip that has no expense report or cash advance yet
+ * (the expense report is normally raised after the trip).
+ *
+ * @param startDate first day of the trip
+ * @param endDate   last day of the trip
+ * @param purpose   where and why, e.g. "Client visit, Pune"
+ * @param note      optional message for Finance
+ */
+public record CorporateCardPlannedTripRequest(
+        @NotNull LocalDate startDate,
+        @NotNull LocalDate endDate,
+        @NotBlank @Size(max = 200) String purpose,
+        @Size(max = 500) String note
+) {
+}

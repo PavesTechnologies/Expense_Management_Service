@@ -1692,14 +1692,12 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     }
 
 
-    /** Advances are requested in whole blocks of this amount (the base currency). Change it here only. */
-    public static final BigDecimal ADVANCE_ROUND_BLOCK = new BigDecimal("500");
-
+    /** Any amount above zero, with at most 2 decimals (e.g. 1234 or 1234.50). The employee chooses the amount. */
     private static void validateRoundAmount(BigDecimal amount) {
         if (amount == null || amount.signum() <= 0
-                || amount.remainder(ADVANCE_ROUND_BLOCK).signum() != 0) {
+                || amount.stripTrailingZeros().scale() > 2) {
             throw new BusinessRuleViolationException(
-                    "The advance amount must be a positive multiple of " + ADVANCE_ROUND_BLOCK.toPlainString() + ".");
+                    "The advance amount must be above zero, with at most 2 decimals.");
         }
     }
 

@@ -427,6 +427,50 @@ class CorporateCardServiceImplTest {
         });
     }
 
+    @Test
+    void transactions_listsEveryCardLineWithRequestedAndUsedAmounts() {
+        CashAdvance advance = openAdvance();
+        advance.setAmount(new BigDecimal("10000"));
+        advance.setApprovedAmount(new BigDecimal("8000"));
+        var a = held(TODAY.minusDays(10), TODAY.minusDays(1));
+        a.setAssignmentId(UUID.randomUUID());
+        a.setTripCashAdvanceId(advance.getAdvanceId());
+        when(assignmentRepository.findById(a.getAssignmentId())).thenReturn(Optional.of(a));
+
+        ExpenseReport trip = report("ER-200", EMP);
+        var hotel = new com.expense_management_service.entity.ExpenseLineItem();
+        hotel.setLineItemId(UUID.randomUUID());
+        hotel.setReport(trip);
+        hotel.setExpenseDate(TODAY.minusDays(8));
+        hotel.setMerchantName("Taj");
+        hotel.setAmount(new BigDecimal("4200"));
+        hotel.setBaseAmount(new BigDecimal("4200"));
+        var cab = new com.expense_management_service.entity.ExpenseLineItem();
+        cab.setLineItemId(UUID.randomUUID());
+        cab.setReport(trip);
+        cab.setExpenseDate(TODAY.minusDays(7));
+        cab.setMerchantName("Uber");
+        cab.setAmount(new BigDecimal("650.50")); // no base amount computed: the line amount counts
+        when(expenseLineItemRepository.findCardLines(card.getCardId(), EMP, TODAY.minusDays(10), TODAY.minusDays(1)))
+                .thenReturn(List.of(hotel, cab));
+
+        var result = service.transactions(a.getAssignmentId());
+
+        assertThat(result.requestedLabel()).isEqualTo("Cash advance requested");
+        assertThat(result.requestedAmount()).isEqualByComparingTo("8000");
+        assertThat(result.usedAmount()).isEqualByComparingTo("4850.50");
+        assertThat(result.lines()).extracting(l -> l.merchantName()).containsExactly("Taj", "Uber");
+        assertThat(result.lines().get(0).reportNumber()).isEqualTo("ER-200");
+    }
+
+    @Test
+    void transactions_unknownIssueIsNotFound() {
+        UUID missing = UUID.randomUUID();
+        when(assignmentRepository.findById(missing)).thenReturn(Optional.empty());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.transactions(missing))
+                .isInstanceOf(com.expense_management_service.common.exception.ResourceNotFoundException.class);
+    }
+
     // ---------------------------------------------------------------- link a held card to a trip
 
     private CashAdvance openAdvance() {

@@ -111,6 +111,53 @@ class ChatbotServiceImplTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void userComesFromTheJwt_notFromTheBrowserContext() {
+        when(llmClient.chat(anyList(), anyList()))
+                .thenReturn(new LlmReply("Hi Asha!", List.of(), Map.of("role", "assistant")));
+        ChatRequest spoofed = new ChatRequest(List.of(new ChatRequest.Message("user", "hi")),
+                new ChatRequest.Context("Mallory", "/dashboard", "Dashboard"));
+
+        service(true, 3).chat(spoofed);
+
+        ArgumentCaptor<List<Map<String, Object>>> sent = ArgumentCaptor.forClass(List.class);
+        verify(llmClient).chat(sent.capture(), anyList());
+        String prompt = (String) sent.getValue().get(0).get("content");
+        assertThat(prompt).contains("You are talking to Asha").doesNotContain("Mallory");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void whenTheJwtHasNoName_theBrowserNameIsStillIgnored() {
+        when(currentUserService.getCurrentUser()).thenReturn(new CurrentUser(
+                UUID.randomUUID(), 1L, "EMP-1", "asha@example.com", null, List.of("General"), List.of()));
+        when(llmClient.chat(anyList(), anyList()))
+                .thenReturn(new LlmReply("Hello!", List.of(), Map.of("role", "assistant")));
+
+        service(true, 3).chat(ask("hi"));
+
+        ArgumentCaptor<List<Map<String, Object>>> sent = ArgumentCaptor.forClass(List.class);
+        verify(llmClient).chat(sent.capture(), anyList());
+        assertThat((String) sent.getValue().get(0).get("content")).contains("the employee").doesNotContain("Asha");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void systemPrompt_limitsAnswersToTheSignedInUsersOwnData() {
+        when(llmClient.chat(anyList(), anyList()))
+                .thenReturn(new LlmReply("I can only show your own information.", List.of(), Map.of("role", "assistant")));
+
+        service(true, 3).chat(ask("What is Ravi's leave balance?"));
+
+        ArgumentCaptor<List<Map<String, Object>>> sent = ArgumentCaptor.forClass(List.class);
+        verify(llmClient).chat(sent.capture(), anyList());
+        String prompt = (String) sent.getValue().get(0).get("content");
+        assertThat(prompt).contains("ONLY THE SIGNED-IN USER: you work for Asha")
+                .contains("I can only show your own information")
+                .doesNotContain("finding a colleague").doesNotContain("users and roles");
+    }
+
+    @Test
     void stopsOfferingTools_afterMaxRounds() {
         LlmReply wantsTool = new LlmReply("", List.of(new ToolCall("call_2", ChatbotTools.MY_CASH_ADVANCES, Map.of())),
                 Map.of("role", "assistant", "content", ""));

@@ -49,6 +49,9 @@ public interface CorporateCardService {
 
     List<CorporateCardAssignmentResponse> history(UUID cardId);
 
+    /** Every expense charged on the card during one issue, with the trip's requested amount and the total used. */
+    com.expense_management_service.dto.response.CorporateCardTransactionsResponse transactions(UUID assignmentId);
+
     /** The employee's open trips (expense reports and cash advances) a card can be given for, latest first. */
     List<CorporateCardTripResponse> tripOptions(String employeeId);
 

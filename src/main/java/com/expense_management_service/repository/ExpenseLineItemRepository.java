@@ -136,4 +136,11 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
             + "and l.expenseDate >= :from and l.expenseDate <= :to group by l.report.reportId")
     List<Object[]> summarizeCardUsage(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
                                       @Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    /** The lines behind {@link #summarizeCardUsage}: every line paid with the card while one employee held it, oldest first. */
+    @Query("select l from ExpenseLineItem l join fetch l.report r left join fetch l.category left join fetch l.currency "
+            + "where l.corporateCard.cardId = :cardId and r.employeeId = :employeeId "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to order by l.expenseDate asc, l.createdAt asc")
+    List<ExpenseLineItem> findCardLines(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                        @Param("from") LocalDate from, @Param("to") LocalDate to);
 }

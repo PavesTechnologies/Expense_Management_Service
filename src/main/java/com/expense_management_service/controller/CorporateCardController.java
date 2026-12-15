@@ -125,4 +125,11 @@ public class CorporateCardController {
     public ApiResponse<List<CorporateCardAssignmentResponse>> history(@PathVariable UUID cardId) {
         return ApiResponse.success(corporateCardService.history(cardId));
     }
+
+    @GetMapping("/assignments/{assignmentId}/transactions")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<com.expense_management_service.dto.response.CorporateCardTransactionsResponse> transactions(
+            @PathVariable UUID assignmentId) {
+        return ApiResponse.success(corporateCardService.transactions(assignmentId));
+    }
 }

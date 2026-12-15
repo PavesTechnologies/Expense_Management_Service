@@ -10,6 +10,7 @@ import com.expense_management_service.dto.request.CorporateCardStatusRequest;
 import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
 import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
+import com.expense_management_service.dto.response.CorporateCardTransactionsResponse;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
 import com.expense_management_service.dto.response.CorporateCardUsageResponse;
 import com.expense_management_service.dto.response.EmployeeCorporateCardResponse;
@@ -19,6 +20,7 @@ import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.Currency;
 import com.expense_management_service.entity.EmployeeCache;
+import com.expense_management_service.entity.ExpenseLineItem;
 import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.enums.AuditSource;
 import com.expense_management_service.enums.CorporateCardStatus;
@@ -425,6 +427,69 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .map(a -> mapper.toAssignmentResponse(a, names.get(a.getEmployeeId()), trips.get(a.getAssignmentId()),
                         today, usageOf(a)))
                 .toList();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public CorporateCardTransactionsResponse transactions(UUID assignmentId) {
+        CorporateCardAssignment a = assignmentRepository.findById(assignmentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Card issue not found: " + assignmentId));
+        String name = employeeNames(List.of(a.getEmployeeId())).get(a.getEmployeeId());
+        CorporateCardTripResponse trip = tripsOf(List.of(a)).get(a.getAssignmentId());
+
+        List<ExpenseLineItem> items = expenseLineItemRepository.findCardLines(a.getCard().getCardId(), a.getEmployeeId(),
+                a.getAssignedFrom(), a.getAssignedTo() != null ? a.getAssignedTo() : OPEN_END);
+        List<CorporateCardTransactionsResponse.Line> lines = items.stream()
+                .map(l -> new CorporateCardTransactionsResponse.Line(
+                        l.getLineItemId(),
+                        l.getExpenseDate(),
+                        l.getMerchantName(),
+                        l.getCategory() != null ? l.getCategory().getCategoryName() : null,
+                        l.getDescription(),
+                        l.getAmount(),
+                        l.getCurrency() != null ? l.getCurrency().getCurrencyCode() : null,
+                        l.getBaseAmount(),
+                        l.getLineStatus(),
+                        l.getReport().getReportId(),
+                        l.getReport().getReportNumber(),
+                        firstNonBlank(l.getReport().getTitle(), l.getReport().getBusinessPurpose()),
+                        l.getReport().getReportStatus() != null ? l.getReport().getReportStatus().name() : null))
+                .toList();
+        BigDecimal used = items.stream()
+                .map(l -> l.getBaseAmount() != null ? l.getBaseAmount() : l.getAmount())
+                .filter(java.util.Objects::nonNull)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+        // What the trip asked for: the cash advance's approved amount (else the amount requested), or the report's total.
+        String requestedLabel = null;
+        BigDecimal requested = null;
+        String currencyCode = items.stream()
+                .map(l -> l.getReport().getCurrency())
+                .filter(java.util.Objects::nonNull)
+                .map(Currency::getCurrencyCode)
+                .findFirst().orElse(null);
+        if (a.getTripCashAdvanceId() != null) {
+            CashAdvance advance = cashAdvanceRepository.findById(a.getTripCashAdvanceId()).orElse(null);
+            if (advance != null) {
+                requestedLabel = "Cash advance requested";
+                requested = advance.getApprovedAmount() != null ? advance.getApprovedAmount() : advance.getAmount();
+                if (currencyCode == null && advance.getCurrency() != null) {
+                    currencyCode = advance.getCurrency().getCurrencyCode();
+                }
+            }
+        } else if (a.getTripReportId() != null) {
+            ExpenseReport report = expenseReportRepository.findById(a.getTripReportId()).orElse(null);
+            if (report != null) {
+                requestedLabel = "Expense report total";
+                requested = report.getTotalAmount();
+                if (currencyCode == null && report.getCurrency() != null) {
+                    currencyCode = report.getCurrency().getCurrencyCode();
+                }
+            }
+        }
+
+        return new CorporateCardTransactionsResponse(a.getAssignmentId(), a.getEmployeeId(), name, a.getAssignedFrom(),
+                a.getAssignedTo(), trip, requestedLabel, requested, used, currencyCode, lines);
     }
 
     @Override

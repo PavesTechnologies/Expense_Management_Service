@@ -57,17 +57,19 @@ public class CorporateCard {
     @Column(name = "card_type", length = 20, nullable = false)
     private CorporateCardType cardType;
 
-    /** The corporate card liability account that card spend is posted against. */
-    @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "gl_account_id", nullable = false)
-    @ToString.Exclude
-    private GlAccount glAccount;
-
     /** Billing currency of the card. Optional. */
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "currency_id")
     @ToString.Exclude
     private Currency currency;
+
+    /**
+     * Legacy settlement GL account. V54 drops this column, but it is still NOT NULL on databases where V54 has not
+     * been run, so a new card must carry a value or the insert fails. Not used anywhere else; set once on create.
+     */
+    @Column(name = "gl_account_id", updatable = false)
+    @ToString.Exclude
+    private UUID legacyGlAccountId;
 
     @Column(name = "credit_limit", precision = 19, scale = 4)
     private BigDecimal creditLimit;

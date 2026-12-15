@@ -2,9 +2,13 @@ package com.expense_management_service.dto.response;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.UUID;
 
-/** One period in a card's assignment history. */
+/**
+ * One period in a card's assignment history: who held it, for which trip, when it was due back, and the expense
+ * reports it was charged on during that period.
+ */
 public record CorporateCardAssignmentResponse(
         UUID assignmentId,
         UUID cardId,
@@ -20,6 +24,13 @@ public record CorporateCardAssignmentResponse(
         String notes,
         String unassignedBy,
         LocalDateTime unassignedAt,
-        String unassignReason
+        String unassignReason,
+        /** The trip the card was given for; null when none was named. */
+        CorporateCardTripResponse trip,
+        LocalDate expectedReturnDate,
+        /** Still held after the expected return date. */
+        boolean overdue,
+        /** Reports the card was charged on in this period; empty when not loaded or none. */
+        List<CorporateCardUsageResponse> usage
 ) {
 }

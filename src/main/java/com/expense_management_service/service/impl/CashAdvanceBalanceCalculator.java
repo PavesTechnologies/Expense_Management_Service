@@ -120,8 +120,14 @@ public class CashAdvanceBalanceCalculator {
     }
 
     /**
-     * Compares every advance's cached balance with the calculation. Read-only: nothing is changed. A missing cache value
-     * counts as a discrepancy, with a null stored value and no difference.
+     * Compares every advance's cached balance and status with the calculation. Read-only: nothing is changed. One row per
+     * advance that disagrees with its records, with the most serious problem:
+     * <ul>
+     *   <li>{@link Drift#CLOSED_WITH_BALANCE_OWED}: the advance is CLOSED, but its records show money still owed (no offset
+     *       or repayment accounts for it). Reported even when the cached balance agrees.</li>
+     *   <li>{@link Drift#BALANCE_NOT_STORED}: no cached value at all (null stored value and no difference).</li>
+     *   <li>{@link Drift#BALANCE_MISMATCH}: the cached balance differs from the calculation.</li>
+     * </ul>
      */
     public List<Drift> findDrift(List<CashAdvance> advances) {
         Map<UUID, BigDecimal> computed = rawOutstandingFor(advances);
@@ -129,11 +135,20 @@ public class CashAdvanceBalanceCalculator {
         for (CashAdvance a : advances) {
             BigDecimal calc = computed.get(a.getAdvanceId());
             BigDecimal stored = a.getOutstandingBalance();
-            if (stored == null) {
-                drift.add(new Drift(a.getAdvanceId(), a.getEmployeeId(), null, calc, null));
+            BigDecimal difference = stored == null ? null : stored.subtract(calc);
+            String problem;
+            if (CashAdvanceBalanceRules.STATUS_CLOSED.equalsIgnoreCase(a.getStatus())
+                    && CashAdvanceBalanceRules.roundToCurrency(calc, decimals(a)).signum() > 0) {
+                problem = Drift.CLOSED_WITH_BALANCE_OWED;
+            } else if (stored == null) {
+                problem = Drift.BALANCE_NOT_STORED;
             } else if (stored.compareTo(calc) != 0) {
-                drift.add(new Drift(a.getAdvanceId(), a.getEmployeeId(), stored, calc, stored.subtract(calc)));
+                problem = Drift.BALANCE_MISMATCH;
+            } else {
+                continue;
             }
+            drift.add(new Drift(a.getAdvanceId(), a.getEmployeeId(), stored, calc, difference,
+                    a.getAdvanceNumber(), a.getStatus(), problem));
         }
         return drift;
     }
@@ -143,9 +158,14 @@ public class CashAdvanceBalanceCalculator {
     }
 
     /**
-     * One advance whose cached balance does not match its records. {@code difference} is stored minus calculated (null when
-     * there is no cached value). A positive difference means the cache shows more owed than the records support.
+     * One advance whose cached balance or status does not match its records. {@code difference} is stored minus calculated
+     * (null when there is no cached value). A positive difference means the cache shows more owed than the records support.
+     * {@code status} is the stored status and {@code problem} one of the constants below.
      */
-    public record Drift(UUID advanceId, String employeeId, BigDecimal stored, BigDecimal computed, BigDecimal difference) {
+    public record Drift(UUID advanceId, String employeeId, BigDecimal stored, BigDecimal computed, BigDecimal difference,
+                        String advanceNumber, String status, String problem) {
+        public static final String CLOSED_WITH_BALANCE_OWED = "CLOSED_WITH_BALANCE_OWED";
+        public static final String BALANCE_NOT_STORED = "BALANCE_NOT_STORED";
+        public static final String BALANCE_MISMATCH = "BALANCE_MISMATCH";
     }
 }

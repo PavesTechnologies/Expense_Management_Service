@@ -219,6 +219,25 @@ class CorporateCardControllerTest {
     }
 
     @Test
+    void financeDeclineAndAwaitingManager_forFinanceOnly() throws Exception {
+        SimpleGrantedAuthority employee = new SimpleGrantedAuthority(ROLE_GENERAL);
+        String decline = "/xms/admin/corporate-cards/requests/" + UUID.randomUUID() + "/decline";
+        mockMvc.perform(post(decline).with(jwt().authorities(employee))
+                        .contentType("application/json").content("{\"note\":\"No card\"}"))
+                .andExpect(status().isForbidden());
+        for (String role : List.of(ROLE_ADMIN, ROLE_FINANCE, ROLE_FINANCE_EXECUTIVE)) {
+            mockMvc.perform(post(decline).with(jwt().authorities(new SimpleGrantedAuthority(role)))
+                            .contentType("application/json").content("{\"note\":\"No card\"}"))
+                    .andExpect(status().isOk());
+        }
+        mockMvc.perform(get("/xms/admin/corporate-cards/requests/awaiting-manager").with(jwt().authorities(employee)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/xms/admin/corporate-cards/requests/awaiting-manager")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_FINANCE_EXECUTIVE))))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     void upcomingTripRequest_needsPurpose() throws Exception {
         mockMvc.perform(post("/xms/employee/corporate-cards/requests/planned")
                         .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL)))
@@ -272,7 +291,7 @@ class CorporateCardControllerTest {
                 new com.expense_management_service.dto.response.CorporateCardLimitResponse(UUID.randomUUID(), UUID.randomUUID(),
                         "HDFC Bank VISA •••• 4321 (Travel Pool 1)", "5100014", java.time.LocalDate.of(2026, 12, 5), null, null,
                         new java.math.BigDecimal("40000"), new java.math.BigDecimal("43500"), java.math.BigDecimal.ZERO,
-                        new java.math.BigDecimal("3500"), true, "INR")));
+                        new java.math.BigDecimal("3500"), true, "INR", null)));
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
                         .get("/xms/employee/corporate-cards/limits").param("reportId", reportId.toString())
                         .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_MANAGER))))

@@ -29,15 +29,32 @@ public record CorporateCardResponse(
         LocalDateTime createdAt,
         LocalDateTime updatedAt,
         /** What has been charged on the card (expense lines that name it); null when not computed. */
-        Spend spend
+        Spend spend,
+        /**
+         * Where the card's spend is charged: source HOME (named card, the holder's home cost center; no id here),
+         * CARD (pooled card with its own cost center) or TRIP (pooled card without one: the trip's cost center).
+         */
+        CardCostCenterResponse costCenter
 ) {
+    /** The form without a cost center. */
+    public CorporateCardResponse(UUID cardId, String nickname, String lastFour, String maskedNumber, String network,
+                                 String issuingBank, String cardType, UUID currencyId, String currencyCode,
+                                 BigDecimal creditLimit, String status, String statusReason, String notes,
+                                 String displayLabel, Holder currentHolder, String createdBy, LocalDateTime createdAt,
+                                 LocalDateTime updatedAt, Spend spend) {
+        this(cardId, nickname, lastFour, maskedNumber, network, issuingBank, cardType, currencyId, currencyCode,
+                creditLimit, status, statusReason, notes, displayLabel, currentHolder, createdBy, createdAt, updatedAt,
+                spend, null);
+    }
+
     public CorporateCardResponse(UUID cardId, String nickname, String lastFour, String maskedNumber, String network,
                                  String issuingBank, String cardType, UUID currencyId, String currencyCode,
                                  BigDecimal creditLimit, String status, String statusReason, String notes,
                                  String displayLabel, Holder currentHolder, String createdBy, LocalDateTime createdAt,
                                  LocalDateTime updatedAt) {
         this(cardId, nickname, lastFour, maskedNumber, network, issuingBank, cardType, currencyId, currencyCode,
-                creditLimit, status, statusReason, notes, displayLabel, currentHolder, createdBy, createdAt, updatedAt, null);
+                creditLimit, status, statusReason, notes, displayLabel, currentHolder, createdBy, createdAt, updatedAt,
+                null, null);
     }
 
     /**

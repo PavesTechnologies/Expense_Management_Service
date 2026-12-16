@@ -8,6 +8,8 @@ import com.expense_management_service.dto.request.CorporateCardRequest;
 import com.expense_management_service.dto.request.CorporateCardStatusRequest;
 import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
 import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.CostCenter;
+import com.expense_management_service.repository.CostCenterRepository;
 import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
@@ -677,6 +679,52 @@ class CorporateCardServiceImplTest {
     }
 
     @Test
+    void assign_namedCard_refusedWhenEmployeeAlreadyHoldsANamedCard() {
+        makeNamed();
+        CorporateCard other = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Ravi Named").lastFour("1111")
+                .network(CardNetwork.RUPAY).issuingBank("SBI").cardType(CorporateCardType.INDIVIDUAL).status(CorporateCardStatus.ACTIVE).build();
+        CorporateCardAssignment existing = held(TODAY.minusDays(30), null);
+        existing.setCard(other);
+        when(assignmentRepository.findByEmployeeIdInAndAssignedToIsNull(List.of(EMP))).thenReturn(List.of(existing));
+        assertThatThrownBy(() -> service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null)))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("only one named card");
+        verify(assignmentRepository, never()).save(any());
+    }
+
+    @Test
+    void assign_namedCard_allowedWhenEmployeeHoldsOnlyAPooledCard() {
+        makeNamed();
+        CorporateCard pooled = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Pool 9").lastFour("2222")
+                .network(CardNetwork.VISA).issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL).status(CorporateCardStatus.ACTIVE).build();
+        CorporateCardAssignment existing = held(TODAY.minusDays(3), null);
+        existing.setCard(pooled);
+        when(assignmentRepository.findByEmployeeIdInAndAssignedToIsNull(List.of(EMP))).thenReturn(List.of(existing));
+        var res = service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null));
+        assertThat(res.current()).isTrue();
+    }
+
+    @Test
+    void unassign_namedCard_requiresReason() {
+        makeNamed();
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId()))
+                .thenReturn(Optional.of(held(TODAY.minusDays(10), null)));
+        assertThatThrownBy(() -> service.unassign(card.getCardId(), new CorporateCardUnassignRequest(TODAY, "  ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("named card");
+        verify(assignmentRepository, never()).save(any());
+    }
+
+    @Test
+    void unassign_namedCard_withReason_isRecorded() {
+        makeNamed();
+        CorporateCardAssignment holder = held(TODAY.minusDays(10), null);
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(holder));
+        service.unassign(card.getCardId(), new CorporateCardUnassignRequest(TODAY, "Employee leaving the company"));
+        assertThat(holder.getUnassignReason()).isEqualTo("Employee leaving the company");
+    }
+
+    @Test
     void linkTrip_refusedForNamedCard() {
         makeNamed();
         when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId()))
@@ -862,5 +910,85 @@ class CorporateCardServiceImplTest {
         assertThat(mine.spendLimit()).isEqualByComparingTo("40000");
         assertThat(mine.spent()).isEqualByComparingTo("28500");
         assertThat(mine.limitCurrencyCode()).isEqualTo("INR");
+    }
+    // ---------------------------------------------------------------- cost center
+
+    private static final UUID ENGINEERING_DEPT = UUID.randomUUID();
+
+    private static CostCenter costCenter(String code, String status) {
+        return CostCenter.builder().costCenterId(UUID.randomUUID()).costCenterCode(code).costCenterName(code)
+                .departmentUuid(ENGINEERING_DEPT).status(status).build();
+    }
+
+    private CostCenterRepository costCenters() {
+        CostCenterRepository repo = org.mockito.Mockito.mock(CostCenterRepository.class);
+        ReflectionTestUtils.setField(service, "costCenterRepository", repo);
+        return repo;
+    }
+
+    @Test
+    void costCenter_namedCard_billsTheHoldersHomeCostCenter() {
+        makeNamed();
+        CostCenterRepository repo = costCenters();
+        CostCenter eng = costCenter("ENG-01", "ACTIVE");
+        when(employeeCacheRepository.findByEmployeeId(EMP)).thenReturn(Optional.of(EmployeeCache.builder()
+                .employeeId(EMP).departmentUuid(ENGINEERING_DEPT.toString()).employmentStatus("Active").build()));
+        when(repo.findByDepartmentUuidOrderByCostCenterCodeAsc(ENGINEERING_DEPT))
+                .thenReturn(List.of(costCenter("ENG-00", "INACTIVE"), eng));
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(TODAY.minusDays(30), null)));
+
+        assertThat(service.defaultCostCenterForLine(card, null, EMP, TODAY)).isSameAs(eng);
+    }
+
+    @Test
+    void costCenter_pooledCardWithItsOwnCostCenter_alwaysBillsIt() {
+        CostCenter marketing = costCenter("MKT-01", "ACTIVE");
+        card.setCostCenter(marketing);
+        ExpenseReport trip = ExpenseReport.builder().reportId(UUID.randomUUID()).employeeId(EMP)
+                .costCenter(costCenter("ENG-01", "ACTIVE")).build();
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(TODAY.minusDays(2), null)));
+
+        assertThat(service.defaultCostCenterForLine(card, trip, EMP, TODAY)).isSameAs(marketing);
+    }
+
+    @Test
+    void costCenter_pooledCardWithoutOne_takesTheTripsCostCenter() {
+        CostCenter tripCostCenter = costCenter("SALES-01", "ACTIVE");
+        CashAdvance advance = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(EMP).costCenter(tripCostCenter).build();
+        CorporateCardAssignment holding = held(TODAY.minusDays(2), null);
+        holding.setTripCashAdvanceId(advance.getAdvanceId());
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(holding));
+        when(cashAdvanceRepository.findById(advance.getAdvanceId())).thenReturn(Optional.of(advance));
+
+        assertThat(service.defaultCostCenterForLine(card, null, EMP, TODAY)).isSameAs(tripCostCenter);
+    }
+
+    @Test
+    void costCenter_isKeptOnlyOnPooledCards() {
+        CostCenterRepository repo = costCenters();
+        CostCenter marketing = costCenter("MKT-01", "ACTIVE");
+        when(repo.findById(marketing.getCostCenterId())).thenReturn(Optional.of(marketing));
+
+        var pooled = service.create(new CorporateCardRequest("Marketing Events", "1111", CardNetwork.VISA, "HDFC Bank",
+                CorporateCardType.SHARED_POOL, null, null, null, marketing.getCostCenterId()));
+        assertThat(pooled.costCenter().costCenterId()).isEqualTo(marketing.getCostCenterId());
+        assertThat(pooled.costCenter().source()).isEqualTo("CARD");
+
+        var named = service.create(new CorporateCardRequest("Ravi's card", "2222", CardNetwork.VISA, "HDFC Bank",
+                CorporateCardType.INDIVIDUAL, null, null, null, marketing.getCostCenterId()));
+        assertThat(named.costCenter().costCenterId()).isNull();
+        assertThat(named.costCenter().source()).isEqualTo("HOME");
+    }
+
+    @Test
+    void costCenter_inactiveOneCannotBeNewlyChosen() {
+        CostCenterRepository repo = costCenters();
+        CostCenter closed = costCenter("OLD-01", "INACTIVE");
+        when(repo.findById(closed.getCostCenterId())).thenReturn(Optional.of(closed));
+
+        assertThatThrownBy(() -> service.create(new CorporateCardRequest("Old pool", "3333", CardNetwork.VISA, "HDFC Bank",
+                CorporateCardType.SHARED_POOL, null, null, null, closed.getCostCenterId())))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("OLD-01");
     }
 }

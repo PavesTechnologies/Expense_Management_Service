@@ -23,6 +23,16 @@ public record CorporateCardRequest(
         @NotNull CorporateCardType cardType,
         UUID currencyId,
         @DecimalMin(value = "0.00", inclusive = false, message = "must be greater than 0") BigDecimal creditLimit,
-        @Size(max = 500) String notes
+        @Size(max = 500) String notes,
+        /**
+         * Dedicated cost center of a pooled card; optional. Ignored for a named card, whose spend takes the holder's
+         * home cost center. Null on a pooled card: its spend takes the cost center of the trip it is checked out for.
+         */
+        UUID costCenterId
 ) {
+    /** The form without a cost center. */
+    public CorporateCardRequest(String nickname, String lastFour, CardNetwork network, String issuingBank,
+                                CorporateCardType cardType, UUID currencyId, BigDecimal creditLimit, String notes) {
+        this(nickname, lastFour, network, issuingBank, cardType, currencyId, creditLimit, notes, null);
+    }
 }

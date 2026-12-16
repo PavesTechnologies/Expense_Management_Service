@@ -316,6 +316,13 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         }
         entity.setCorporateCard(corporateCardService.resolveCardForLine(report, report.getEmployeeId(),
                 request.employeePaymentMethod(), request.corporateCardId(), request.expenseDate(), previousCardId));
+        // No cost center chosen on a card line (a split line has its own): take the card's. A named card bills the
+        // holder's home cost center; a pooled card its own one, else the trip's.
+        if (entity.getCorporateCard() != null && request.costCenterId() == null
+                && (entity.getExpenseSplits() == null || entity.getExpenseSplits().isEmpty())) {
+            entity.setCostCenter(corporateCardService.defaultCostCenterForLine(entity.getCorporateCard(), report,
+                    report.getEmployeeId(), request.expenseDate()));
+        }
     }
 
     private void applyRelations(ExpenseLineItem entity, ExpenseLineItemRequest request) {

@@ -3,6 +3,7 @@ package com.expense_management_service.controller;
 import com.expense_management_service.common.ApiResponse;
 import com.expense_management_service.dto.request.CorporateCardAssignRequest;
 import com.expense_management_service.dto.request.CorporateCardRequest;
+import com.expense_management_service.dto.request.CorporateCardRequestDecision;
 import com.expense_management_service.dto.request.CorporateCardSpendLimitRequest;
 import com.expense_management_service.dto.request.CorporateCardStatusRequest;
 import com.expense_management_service.dto.request.CorporateCardTripLinkRequest;
@@ -126,6 +127,21 @@ public class CorporateCardController {
     @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
     public ApiResponse<List<CorporateCardPendingRequest>> pendingRequests() {
         return ApiResponse.success(tripRequestService.pendingRequests());
+    }
+
+    /** Card requests still with the employees' reporting managers (read only for Finance: what is coming). */
+    @GetMapping("/requests/awaiting-manager")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<List<CorporateCardPendingRequest>> awaitingManagerRequests() {
+        return ApiResponse.success(tripRequestService.awaitingManagerRequests());
+    }
+
+    /** Decline a request the manager approved; the reason (required) is shown to the employee. */
+    @PostMapping("/requests/{requestId}/decline")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<CorporateCardPendingRequest> declineRequest(@PathVariable UUID requestId,
+                                                                   @Valid @RequestBody CorporateCardRequestDecision decision) {
+        return ApiResponse.success("Card request declined", tripRequestService.financeDecline(requestId, decision.note()));
     }
 
     /** An employee's upcoming-trip card request, opened from Finance's notification. */

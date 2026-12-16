@@ -22,7 +22,16 @@ public record CorporateCardPendingRequest(
         LocalDate startDate,
         LocalDate endDate,
         String note,
-        LocalDateTime requestedAt
+        LocalDateTime requestedAt,
+        /** How much the employee said they need on the card (base currency); null when not given. */
+        java.math.BigDecimal amountNeeded
 ) {
     public static final String UPCOMING_TRIP = "UPCOMING_TRIP";
+
+    /** The form without an amount. */
+    public CorporateCardPendingRequest(String kind, UUID requestId, UUID tripId, String employeeId, String employeeName,
+                                       String title, LocalDate startDate, LocalDate endDate, String note,
+                                       LocalDateTime requestedAt) {
+        this(kind, requestId, tripId, employeeId, employeeName, title, startDate, endDate, note, requestedAt, null);
+    }
 }

@@ -6,9 +6,11 @@ import com.expense_management_service.common.exception.ResourceInUseException;
 import com.expense_management_service.common.exception.ResourceNotFoundException;
 import com.expense_management_service.dto.request.CorporateCardAssignRequest;
 import com.expense_management_service.dto.request.CorporateCardRequest;
+import com.expense_management_service.dto.request.CorporateCardSpendLimitRequest;
 import com.expense_management_service.dto.request.CorporateCardStatusRequest;
 import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
 import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
+import com.expense_management_service.dto.response.CorporateCardLimitResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
 import com.expense_management_service.dto.response.CorporateCardUsageResponse;
@@ -19,12 +21,15 @@ import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.Currency;
 import com.expense_management_service.entity.EmployeeCache;
+import com.expense_management_service.entity.ExpenseLineItem;
 import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.enums.AuditSource;
 import com.expense_management_service.enums.CorporateCardStatus;
+import com.expense_management_service.enums.CorporateCardType;
 import com.expense_management_service.enums.EmployeePaymentMethod;
 import com.expense_management_service.enums.ReportStatus;
 import com.expense_management_service.mapper.CorporateCardMapper;
+import com.expense_management_service.repository.ApprovalAssignmentRepository;
 import com.expense_management_service.repository.AuditLogRepository;
 import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.repository.CorporateCardAssignmentRepository;
@@ -38,6 +43,7 @@ import com.expense_management_service.security.CurrentUserService;
 import com.expense_management_service.security.RoleConstants;
 import com.expense_management_service.enums.NotificationCategory;
 import com.expense_management_service.service.CorporateCardService;
+import com.expense_management_service.service.DelegationService;
 import com.expense_management_service.service.NotificationDraft;
 import com.expense_management_service.service.NotificationService;
 import lombok.RequiredArgsConstructor;
@@ -116,6 +122,10 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     private final CorporateCardMapper mapper;
     private final NotificationService notificationService;
 
+    /** Organization base currency: card spend is summed from line base amounts, which are in this currency. */
+    @org.springframework.beans.factory.annotation.Value("${exchange.rate.base-currency:INR}")
+    private String baseCurrencyCode = "INR";
+
     /** Where card notifications send the employee / Finance. */
     static final String CARDS_LINK = "/expense-management/corporate-cards";
     static final String EVENT_ASSIGNED = "CORPORATE_CARD_ASSIGNED";
@@ -130,6 +140,18 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     /** The business clock (business time zone). Tests replace it. */
     @Autowired
     private Clock clock = Clock.systemDefaultZone();
+
+    /**
+     * Who may see a report's card limits besides its owner, Admin/Finance and the reporting manager: anyone assigned
+     * to approve it (or acting for that approver). Optional so tests that build this service by hand keep working.
+     */
+    @Autowired(required = false)
+    private ApprovalAssignmentRepository approvalAssignmentRepository;
+
+    @Autowired(required = false)
+    private DelegationService delegationService;
+
+    static final String EVENT_LIMIT_CHANGED = "CORPORATE_CARD_LIMIT_CHANGED";
 
     // ------------------------------------------------------------------ master
 
@@ -163,6 +185,12 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         }
         assertNicknameFree(request.nickname(), cardId);
         assertNotAlreadyRegistered(request, cardId);
+        if (request.cardType() != null && request.cardType() != card.getCardType()) {
+            assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(cardId).ifPresent(holder -> {
+                throw new BusinessRuleViolationException("Card " + card.displayLabel() + " is held by "
+                        + employeeName(holder.getEmployeeId()) + ". Its type can only be changed while it is with Finance.");
+            });
+        }
 
         String before = describe(card);
         mapper.applyRequest(card, request);
@@ -188,14 +216,40 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         Map<UUID, CorporateCardTripResponse> trips = tripsOf(holders.values());
         Map<UUID, LocalDateTime> handBacks = handBacksOf(holders.values());
         LocalDate today = LocalDate.now(clock);
+        Map<UUID, Object[]> lifetime = spendByCard();
         return cardRepository.findAllByOrderByNicknameAsc().stream()
                 .map(card -> {
                     CorporateCardAssignment holder = holders.get(card.getCardId());
-                    return holder == null ? mapper.toResponse(card, null, null)
+                    CorporateCardResponse.Spend spend = spendOf(lifetime.get(card.getCardId()), holder);
+                    return holder == null ? mapper.toResponse(card, null, null, null, today, null, spend)
                             : mapper.toResponse(card, holder, names.get(holder.getEmployeeId()), trips.get(holder.getAssignmentId()),
-                            today, handBacks.get(holder.getAssignmentId()));
+                            today, handBacks.get(holder.getAssignmentId()), spend);
                 })
                 .toList();
+    }
+
+    /** Lifetime spend per card: cardId -> [cardId, lineCount, amount]. Empty when nothing was charged. */
+    private Map<UUID, Object[]> spendByCard() {
+        List<Object[]> rows = expenseLineItemRepository.summarizeSpendByCard();
+        if (rows == null) {
+            return Map.of();
+        }
+        return rows.stream().collect(Collectors.toMap(r -> (UUID) r[0], Function.identity(), (a, b) -> a));
+    }
+
+    /** The card's lifetime spend, plus what the current holder charged during this holding (from usageOf). */
+    private CorporateCardResponse.Spend spendOf(Object[] lifetime, CorporateCardAssignment holder) {
+        long lines = lifetime == null || lifetime[1] == null ? 0L : ((Number) lifetime[1]).longValue();
+        BigDecimal total = lifetime == null || lifetime[2] == null ? BigDecimal.ZERO : (BigDecimal) lifetime[2];
+        BigDecimal holderTotal = BigDecimal.ZERO;
+        long holderLines = 0L;
+        if (holder != null && lines > 0) {
+            for (CorporateCardUsageResponse u : usageOf(holder)) {
+                holderTotal = holderTotal.add(u.amount() == null ? BigDecimal.ZERO : u.amount());
+                holderLines += u.lineCount();
+            }
+        }
+        return new CorporateCardResponse.Spend(total, lines, holderTotal, holderLines, baseCurrencyCode);
     }
 
     @Override
@@ -257,8 +311,12 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         }
 
         LocalDate from = request.assignedFrom();
-        CorporateCardTripResponse trip = resolveTrip(request.tripReportId(), request.tripCashAdvanceId(), employeeId, fullName(employee));
-        LocalDate expectedReturn = request.expectedReturnDate();
+        // A named card stays with its holder: it is never tied to a trip and is never due back.
+        boolean named = card.getCardType() == CorporateCardType.INDIVIDUAL;
+        UUID tripReportId = named ? null : request.tripReportId();
+        UUID tripCashAdvanceId = named ? null : request.tripCashAdvanceId();
+        CorporateCardTripResponse trip = resolveTrip(tripReportId, tripCashAdvanceId, employeeId, fullName(employee));
+        LocalDate expectedReturn = named ? null : request.expectedReturnDate();
         if (expectedReturn != null && expectedReturn.isBefore(from)) {
             throw new IllegalArgumentException("The expected return date cannot be before the card is handed over ("
                     + DAY.format(from) + ").");
@@ -276,6 +334,10 @@ public class CorporateCardServiceImpl implements CorporateCardService {
             throw new BusinessRuleViolationException("The card was with its previous holder until " + DAY.format(lastReturn)
                     + ". The new assignment must start on or after that date.");
         }
+        if (!named && expectedReturn == null) {
+            throw new IllegalArgumentException("Card " + card.displayLabel() + " is a pooled card, so it must have a return due date"
+                    + " (usually the trip end). Enter the date it is due back to Finance.");
+        }
 
         CorporateCardAssignment saved = assignmentRepository.save(CorporateCardAssignment.builder()
                 .card(card)
@@ -284,14 +346,16 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .assignedBy(currentUserService.getActorId())
                 .assignedAt(LocalDateTime.now(clock))
                 .notes(trimToNull(request.notes()))
-                .tripReportId(request.tripReportId())
-                .tripCashAdvanceId(request.tripCashAdvanceId())
+                .tripReportId(tripReportId)
+                .tripCashAdvanceId(tripCashAdvanceId)
                 .expectedReturnDate(expectedReturn)
+                .spendLimit(request.spendLimit())
                 .build());
         audit(cardId, "CORPORATE_CARD_ASSIGNED", null,
                 fullName(employee) + " (" + employeeId + ") from " + from
                         + (trip != null ? " for trip " + tripLabel(trip) : "")
-                        + (expectedReturn != null ? ", due back " + expectedReturn : ""),
+                        + (expectedReturn != null ? ", due back " + expectedReturn : "")
+                        + (request.spendLimit() != null ? ", spending limit " + money(request.spendLimit()) : ""),
                 trimToNull(request.notes()));
         log.info("Assigned corporate card {} to employee {} from {} (trip {})", cardId, employeeId, from,
                 trip == null ? "-" : trip.id());
@@ -304,6 +368,8 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .title("Company card assigned: " + card.displayLabel())
                 .message("Finance assigned " + card.displayLabel() + " to you from " + DAY.format(from) + forWhat
                         + (expectedReturn != null ? ". Return it to Finance by " + DAY.format(expectedReturn) : "")
+                        + (request.spendLimit() != null ? ". Spending limit for this trip: " + money(request.spendLimit())
+                        + "; spend above it is flagged for your manager and Finance" : "")
                         + ". When you add a card expense, choose How did you pay? → Company card → this card.")
                 .actorName(fullName(employee))
                 .statusLabel("Card assigned")
@@ -315,7 +381,8 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .category(NotificationCategory.INFO)
                 .title("Card " + card.displayLabel() + " assigned to " + fullName(employee))
                 .message(card.displayLabel() + " was assigned to " + fullName(employee) + " from " + DAY.format(from)
-                        + forWhat + ". Any card request for this trip is now handled.")
+                        + forWhat + (request.spendLimit() != null ? " with a spending limit of " + money(request.spendLimit()) : "")
+                        + ". Any card request for this trip is now handled.")
                 .actionLabel("Open Corporate Cards")
                 .build());
         return mapper.toAssignmentResponse(saved, fullName(employee), trip, LocalDate.now(clock), List.of());
@@ -378,6 +445,10 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         CorporateCardAssignment holder = assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(cardId)
                 .orElseThrow(() -> new BusinessRuleViolationException("Card " + card.displayLabel()
                         + " is not with anyone. Assign it and choose the trip there."));
+        if (card.getCardType() == CorporateCardType.INDIVIDUAL) {
+            throw new BusinessRuleViolationException("Card " + card.displayLabel()
+                    + " is a named card. Named cards stay with their holder and are not linked to trips.");
+        }
         String name = employeeName(holder.getEmployeeId());
         CorporateCardTripResponse trip = resolveTrip(tripReportId, tripCashAdvanceId, holder.getEmployeeId(), name);
 
@@ -410,6 +481,47 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         audit(cardId, trip != null ? "CORPORATE_CARD_TRIP_LINKED" : "CORPORATE_CARD_TRIP_UNLINKED",
                 before, trip != null ? tripLabel(trip) : "no trip", name + " (" + holder.getEmployeeId() + ")");
         log.info("Corporate card {} held by {}: trip set to {}", cardId, holder.getEmployeeId(), trip == null ? "-" : trip.id());
+        return toResponse(card);
+    }
+
+    /**
+     * Changes the spending limit of the card's current holding, e.g. the trip got longer. Null removes the limit.
+     * The holder is told the new limit, what is left and why. Recorded in the card's audit trail.
+     */
+    @Override
+    public CorporateCardResponse changeSpendLimit(UUID cardId, CorporateCardSpendLimitRequest request) {
+        CorporateCard card = findCard(cardId);
+        CorporateCardAssignment holder = assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(cardId)
+                .orElseThrow(() -> new BusinessRuleViolationException("Card " + card.displayLabel()
+                        + " is not with anyone. Set the spending limit when you assign it."));
+        BigDecimal before = holder.getSpendLimit();
+        BigDecimal after = request.spendLimit();
+        if (before == null ? after == null : after != null && before.compareTo(after) == 0) {
+            throw new IllegalArgumentException("The spending limit is already " + (after == null ? "not set" : money(after)) + ".");
+        }
+        String reason = request.reason().trim();
+        holder.setSpendLimit(after);
+        assignmentRepository.save(holder);
+
+        String name = employeeName(holder.getEmployeeId());
+        audit(cardId, "CORPORATE_CARD_LIMIT_CHANGED", before == null ? "no limit" : money(before),
+                after == null ? "no limit" : money(after), reason);
+        log.info("Corporate card {} held by {}: spending limit {} -> {}", cardId, holder.getEmployeeId(), before, after);
+
+        BigDecimal spent = spentDuring(holder);
+        String now = after == null ? "There is no spending limit on it any more."
+                : "The spending limit is now " + money(after) + " (" + money(spent) + " used, "
+                + money(after.subtract(spent).max(BigDecimal.ZERO)) + " left).";
+        notificationService.notifyEmployee(holder.getEmployeeId(), NotificationDraft.builder()
+                .category(NotificationCategory.INFO)
+                .eventType(EVENT_LIMIT_CHANGED)
+                .title("Spending limit changed: " + card.displayLabel())
+                .message("Finance changed the spending limit on " + card.displayLabel() + ". " + now + " Reason: " + reason)
+                .actorName(name)
+                .statusLabel("Limit changed")
+                .actionLabel("View my cards")
+                .link(CARDS_LINK)
+                .build());
         return toResponse(card);
     }
 
@@ -479,8 +591,11 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .map(a -> {
                     CorporateCardTripResponse trip = trips.get(a.getAssignmentId());
                     String reason = unavailableReason(a, onDate, forReport, trip);
+                    BigDecimal spent = a.isCurrent() || a.getSpendLimit() != null ? spentDuring(a) : null;
+                    // Only for the owner's own list (not when a report asks which card it may use).
+                    List<String> blockers = a.isCurrent() && forReport == null ? returnBlockers(a) : null;
                     return mapper.toEmployeeResponse(a, onDate != null && reason == null, trip, reason,
-                            handBacks.get(a.getAssignmentId()));
+                            handBacks.get(a.getAssignmentId()), spent, baseCurrencyCode, blockers);
                 })
                 .sorted(Comparator.comparing(EmployeeCorporateCardResponse::selectable).reversed()
                         .thenComparing(Comparator.comparing(EmployeeCorporateCardResponse::current).reversed()))
@@ -507,6 +622,88 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .map(a -> mapper.toResponse(a.getCard(), a, names.get(a.getEmployeeId()), trips.get(a.getAssignmentId()), today))
                 .sorted(Comparator.comparing(r -> r.currentHolder().employeeName() == null ? "" : r.currentHolder().employeeName()))
                 .toList();
+    }
+
+    // ------------------------------------------------------------------ spending limits
+
+    /**
+     * Card holdings an expense report charges or was given for, with how much of each one's spending limit is used.
+     * "Spent" counts the employee's charges on the card during the whole holding, on any report, so a trip split over
+     * two reports is still held to one limit. Over the limit never blocks anything; it is shown to reviewers.
+     */
+    @Override
+    @Transactional(readOnly = true)
+    public List<CorporateCardLimitResponse> limitsForReport(UUID reportId) {
+        ExpenseReport report = expenseReportRepository.findById(reportId)
+                .orElseThrow(() -> new ResourceNotFoundException("ExpenseReport not found with id: " + reportId));
+        assertCanSeeReportCards(report);
+        String owner = report.getEmployeeId();
+        if (owner == null) {
+            return List.of();
+        }
+        List<ExpenseLineItem> cardLines = expenseLineItemRepository.findByReport_ReportId(reportId).stream()
+                .filter(l -> l.getCorporateCard() != null && l.getExpenseDate() != null)
+                .toList();
+        List<CorporateCardAssignment> holdings = assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(owner).stream()
+                .filter(a -> (a.hasTrip() && tripMatches(a, report))
+                        || cardLines.stream().anyMatch(l -> l.getCorporateCard().getCardId().equals(a.getCard().getCardId())
+                        && a.covers(l.getExpenseDate())))
+                .toList();
+        Map<UUID, CorporateCardTripResponse> trips = tripsOf(holdings);
+        return holdings.stream()
+                .map(a -> toLimit(a, trips.get(a.getAssignmentId())))
+                .sorted(Comparator.comparing(CorporateCardLimitResponse::assignedFrom, Comparator.nullsLast(Comparator.naturalOrder())))
+                .toList();
+    }
+
+    private CorporateCardLimitResponse toLimit(CorporateCardAssignment a, CorporateCardTripResponse trip) {
+        BigDecimal limit = a.getSpendLimit();
+        BigDecimal spent = spentDuring(a);
+        BigDecimal remaining = limit == null ? null : limit.subtract(spent).max(BigDecimal.ZERO);
+        BigDecimal overBy = limit == null ? null : spent.subtract(limit).max(BigDecimal.ZERO);
+        return new CorporateCardLimitResponse(a.getAssignmentId(), a.getCard().getCardId(), a.getCard().displayLabel(),
+                a.getEmployeeId(), a.getAssignedFrom(), a.getAssignedTo(), trip, limit, spent, remaining, overBy,
+                overBy != null && overBy.signum() > 0, baseCurrencyCode);
+    }
+
+    /** Charged on the card by its holder during this holding (base currency); zero when nothing. */
+    private BigDecimal spentDuring(CorporateCardAssignment a) {
+        BigDecimal sum = expenseLineItemRepository.sumCardSpend(a.getCard().getCardId(), a.getEmployeeId(),
+                a.getAssignedFrom(), a.getAssignedTo() != null ? a.getAssignedTo() : OPEN_END);
+        return sum == null ? BigDecimal.ZERO : sum;
+    }
+
+    /** Owner, Admin/Finance, the owner's reporting manager, or anyone assigned to approve the report (or acting for them). */
+    private void assertCanSeeReportCards(ExpenseReport report) {
+        CurrentUser caller = currentUserService.getCurrentUser();
+        String me = caller.employeeId();
+        if (Objects.equals(report.getEmployeeId(), me)
+                || hasRole(caller, RoleConstants.ADMIN) || hasRole(caller, RoleConstants.FINANCE)
+                || hasRole(caller, RoleConstants.FINANCE_EXECUTIVE)) {
+            return;
+        }
+        if (me != null) {
+            boolean manager = employeeCacheRepository.findByEmployeeId(report.getEmployeeId())
+                    .map(EmployeeCache::getManagerEmployeeId)
+                    .map(String::trim)
+                    .filter(me::equals)
+                    .isPresent();
+            if (manager) {
+                return;
+            }
+            if (approvalAssignmentRepository != null && approvalAssignmentRepository
+                    .findByLevelInstance_Report_ReportId(report.getReportId()).stream()
+                    .anyMatch(x -> me.equals(x.getApproverId())
+                            || (delegationService != null && delegationService.canAct(me, x.getApproverId())))) {
+                return;
+            }
+        }
+        throw new AccessDeniedException("You may not see the company cards of this report.");
+    }
+
+    /** "INR 40,000.00": an amount in the organization base currency. */
+    private String money(BigDecimal amount) {
+        return baseCurrencyCode + " " + String.format("%,.2f", amount);
     }
 
     // ------------------------------------------------------------------ expense lines
@@ -730,6 +927,55 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         return trip.title() != null ? ref + " (" + trip.title() + ")" : ref;
     }
 
+    /**
+     * Report statuses whose card lines no longer hold back the card's return: fully approved or later, or abandoned /
+     * finally rejected (no claim is left on them).
+     */
+    private static final Set<ReportStatus> RETURN_SETTLED_STATUSES = EnumSet.of(ReportStatus.APPROVED,
+            ReportStatus.CLOSED, ReportStatus.REIMBURSED, ReportStatus.REJECTED, ReportStatus.CANCELLED);
+
+    /**
+     * Why the holder cannot hand the card back yet: one entry per report with expenses on this card (during this
+     * holding) that are not yet approved by the Manager and Finance, saying what is left to do. Empty when none.
+     */
+    private List<String> returnBlockers(CorporateCardAssignment a) {
+        List<ExpenseLineItem> open = expenseLineItemRepository.findUnapprovedCardLines(a.getCard().getCardId(),
+                a.getEmployeeId(), a.getAssignedFrom(), a.getAssignedTo() != null ? a.getAssignedTo() : OPEN_END,
+                RETURN_SETTLED_STATUSES);
+        if (open == null || open.isEmpty()) {
+            return List.of();
+        }
+        Map<UUID, ExpenseReport> reports = new LinkedHashMap<>();
+        Map<UUID, Long> counts = new LinkedHashMap<>();
+        for (ExpenseLineItem line : open) {
+            ExpenseReport r = line.getReport();
+            reports.putIfAbsent(r.getReportId(), r);
+            counts.merge(r.getReportId(), 1L, Long::sum);
+        }
+        return reports.values().stream()
+                .map(r -> {
+                    String name = firstNonBlank(r.getReportNumber(), firstNonBlank(r.getTitle(), "an expense report"));
+                    long n = counts.get(r.getReportId());
+                    String lines = n + " expense" + (n == 1 ? "" : "s");
+                    return name + ": " + lines + " " + returnStep(r.getReportStatus(), n == 1);
+                })
+                .toList();
+    }
+
+    private static String returnStep(ReportStatus status, boolean one) {
+        if (status == null) {
+            return "not yet approved";
+        }
+        return switch (status) {
+            case DRAFT -> "in a draft, submit the report";
+            case AWAITING_CORRECTION, QUERY_RAISED -> "to correct and resubmit";
+            case POLICY_REJECTED -> "blocked by policy, fix and resubmit";
+            case PENDING_FINANCE_VERIFICATION -> "waiting for Finance";
+            case PENDING_APPROVAL, SUBMITTED -> (one ? "is" : "are") + " waiting for approval";
+            default -> "not yet approved";
+        };
+    }
+
     /** Per report, where the card was charged while this assignment was open. */
     private List<CorporateCardUsageResponse> usageOf(CorporateCardAssignment a) {
         List<Object[]> rows = expenseLineItemRepository.summarizeCardUsage(a.getCard().getCardId(), a.getEmployeeId(),
@@ -818,6 +1064,12 @@ public class CorporateCardServiceImpl implements CorporateCardService {
             throw new BusinessRuleViolationException("Finance already recorded " + card.displayLabel() + " as returned on "
                     + DAY.format(holding.getAssignedTo()) + ".");
         }
+        List<String> blockers = returnBlockers(holding);
+        if (!blockers.isEmpty()) {
+            throw new BusinessRuleViolationException("You can return " + card.displayLabel()
+                    + " once every expense paid with it is added and approved by your manager and Finance. Still open: "
+                    + String.join("; ", blockers) + ".");
+        }
         LocalDateTime now = LocalDateTime.now(clock);
         LocalDateTime last = handBacksOf(List.of(holding)).get(assignmentId);
         if (last != null && last.plusHours(24).isAfter(now)) {
@@ -859,6 +1111,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         LocalDate today = LocalDate.now(clock);
         List<CorporateCardAssignment> held = assignmentRepository.findByAssignedToIsNull().stream()
                 .filter(a -> a.getExpectedReturnDate() != null && a.getCard() != null)
+                .filter(a -> a.getCard().getCardType() != CorporateCardType.INDIVIDUAL) // named cards are never due back
                 .toList();
         if (held.isEmpty()) {
             return 0;

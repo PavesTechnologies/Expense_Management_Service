@@ -35,6 +35,13 @@ public interface CorporateCardTripRequestService {
     CorporateCardTripRequestStatus status(String tripType, UUID tripId);
 
     /**
+     * Read-only card history of a cash advance (request, manager decision, card assigned, its limit and return), for
+     * anyone who may view the advance. Does not check that: the caller must have checked access to the advance first.
+     * Null when no card was asked for or given for it.
+     */
+    CorporateCardTripRequestStatus advanceCardHistory(UUID advanceId);
+
+    /**
      * Records the request and notifies the reporting manager (a reminder after the manager approved goes to Finance).
      * Refused when {@link #status} says it cannot be sent.
      */

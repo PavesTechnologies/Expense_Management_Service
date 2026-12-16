@@ -20,6 +20,10 @@ import java.util.UUID;
  *
  * <p>Totals: {@code totalIn} = all debits = {@code totalAdvanceReceived} + {@code totalReimbursed}. So
  * opening + totalAdvanceReceived - totalSettledFromAdvance - totalOut = closing.
+ *
+ * <p>{@code advances}: for each advance paid out, what is being done with its remaining balance (carried forward,
+ * salary deduction scheduled), read from the advance and its deduction plan. These are not ledger lines and do not
+ * change any balance above; a page uses them to say how a balance is being cleared.
  */
 public record EmployeeLedgerResponse(
         String currencyCode,
@@ -32,8 +36,57 @@ public record EmployeeLedgerResponse(
         BigDecimal closingBalance,
         List<Entry> entries,
         BigDecimal totalAdvanceReceived,
-        BigDecimal totalReimbursed
+        BigDecimal totalReimbursed,
+        List<AdvanceStatus> advances
 ) {
+
+    /** A ledger without advance statuses. */
+    public EmployeeLedgerResponse(String currencyCode, LocalDate from, LocalDate to, BigDecimal openingBalance,
+                                  BigDecimal totalIn, BigDecimal totalOut, BigDecimal totalSettledFromAdvance,
+                                  BigDecimal closingBalance, List<Entry> entries, BigDecimal totalAdvanceReceived,
+                                  BigDecimal totalReimbursed) {
+        this(currencyCode, from, to, openingBalance, totalIn, totalOut, totalSettledFromAdvance, closingBalance, entries,
+                totalAdvanceReceived, totalReimbursed, List.of());
+    }
+
+    /** The same ledger with these advance statuses. */
+    public EmployeeLedgerResponse withAdvances(List<AdvanceStatus> statuses) {
+        return new EmployeeLedgerResponse(currencyCode, from, to, openingBalance, totalIn, totalOut, totalSettledFromAdvance,
+                closingBalance, entries, totalAdvanceReceived, totalReimbursed, statuses == null ? List.of() : statuses);
+    }
+
+    /**
+     * What is being done with one advance's remaining balance.
+     *
+     * @param reference        the advance number, as on its ledger lines
+     * @param outstanding      the advance's balance still to be accounted for (the advance record's own figure)
+     * @param carriedIn        balance brought in from earlier advances
+     * @param carriedOut       balance this advance has carried forward (moved off it), including any still held
+     * @param carryForwardHeld part of {@code carriedOut} held for the employee's next advance, not taken in yet
+     * @param deductions       salary deductions still to come on this advance: plan instalments not yet deducted and
+     *                         deduction requests sent to payroll but not confirmed
+     */
+    public record AdvanceStatus(
+            String reference,
+            UUID advanceId,
+            String employeeId,
+            String status,
+            BigDecimal outstanding,
+            BigDecimal carriedIn,
+            BigDecimal carriedOut,
+            BigDecimal carryForwardHeld,
+            List<Deduction> deductions
+    ) {
+    }
+
+    /**
+     * One salary deduction still to come.
+     *
+     * @param payrollMonth yyyy-MM
+     * @param status       SCHEDULED (planned), REQUESTED (sent to payroll) or SHORT/FAILED (to be taken again)
+     */
+    public record Deduction(String payrollMonth, BigDecimal amount, String status) {
+    }
 
     /**
      * One ledger line.

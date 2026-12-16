@@ -2365,7 +2365,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
             return switch (CashAdvanceAllocationRules.typeOrDefault(type)) {
                 case ADVANCE_PLUS_OUTSTANDING -> eligibleOutstanding;
                 case ADVANCE_PLUS_CARRY_FORWARD -> heldCarryForward;
-                case COMPLETE_NEW -> BigDecimal.ZERO;
+                case COMPLETE_NEW, CORPORATE_CARD -> BigDecimal.ZERO;
             };
         }
     }
@@ -2496,7 +2496,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         refuseRemovedRollover(type);
         refuseCarryForwardWhenDisabled(type);
         BigDecimal amount = request.amount();
-        if (type == CashAdvanceRequestType.COMPLETE_NEW && request.additionalAmount() != null) {
+        if (!CashAdvanceAllocationRules.addsBalance(type) && request.additionalAmount() != null) {
             throw new BusinessRuleViolationException("An additional amount applies only when a balance is added to the request.");
         }
         if (CashAdvanceAllocationRules.addsBalance(type)

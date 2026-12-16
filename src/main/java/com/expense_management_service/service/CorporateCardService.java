@@ -2,9 +2,11 @@ package com.expense_management_service.service;
 
 import com.expense_management_service.dto.request.CorporateCardAssignRequest;
 import com.expense_management_service.dto.request.CorporateCardRequest;
+import com.expense_management_service.dto.request.CorporateCardSpendLimitRequest;
 import com.expense_management_service.dto.request.CorporateCardStatusRequest;
 import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
 import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
+import com.expense_management_service.dto.response.CorporateCardLimitResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
 import com.expense_management_service.dto.response.EmployeeCorporateCardResponse;
@@ -47,7 +49,16 @@ public interface CorporateCardService {
      */
     CorporateCardResponse linkTrip(UUID cardId, UUID tripReportId, UUID tripCashAdvanceId);
 
+    /**
+     * Changes the spending limit of the card's current holding (null removes it). The holder is told the new limit
+     * and the reason. Going over a limit never blocks an expense; reviewers see it as over the limit.
+     */
+    CorporateCardResponse changeSpendLimit(UUID cardId, CorporateCardSpendLimitRequest request);
+
     List<CorporateCardAssignmentResponse> history(UUID cardId);
+
+    /** Every expense charged on the card during one issue, with the trip's requested amount and the total used. */
+    com.expense_management_service.dto.response.CorporateCardTransactionsResponse transactions(UUID assignmentId);
 
     /** The employee's open trips (expense reports and cash advances) a card can be given for, latest first. */
     List<CorporateCardTripResponse> tripOptions(String employeeId);
@@ -100,4 +111,10 @@ public interface CorporateCardService {
      */
     CorporateCard resolveCardForLine(ExpenseReport report, String ownerEmployeeId, EmployeePaymentMethod method,
                                      UUID requestedCardId, LocalDate expenseDate, UUID previousCardId);
+
+    /**
+     * Spending limit use for an expense report: one row per card holding of the report owner that the report charges
+     * or was given for. Visible to the owner, Admin/Finance, the owner's reporting manager and the report's approvers.
+     */
+    List<CorporateCardLimitResponse> limitsForReport(UUID reportId);
 }

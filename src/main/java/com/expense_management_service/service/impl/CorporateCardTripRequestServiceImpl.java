@@ -38,6 +38,7 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -73,7 +74,9 @@ import java.util.UUID;
  *   <li>A rejected request can be sent again at once; it goes back to the manager. Once the manager has approved a
  *       trip, later reminders for it go to Finance.</li>
  * </ol>
- * Nothing new is stored: there is no request table, so no schema change.
+ * Nothing new is stored: there is no request table, so no schema change. The optional amount the employee needs on the
+ * card travels with the request (in the upcoming-trip JSON, or as a fixed phrase in the trip request row) so the
+ * manager sees it and Finance's spending limit is pre-filled with it.
  */
 @Service
 @RequiredArgsConstructor
@@ -119,9 +122,18 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
     private record TripRef(CorporateCardTripResponse view, String ownerId, boolean closed) {
     }
 
-    /** What an upcoming-trip request stores in the audit row's {@code newValue}. */
-    record PlannedDetails(String employeeId, LocalDate startDate, LocalDate endDate, String purpose) {
+    /** What an upcoming-trip request stores in the audit row's {@code newValue}. {@code amountNeeded} is null on older rows. */
+    record PlannedDetails(String employeeId, LocalDate startDate, LocalDate endDate, String purpose, BigDecimal amountNeeded) {
     }
+
+    /** How a trip request row records the amount: "Amount needed on card: INR 40000.00" (read back by {@link #amountOf}). */
+    static final String AMOUNT_PHRASE = "Amount needed on card: ";
+    private static final java.util.regex.Pattern AMOUNT_PATTERN =
+            java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(AMOUNT_PHRASE) + "[A-Z]{3} ([0-9]+(?:\\.[0-9]+)?)");
+
+    /** Organization base currency: the amount needed (and the spending limit) is in this currency. */
+    @org.springframework.beans.factory.annotation.Value("${exchange.rate.base-currency:INR}")
+    private String baseCurrencyCode = "INR";
 
     /** Where a request stands with the reporting manager, and the manager's note on their decision. */
     record Approval(CorporateCardRequestStage stage, String note, LocalDateTime decidedAt) {
@@ -146,7 +158,34 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
     @Override
     @Transactional(readOnly = true)
     public CorporateCardTripRequestStatus status(String tripType, UUID tripId) {
-        return statusOf(loadOwnTrip(tripType, tripId));
+        Trip trip = loadOwnTrip(tripType, tripId);
+        return statusOf(trip).withProgress(progressOf(trip));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public CorporateCardTripRequestStatus advanceCardHistory(UUID advanceId) {
+        CashAdvance advance = cashAdvanceRepository.findById(advanceId)
+                .orElseThrow(() -> new ResourceNotFoundException("CashAdvance not found with id: " + advanceId));
+        Trip trip = new Trip(CorporateCardServiceImpl.toTrip(advance), null, CorporateCardServiceImpl.isClosedAdvance(advance),
+                advance.getEmployeeId());
+        CorporateCardTripRequestStatus.Progress progress = progressOf(trip);
+        if (progress == null) {
+            return null; // no card asked for or given on this advance
+        }
+        List<AuditLog> rows = auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(ENTITY, advanceId);
+        LocalDateTime last = rows.stream()
+                .filter(a -> ACTION.equals(a.getAction()))
+                .map(AuditLog::getPerformedAt)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(null);
+        Approval approval = last != null ? approvalOf(rows) : null;
+        // Read-only view: nothing can be requested from here.
+        return new CorporateCardTripRequestStatus(trip.view(), false, null, last,
+                progress.returnedOn() == null ? progress.cardLabel() : null,
+                approval != null ? approval.stage() : null, approval != null ? approval.note() : null, null)
+                .withProgress(progress);
     }
 
     @Override
@@ -161,12 +200,16 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         String employeeName = employeeName(trip.ownerId());
         String label = CorporateCardServiceImpl.tripLabel(trip.view());
         LocalDateTime now = LocalDateTime.now(clock);
+        // A reminder without an amount keeps the amount asked for earlier on this trip.
+        BigDecimal amount = request.amountNeeded() != null ? request.amountNeeded()
+                : latestAmount(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(ENTITY, trip.view().id()));
 
         AuditLog row = AuditLog.builder()
                 .entityName(ENTITY)
                 .entityId(trip.view().id())
                 .action(ACTION)
-                .newValue(employeeName + " (" + trip.ownerId() + ") asked for a company card for trip " + label)
+                .newValue(employeeName + " (" + trip.ownerId() + ") asked for a company card for trip " + label
+                        + (amount != null ? ". " + AMOUNT_PHRASE + baseCurrencyCode + " " + amount.toPlainString() : ""))
                 .reason(note)
                 .performedBy(currentUserService.getActorId())
                 .performedAt(now)
@@ -183,13 +226,13 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         } else {
             String dates = dateRange(trip.view().startDate(), trip.view().endDate());
             approval = sendToManager(row, trip.ownerId(), employeeName,
-                    "trip " + label + (dates != null ? " (" + dates + ")" : ""), note,
+                    "trip " + label + (dates != null ? " (" + dates + ")" : "") + amountText(amount), note,
                     reminder && status.stage() == CorporateCardRequestStage.PENDING_MANAGER);
         }
 
         log.info("Employee {} requested a corporate card for {} {}", trip.ownerId(), trip.view().type(), trip.view().id());
         return new CorporateCardTripRequestStatus(trip.view(), false, waitMessage(now, approval), now, null,
-                approval.stage(), approval.note(), status.otherCardLabel());
+                approval.stage(), approval.note(), status.otherCardLabel()).withProgress(progressOf(trip));
     }
 
     // ------------------------------------------------------------------ request for an upcoming trip
@@ -232,7 +275,7 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                 .entityName(ENTITY)
                 .entityId(requestId)
                 .action(ACTION_PLANNED)
-                .newValue(toJson(new PlannedDetails(me, start, end, purpose)))
+                .newValue(toJson(new PlannedDetails(me, start, end, purpose, request.amountNeeded())))
                 .reason(note)
                 .performedBy(currentUserService.getActorId())
                 .performedAt(now)
@@ -240,11 +283,12 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                 .build();
         auditLogRepository.save(row);
 
-        Approval approval = sendToManager(row, me, employeeName, purpose + " (" + dateRange(start, end) + ")", note, false);
+        Approval approval = sendToManager(row, me, employeeName,
+                purpose + " (" + dateRange(start, end) + ")" + amountText(request.amountNeeded()), note, false);
 
         log.info("Employee {} requested a corporate card for an upcoming trip {} to {}", me, start, end);
         return new CorporateCardPlannedTripResponse(requestId, me, employeeName, start, end, purpose, note, now, null,
-                approval.stage(), approval.note());
+                approval.stage(), approval.note(), request.amountNeeded());
     }
 
     @Override
@@ -294,7 +338,8 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                     .orElse(null);
             Approval approval = approvalOf(id);
             out.add(new CorporateCardPlannedTripResponse(id, me, name, view.startDate(), view.endDate(),
-                    CorporateCardServiceImpl.tripLabel(view), row.getReason(), at, card, approval.stage(), approval.note()));
+                    CorporateCardServiceImpl.tripLabel(view), row.getReason(), at, card, approval.stage(), approval.note(),
+                    amountOf(row), view.type()));
         }
         return out;
     }
@@ -476,7 +521,8 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
             return null;
         }
         return new CorporateCardPendingRequest(CorporateCardPendingRequest.UPCOMING_TRIP, r.requestId(), null,
-                r.employeeId(), r.employeeName(), r.purpose(), r.startDate(), r.endDate(), r.note(), r.requestedAt());
+                r.employeeId(), r.employeeName(), r.purpose(), r.startDate(), r.endDate(), r.note(), r.requestedAt(),
+                r.amountNeeded());
     }
 
     private CorporateCardPendingRequest pendingTrip(AuditLog row, LocalDate today) {
@@ -499,7 +545,8 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
             return null;
         }
         return new CorporateCardPendingRequest(view.type(), id, id, owner, employeeName(owner),
-                CorporateCardServiceImpl.tripLabel(view), view.startDate(), view.endDate(), row.getReason(), requestedAt);
+                CorporateCardServiceImpl.tripLabel(view), view.startDate(), view.endDate(), row.getReason(), requestedAt,
+                amountOf(row));
     }
 
     /**
@@ -581,7 +628,8 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         if (ACTION_PLANNED.equals(requestRow.getAction())) {
             PlannedDetails d = readPlanned(requestRow);
             String employeeName = d != null ? employeeName(d.employeeId()) : "An employee";
-            String what = d != null ? d.purpose() + " (" + dateRange(d.startDate(), d.endDate()) + ")" : "an upcoming trip";
+            String what = d != null ? d.purpose() + " (" + dateRange(d.startDate(), d.endDate()) + ")" + amountText(d.amountNeeded())
+                    : "an upcoming trip";
             return NotificationDraft.builder()
                     .category(NotificationCategory.ACTION_REQUIRED)
                     .eventType(ACTION_PLANNED)
@@ -606,9 +654,9 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                 .eventType(ACTION)
                 .title((reminder ? "Reminder: company card requested for " : "Company card requested for ") + label)
                 .message(employeeName + " asked for a company card for trip " + label
-                        + (dates != null ? " (" + dates + ")" : "") + "."
+                        + (dates != null ? " (" + dates + ")" : "") + amountText(amountOf(requestRow)) + "."
                         + (note != null ? " Note: " + note : "")
-                        + " Choose an available card and assign it for this trip.")
+                        + " Choose an available card and assign it for this trip; the spending limit is filled in with the amount asked for.")
                 .actorName(employeeName)
                 .statusLabel("Card requested")
                 .actionLabel("Assign a card")
@@ -728,6 +776,49 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         return new CorporateCardTripRequestStatus(trip.view(), true, null, last, null, stage, stageNote, otherCard);
     }
 
+    /**
+     * The card request's journey on this trip for the trip page: what was asked (and how much), the manager's decision,
+     * and the card Finance assigned with its limit and dates. Read from the request audit rows and the trip-linked
+     * assignment, so it also covers a card given without a request. Null when neither exists.
+     */
+    private CorporateCardTripRequestStatus.Progress progressOf(Trip trip) {
+        List<AuditLog> rows = auditLogRepository
+                .findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(ENTITY, trip.view().id());
+        List<AuditLog> requests = rows.stream().filter(r -> isRequest(r.getAction())).toList(); // newest first
+        AuditLog latest = requests.isEmpty() ? null : requests.get(0);
+        AuditLog first = requests.isEmpty() ? null : requests.get(requests.size() - 1);
+        AuditLog decision = rows.stream()
+                .filter(r -> isDecision(r.getAction()))
+                .max(Comparator.comparing(AuditLog::getPerformedAt, Comparator.nullsFirst(Comparator.naturalOrder())))
+                .orElse(null);
+        // Latest card linked to this trip: the one still held first, else the most recently assigned.
+        CorporateCardAssignment given = assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(trip.ownerId()).stream()
+                .filter(a -> a.getCard() != null && a.hasTrip() && usableOn(a, trip))
+                .min(Comparator.comparing((CorporateCardAssignment a) -> !a.isCurrent())
+                        .thenComparing(CorporateCardAssignment::getAssignedAt, Comparator.nullsLast(Comparator.reverseOrder())))
+                .orElse(null);
+        if (latest == null && given == null) {
+            return null;
+        }
+        return new CorporateCardTripRequestStatus.Progress(
+                first != null ? first.getPerformedAt() : null,
+                latestAmount(rows),
+                latest != null ? latest.getReason() : null,
+                decision != null && decision.getPerformedBy() != null ? employeeName(decision.getPerformedBy()) : null,
+                decision != null ? decision.getPerformedAt() : null,
+                given != null ? given.getCard().displayLabel() : null,
+                given != null && given.getAssignedBy() != null ? employeeName(given.getAssignedBy()) : null,
+                given != null ? given.getAssignedAt() : null,
+                given != null ? given.getAssignedFrom() : null,
+                given != null ? given.getExpectedReturnDate() : null,
+                given != null ? given.getAssignedTo() : null,
+                given != null && given.getAssignedTo() != null && given.getUnassignedBy() != null
+                        ? employeeName(given.getUnassignedBy()) : null,
+                given != null && given.getAssignedTo() != null ? trimToNull(given.getUnassignReason()) : null,
+                given != null ? given.getSpendLimit() : null,
+                baseCurrencyCode);
+    }
+
     private List<CorporateCardAssignment> currentActiveCards(String employeeId) {
         return assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(employeeId).stream()
                 .filter(CorporateCardAssignment::isCurrent)
@@ -772,7 +863,7 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         }
         return new CorporateCardPlannedTripResponse(row.getEntityId(), d.employeeId(), employeeName(d.employeeId()),
                 d.startDate(), d.endDate(), d.purpose(), row.getReason(), row.getPerformedAt(),
-                assignedSince(d, row.getPerformedAt()), approval.stage(), approval.note());
+                assignedSince(d, row.getPerformedAt()), approval.stage(), approval.note(), d.amountNeeded());
     }
 
     private static PlannedDetails readPlanned(AuditLog row) {
@@ -813,6 +904,37 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         }
         return "You asked your reporting manager for a card on " + WHEN.format(since)
                 + ". Once they approve it, it goes to Finance." + after;
+    }
+
+    /** The amount needed on the card recorded on a request row; null when none was given (or the row is unreadable). */
+    static BigDecimal amountOf(AuditLog row) {
+        if (row == null) {
+            return null;
+        }
+        if (ACTION_PLANNED.equals(row.getAction())) {
+            PlannedDetails d = readPlanned(row);
+            return d != null ? d.amountNeeded() : null;
+        }
+        if (row.getNewValue() == null) {
+            return null;
+        }
+        java.util.regex.Matcher m = AMOUNT_PATTERN.matcher(row.getNewValue());
+        return m.find() ? new BigDecimal(m.group(1)) : null;
+    }
+
+    /** The newest amount asked for among a request's rows (newest first); null when none. */
+    private static BigDecimal latestAmount(List<AuditLog> rows) {
+        return rows.stream()
+                .filter(r -> isRequest(r.getAction()))
+                .map(CorporateCardTripRequestServiceImpl::amountOf)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(null);
+    }
+
+    /** ", INR 40,000.00 needed on the card" for messages; empty when no amount. */
+    private String amountText(BigDecimal amount) {
+        return amount == null ? "" : ", " + baseCurrencyCode + " " + String.format("%,.2f", amount) + " needed on the card";
     }
 
     private static String dateRange(LocalDate start, LocalDate end) {

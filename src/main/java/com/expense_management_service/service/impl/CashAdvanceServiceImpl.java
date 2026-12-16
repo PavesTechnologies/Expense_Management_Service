@@ -1692,14 +1692,12 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     }
 
 
-    /** Advances are requested in whole blocks of this amount (the base currency). Change it here only. */
-    public static final BigDecimal ADVANCE_ROUND_BLOCK = new BigDecimal("500");
-
+    /** Any amount above zero, with at most 2 decimals (e.g. 1234 or 1234.50). The employee chooses the amount. */
     private static void validateRoundAmount(BigDecimal amount) {
         if (amount == null || amount.signum() <= 0
-                || amount.remainder(ADVANCE_ROUND_BLOCK).signum() != 0) {
+                || amount.stripTrailingZeros().scale() > 2) {
             throw new BusinessRuleViolationException(
-                    "The advance amount must be a positive multiple of " + ADVANCE_ROUND_BLOCK.toPlainString() + ".");
+                    "The advance amount must be above zero, with at most 2 decimals.");
         }
     }
 
@@ -2365,7 +2363,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
             return switch (CashAdvanceAllocationRules.typeOrDefault(type)) {
                 case ADVANCE_PLUS_OUTSTANDING -> eligibleOutstanding;
                 case ADVANCE_PLUS_CARRY_FORWARD -> heldCarryForward;
-                case COMPLETE_NEW -> BigDecimal.ZERO;
+                case COMPLETE_NEW, CORPORATE_CARD -> BigDecimal.ZERO;
             };
         }
     }
@@ -2496,7 +2494,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         refuseRemovedRollover(type);
         refuseCarryForwardWhenDisabled(type);
         BigDecimal amount = request.amount();
-        if (type == CashAdvanceRequestType.COMPLETE_NEW && request.additionalAmount() != null) {
+        if (!CashAdvanceAllocationRules.addsBalance(type) && request.additionalAmount() != null) {
             throw new BusinessRuleViolationException("An additional amount applies only when a balance is added to the request.");
         }
         if (CashAdvanceAllocationRules.addsBalance(type)

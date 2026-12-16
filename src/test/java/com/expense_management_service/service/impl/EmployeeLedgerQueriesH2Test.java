@@ -47,5 +47,8 @@ class EmployeeLedgerQueriesH2Test {
         assertThat(mine.entries()).isEmpty();
         assertThat(team.entries()).isEmpty();
         assertThat(one.currencyCode()).isEqualTo("INR");
+        // The advance-status queries (advances, deduction plans, payroll requests) run too.
+        assertThat(mine.advances()).isEmpty();
+        assertThat(team.advances()).isEmpty();
     }
 }

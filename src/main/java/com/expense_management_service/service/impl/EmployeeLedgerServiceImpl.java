@@ -1,6 +1,8 @@
 package com.expense_management_service.service.impl;
 
 import com.expense_management_service.dto.response.EmployeeLedgerResponse;
+import com.expense_management_service.dto.response.EmployeeLedgerResponse.AdvanceStatus;
+import com.expense_management_service.dto.response.EmployeeLedgerResponse.Deduction;
 import com.expense_management_service.dto.response.EmployeeLedgerResponse.Entry;
 import com.expense_management_service.entity.ApPaymentAllocation;
 import com.expense_management_service.entity.ApPaymentBatch;
@@ -10,6 +12,9 @@ import com.expense_management_service.entity.CashAdvanceAdjustment;
 import com.expense_management_service.entity.CashAdvanceRepayment;
 import com.expense_management_service.entity.EmployeeCache;
 import com.expense_management_service.entity.ExpenseReport;
+import com.expense_management_service.entity.SalaryDeductionInstallment;
+import com.expense_management_service.entity.SalaryDeductionPlan;
+import com.expense_management_service.entity.SalaryDeductionRequest;
 import com.expense_management_service.entity.SupplementaryPayment;
 import com.expense_management_service.enums.PaymentRoutingStatus;
 import com.expense_management_service.repository.EmployeeCacheRepository;
@@ -77,13 +82,14 @@ public class EmployeeLedgerServiceImpl implements EmployeeLedgerService {
         if (me == null || me.isBlank()) {
             return build(List.of(), from, to, baseCurrencyCode);
         }
-        return build(collect(me.trim()), from, to, baseCurrencyCode);
+        return build(collect(me.trim()), from, to, baseCurrencyCode).withAdvances(advanceStatusesFor(me.trim()));
     }
 
     @Override
     public EmployeeLedgerResponse teamLedger(LocalDate from, LocalDate to, String employeeId) {
-        List<Entry> lines = employeeId == null || employeeId.isBlank() ? collectEveryone() : collect(employeeId.trim());
-        return build(withNames(lines), from, to, baseCurrencyCode);
+        String one = employeeId == null || employeeId.isBlank() ? null : employeeId.trim();
+        List<Entry> lines = one == null ? collectEveryone() : collect(one);
+        return build(withNames(lines), from, to, baseCurrencyCode).withAdvances(advanceStatusesFor(one));
     }
 
     /** Finance only: every employee's lines. Kept apart from {@link #collect} so no missing ID can ever reach it. */
@@ -205,6 +211,47 @@ public class EmployeeLedgerServiceImpl implements EmployeeLedgerService {
             all.add(original != null ? related(late, original.getReportNumber(), blankToNull(original.getTitle()), "REPORT", original.getReportId()) : late);
         }
         return all;
+    }
+
+    /**
+     * For each advance paid out (one employee's, or everyone's when {@code employeeId} is null): what is being done with
+     * its remaining balance. Carried-forward amounts come from the advance record; salary deductions still to come from
+     * its active deduction plan, and from deduction requests sent to payroll outside a plan. Read only.
+     */
+    private List<AdvanceStatus> advanceStatusesFor(String employeeId) {
+        List<CashAdvance> advances = query(
+                "select a from CashAdvance a where a.disbursedAt is not null", "a.employeeId", employeeId, CashAdvance.class);
+        Map<UUID, List<Deduction>> coming = new HashMap<>();
+        Set<UUID> planRequests = new HashSet<>();
+        for (SalaryDeductionPlan plan : query(
+                "select distinct p from SalaryDeductionPlan p join fetch p.advance left join fetch p.installments where p.status = '"
+                        + SalaryDeductionPlan.ACTIVE + "'", "p.employeeId", employeeId, SalaryDeductionPlan.class)) {
+            for (SalaryDeductionInstallment i : plan.getInstallments()) {
+                if (i.getSalaryDeductionRequestId() != null) planRequests.add(i.getSalaryDeductionRequestId());
+                boolean toCome = SalaryDeductionInstallment.SCHEDULED.equals(i.getStatus())
+                        || SalaryDeductionInstallment.REQUESTED.equals(i.getStatus());
+                if (!toCome) continue;
+                BigDecimal amount = i.getRequestedAmount() != null ? i.getRequestedAmount()
+                        : nz(i.getPlannedAmount()).add(nz(i.getCarriedInAmount()));
+                coming.computeIfAbsent(plan.getAdvance().getAdvanceId(), k -> new ArrayList<>())
+                        .add(new Deduction(i.getPayrollMonth(), amount, i.getStatus()));
+            }
+        }
+        for (SalaryDeductionRequest r : query(
+                "select r from SalaryDeductionRequest r join fetch r.advance where r.status in ('"
+                        + SalaryDeductionRequest.PENDING_SEND + "', '" + SalaryDeductionRequest.SENT_TO_PAYROLL + "')",
+                "r.employeeId", employeeId, SalaryDeductionRequest.class)) {
+            if (planRequests.contains(r.getSalaryDeductionRequestId()) || r.getRequestedAmount() == null) continue;
+            coming.computeIfAbsent(r.getAdvance().getAdvanceId(), k -> new ArrayList<>())
+                    .add(new Deduction(r.getPayrollMonth(), r.getRequestedAmount(), SalaryDeductionInstallment.REQUESTED));
+        }
+        coming.values().forEach(list -> list.sort(Comparator.comparing(Deduction::payrollMonth, Comparator.nullsLast(Comparator.naturalOrder()))));
+
+        return advances.stream()
+                .map(a -> new AdvanceStatus(a.getAdvanceNumber(), a.getAdvanceId(), a.getEmployeeId(), a.getStatus(),
+                        nz(a.getOutstandingBalance()), nz(a.getCarriedInAmount()), nz(a.getCarriedOutAmount()),
+                        nz(a.getCarryForwardReadyAmount()), coming.getOrDefault(a.getAdvanceId(), List.of())))
+                .toList();
     }
 
     /** Runs {@code jpql}, narrowed to one employee when {@code employeeId} is set. The JPQL must already have a where. */

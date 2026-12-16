@@ -27,18 +27,48 @@ public record CorporateCardResponse(
         Holder currentHolder,
         String createdBy,
         LocalDateTime createdAt,
-        LocalDateTime updatedAt
+        LocalDateTime updatedAt,
+        /** What has been charged on the card (expense lines that name it); null when not computed. */
+        Spend spend
 ) {
+    public CorporateCardResponse(UUID cardId, String nickname, String lastFour, String maskedNumber, String network,
+                                 String issuingBank, String cardType, UUID currencyId, String currencyCode,
+                                 BigDecimal creditLimit, String status, String statusReason, String notes,
+                                 String displayLabel, Holder currentHolder, String createdBy, LocalDateTime createdAt,
+                                 LocalDateTime updatedAt) {
+        this(cardId, nickname, lastFour, maskedNumber, network, issuingBank, cardType, currencyId, currencyCode,
+                creditLimit, status, statusReason, notes, displayLabel, currentHolder, createdBy, createdAt, updatedAt, null);
+    }
+
+    /**
+     * Card spend in the organization base currency ({@code currencyCode}): base amount of each line, else its amount.
+     * {@code total}/{@code lineCount} cover every expense ever charged on the card; {@code holderTotal}/
+     * {@code holderLineCount} only those charged by the current holder while they hold it (zero when nobody does).
+     */
+    public record Spend(BigDecimal total, long lineCount, BigDecimal holderTotal, long holderLineCount,
+                        String currencyCode) {
+    }
+
     /**
      * The current holder. {@code trip} is the trip the card was given for (null when none was named);
      * {@code overdue} is true once the expected return date has passed. {@code handBackReportedAt} is when the holder
      * said they handed the card back (Finance still confirms by unassigning); null when they have not.
+     * {@code spendLimit} is the most that may be charged during this holding (base currency, compare with
+     * {@link Spend#holderTotal()}); null when no limit was set.
      */
     public record Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom,
                          CorporateCardTripResponse trip, LocalDate expectedReturnDate, boolean overdue,
-                         java.time.LocalDateTime handBackReportedAt) {
+                         java.time.LocalDateTime handBackReportedAt, BigDecimal spendLimit) {
         public Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom) {
-            this(assignmentId, employeeId, employeeName, assignedFrom, null, null, false, null);
+            this(assignmentId, employeeId, employeeName, assignedFrom, null, null, false, null, null);
+        }
+
+        /** The form without a spending limit. */
+        public Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom,
+                      CorporateCardTripResponse trip, LocalDate expectedReturnDate, boolean overdue,
+                      java.time.LocalDateTime handBackReportedAt) {
+            this(assignmentId, employeeId, employeeName, assignedFrom, trip, expectedReturnDate, overdue,
+                    handBackReportedAt, null);
         }
     }
 }

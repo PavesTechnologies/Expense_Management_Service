@@ -108,49 +108,42 @@ class IntranetChatToolsTest {
     }
 
     @Test
-    void offersAllTwelveModuleTools() {
-        assertThat(tools.definitions()).hasSize(12);
-        for (String name : List.of(IntranetChatTools.FIND_COLLEAGUE, IntranetChatTools.BENCH_SUMMARY,
-                IntranetChatTools.USERS_AND_ROLES, IntranetChatTools.RECRUITMENT_SUMMARY,
+    void offersTheTenModuleTools() {
+        assertThat(tools.definitions()).hasSize(10);
+        for (String name : List.of(IntranetChatTools.BENCH_SUMMARY, IntranetChatTools.RECRUITMENT_SUMMARY,
                 IntranetChatTools.PAYABLES_SUMMARY, IntranetChatTools.RECEIVABLES_SUMMARY)) {
             assertThat(tools.handles(name)).as(name).isTrue();
         }
     }
 
+    // ---- self-only rule: the assistant never looks up or returns other employees' details ----
+
     @Test
-    void findColleague_returnsOnlyDirectoryFields_andAtMostFiveMatches() throws Exception {
-        StringBuilder people = new StringBuilder("[");
-        for (int i = 1; i <= 7; i++) {
-            if (i > 1) people.append(',');
-            people.append("{\"employee_id\":\"E").append(i).append("\",\"first_name\":\"Ravi\",\"last_name\":\"Kumar").append(i)
-                    .append("\",\"work_email\":\"ravi").append(i).append("@paves.com\",\"personal_email\":\"secret@gmail.com\",")
-                    .append("\"contact_number\":\"9999999999\",\"date_of_birth\":\"1990-01-01\",")
-                    .append("\"designation_uuid\":\"d1\",\"department_uuid\":\"p1\",\"location\":\"Hyderabad\"}");
-        }
-        people.append(",{\"employee_id\":\"E9\",\"first_name\":\"Asha\",\"last_name\":\"Rao\"}]");
-        when(client.coreEmployeeDetails()).thenReturn(json("{\"data\":" + people + "}"));
-        when(client.departments()).thenReturn(json("[{\"department_uuid\":\"p1\",\"department_name\":\"Engineering\"}]"));
-        when(client.designations()).thenReturn(json("[{\"designation_uuid\":\"d1\",\"designation_name\":\"Developer\"}]"));
-
-        @SuppressWarnings("unchecked")
-        Map<String, Object> out = (Map<String, Object>) tools.execute(IntranetChatTools.FIND_COLLEAGUE, Map.of("name", "ravi"));
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> found = (List<Map<String, Object>>) out.get("people");
-
-        assertThat(out.get("matches")).isEqualTo(7);
-        assertThat(found).hasSize(5);
-        assertThat(found.get(0)).containsEntry("workEmail", "ravi1@paves.com")
-                .containsEntry("designation", "Developer").containsEntry("department", "Engineering")
-                .containsOnlyKeys("name", "employeeId", "workEmail", "designation", "department", "location");
-        assertThat(out.toString()).doesNotContain("secret@gmail.com").doesNotContain("9999999999").doesNotContain("1990-01-01");
+    void doesNotOfferColleagueLookupOrOtherUsersRoles() {
+        assertThat(tools.handles("find_colleague")).isFalse();
+        assertThat(tools.handles("get_users_and_roles")).isFalse();
+        assertThat(tools.definitions().toString()).doesNotContain("find_colleague").doesNotContain("get_users_and_roles");
     }
 
     @Test
-    void findColleague_needsAName_andNeverListsTheWholeDirectory() {
-        @SuppressWarnings("unchecked")
-        Map<String, Object> out = (Map<String, Object>) tools.execute(IntranetChatTools.FIND_COLLEAGUE, Map.of());
+    @SuppressWarnings("unchecked")
+    void noToolAcceptsAUserOrEmployeeId() {
+        for (Map<String, Object> def : tools.definitions()) {
+            Map<String, Object> fn = (Map<String, Object>) def.get("function");
+            Map<String, Object> params = (Map<String, Object>) fn.get("parameters");
+            Map<String, Object> props = (Map<String, Object>) params.get("properties");
+            for (String key : props.keySet()) {
+                assertThat(key.toLowerCase()).as(fn.get("name") + "." + key)
+                        .doesNotContain("user").doesNotContain("employee").doesNotContain("email")
+                        .isNotEqualTo("id").isNotEqualTo("name");
+            }
+        }
+    }
 
-        assertThat(out).containsKey("error");
+    @Test
+    void removedToolNames_areRefused_withoutCallingAnyModule() {
+        String out = String.valueOf(tools.execute("find_colleague", Map.of("name", "ravi")));
+        assertThat(out).contains("error").contains("Unknown tool");
         org.mockito.Mockito.verifyNoInteractions(client);
     }
 
@@ -185,17 +178,6 @@ class IntranetChatToolsTest {
 
         assertThat(out.get("stats").toString()).contains("openCampaigns").contains("4");
         assertThat(out.get("hiringFunnelLast30Days").toString()).contains("could not be loaded");
-    }
-
-    @Test
-    void usersAndRoles_passesTheSearch_andKeepsOnlyNameEmailRoles() throws Exception {
-        when(client.usersWithRoles("asha", 10)).thenReturn(json(
-                "{\"total\":1,\"users\":[{\"name\":\"Asha Rao\",\"mail\":\"asha@paves.com\",\"roles\":[\"Manager\"],\"password_hash\":\"x\"}]}"));
-        when(client.roles()).thenReturn(json("[{\"role_name\":\"Manager\"}]"));
-
-        String out = tools.execute(IntranetChatTools.USERS_AND_ROLES, Map.of("search", "asha")).toString();
-
-        assertThat(out).contains("Asha Rao").contains("asha@paves.com").contains("Manager").doesNotContain("password_hash");
     }
 
     @Test

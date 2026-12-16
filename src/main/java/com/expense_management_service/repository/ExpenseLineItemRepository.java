@@ -177,4 +177,11 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
     @Query("select l.corporateCard.cardId, count(l), sum(coalesce(l.baseAmount, l.amount)) "
             + "from ExpenseLineItem l where l.corporateCard is not null group by l.corporateCard.cardId")
     List<Object[]> summarizeSpendByCard();
+
+    /** The lines behind {@link #summarizeCardUsage}: every line paid with the card while one employee held it, oldest first. */
+    @Query("select l from ExpenseLineItem l join fetch l.report r left join fetch l.category left join fetch l.currency "
+            + "where l.corporateCard.cardId = :cardId and r.employeeId = :employeeId "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to order by l.expenseDate asc, l.createdAt asc")
+    List<ExpenseLineItem> findCardLines(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                        @Param("from") LocalDate from, @Param("to") LocalDate to);
 }

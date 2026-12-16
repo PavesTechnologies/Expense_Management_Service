@@ -1,6 +1,7 @@
 package com.expense_management_service.mapper;
 
 import com.expense_management_service.dto.request.CorporateCardRequest;
+import com.expense_management_service.dto.response.CardCostCenterResponse;
 import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
@@ -8,6 +9,7 @@ import com.expense_management_service.dto.response.CorporateCardUsageResponse;
 import com.expense_management_service.dto.response.EmployeeCorporateCardResponse;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.entity.CostCenter;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDate;
@@ -72,7 +74,27 @@ public class CorporateCardMapper {
                 card.getCreatedBy(),
                 card.getCreatedAt(),
                 card.getUpdatedAt(),
-                spend);
+                spend,
+                cardCostCenter(card));
+    }
+
+    /**
+     * Where the card itself says its spend goes: HOME for a named card (the holder's home cost center, so no id here),
+     * CARD for a pooled card with its own cost center, TRIP for a pooled card without one.
+     */
+    public static CardCostCenterResponse cardCostCenter(CorporateCard card) {
+        if (card.getCardType() == com.expense_management_service.enums.CorporateCardType.INDIVIDUAL) {
+            return new CardCostCenterResponse(null, null, null, CardCostCenterResponse.HOME);
+        }
+        if (card.getCostCenter() != null) {
+            return costCenter(card.getCostCenter(), CardCostCenterResponse.CARD);
+        }
+        return new CardCostCenterResponse(null, null, null, CardCostCenterResponse.TRIP);
+    }
+
+    public static CardCostCenterResponse costCenter(CostCenter cc, String source) {
+        return cc == null ? null
+                : new CardCostCenterResponse(cc.getCostCenterId(), cc.getCostCenterCode(), cc.getCostCenterName(), source);
     }
 
     public CorporateCardAssignmentResponse toAssignmentResponse(CorporateCardAssignment a, String employeeName) {
@@ -136,6 +158,17 @@ public class CorporateCardMapper {
                                                             java.time.LocalDateTime handBackReportedAt,
                                                             java.math.BigDecimal spent, String currencyCode,
                                                             java.util.List<String> returnBlockers) {
+        return toEmployeeResponse(a, selectable, trip, unavailableReason, handBackReportedAt, spent, currencyCode,
+                returnBlockers, null);
+    }
+
+    /** As above, with the cost center an expense on this card defaults to ({@code defaultCostCenter}, null when none). */
+    public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable,
+                                                            CorporateCardTripResponse trip, String unavailableReason,
+                                                            java.time.LocalDateTime handBackReportedAt,
+                                                            java.math.BigDecimal spent, String currencyCode,
+                                                            java.util.List<String> returnBlockers,
+                                                            CardCostCenterResponse defaultCostCenter) {
         CorporateCard card = a.getCard();
         return new EmployeeCorporateCardResponse(
                 card.getCardId(),
@@ -158,7 +191,8 @@ public class CorporateCardMapper {
                 a.getSpendLimit(),
                 spent,
                 currencyCode,
-                a.isCurrent() ? returnBlockers : null);
+                a.isCurrent() ? returnBlockers : null,
+                defaultCostCenter);
     }
 
     /** Still held after the day it was due back. False when no date was given or {@code today} is unknown. */

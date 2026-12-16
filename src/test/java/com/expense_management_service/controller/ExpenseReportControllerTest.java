@@ -216,7 +216,7 @@ class ExpenseReportControllerTest {
     @Test
     void submit_returns200_forEmployee() throws Exception {
         UUID id = UUID.randomUUID();
-        when(approvalWorkflowService.submit(eq(id), isNull())).thenReturn(sampleResponse(id, "PENDING_APPROVAL"));
+        when(approvalWorkflowService.submit(eq(id), isNull(), isNull())).thenReturn(sampleResponse(id, "PENDING_APPROVAL"));
 
         mockMvc.perform(post("/xms/employee/expense-reports/{reportId}/submit", id)
                         .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL))))

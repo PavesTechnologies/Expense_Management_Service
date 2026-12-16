@@ -7,6 +7,7 @@ import com.expense_management_service.dto.request.CorporateCardRequestDecision;
 import com.expense_management_service.dto.request.CorporateCardTripRequest;
 import com.expense_management_service.dto.response.CorporateCardPendingRequest;
 import com.expense_management_service.dto.response.CorporateCardPlannedTripResponse;
+import com.expense_management_service.dto.response.CorporateCardRequestDetails;
 import com.expense_management_service.dto.response.CorporateCardResponse;
 import com.expense_management_service.dto.response.CorporateCardTripRequestStatus;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
@@ -137,6 +138,20 @@ public class EmployeeCorporateCardController {
     @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
     public ApiResponse<List<CorporateCardPendingRequest>> requestsAwaitingMe() {
         return ApiResponse.success(tripRequestService.managerPendingRequests());
+    }
+
+    /**
+     * One card request on its own page (like a cash advance): the request, where it stands, the card Finance assigned
+     * and every expense charged on that card. For the employee, their reporting manager, Finance and Admin (the service
+     * checks who may see it).
+     */
+    @GetMapping("/xms/employee/corporate-cards/requests/{requestId}/details")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<CorporateCardRequestDetails> requestDetails(@PathVariable UUID requestId) {
+        CorporateCardRequestDetails details = tripRequestService.details(requestId);
+        return ApiResponse.success(details.assignmentId() == null
+                ? details
+                : details.withTransactions(corporateCardService.transactions(details.assignmentId())));
     }
 
     /** The reporting manager approves a card request; it then goes to Finance, who assign a card. */

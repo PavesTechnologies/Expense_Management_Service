@@ -164,6 +164,10 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private com.expense_management_service.service.PolicyViolationService policyViolationService;
+    /** Tells whether the report's company card spend is over the trip limit (see assertOverLimitReason). */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private com.expense_management_service.service.CorporateCardService corporateCardService;
 
     private final ApprovalFlowResolutionService approvalFlowResolutionService;
     private final ApproverSourceResolver approverSourceResolver;
@@ -184,16 +188,18 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     // ---------------------------------------------------------------------
 
     @Override
-    public ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason) {
+    public ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason) {
         ExpenseReport report = findReport(reportId);
 
         if (report.getReportStatus() == ReportStatus.AWAITING_CORRECTION) {
+            assertOverLimitReason(report, overLimitReason);
             return resubmitCorrection(report);
         }
 
         assertDraft(report);
         assertHasLineItems(report);
         assertWithinSubmissionDeadline(report, lateSubmissionReason);
+        assertOverLimitReason(report, overLimitReason);
         if (report.getCostCenter() == null) {
             throw new IllegalArgumentException("Expense report has no cost center assigned");
         }
@@ -269,6 +275,46 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
             report.setLateSubmissionReason(reason);
             recordLateSubmission(report, deadline, reason);
         }
+    }
+
+    /** Shortest reason accepted for going over a company card's spending limit, same as a late-submission reason. */
+    static final int MIN_OVER_LIMIT_REASON_LENGTH = 10;
+
+    /**
+     * Company card spend over the trip's spending limit never blocks a report (the bank has already paid), but the
+     * employee must say why: the reason is kept in the report's audit trail and shown to every approver and Finance next
+     * to the over-limit banner. A reason given on an earlier submit of the same report is enough; a new one replaces it.
+     */
+    private void assertOverLimitReason(ExpenseReport report, String overLimitReason) {
+        String reason = overLimitReason == null ? "" : overLimitReason.trim();
+        if (corporateCardService == null || !corporateCardService.isOverCardLimit(report.getReportId())) {
+            return;
+        }
+        if (reason.isEmpty() && hasOverLimitReason(report)) {
+            return;
+        }
+        if (reason.length() < MIN_OVER_LIMIT_REASON_LENGTH) {
+            throw new BusinessRuleViolationException("Company card spend on this trip is over its spending limit. Give a reason"
+                    + " for the extra spend (at least " + MIN_OVER_LIMIT_REASON_LENGTH + " characters) to submit the report.");
+        }
+        if (auditLogRepository == null) {
+            return;
+        }
+        auditLogRepository.save(AuditLog.builder()
+                .entityName("ExpenseReport")
+                .entityId(report.getReportId())
+                .action(com.expense_management_service.service.CorporateCardService.OVER_LIMIT_REASON_ACTION)
+                .newValue(reason)
+                .performedBy(report.getEmployeeId())
+                .performedAt(LocalDateTime.now())
+                .reason(reason.length() > 500 ? reason.substring(0, 500) : reason)
+                .build());
+    }
+
+    private boolean hasOverLimitReason(ExpenseReport report) {
+        return auditLogRepository != null && !auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc(
+                "ExpenseReport", com.expense_management_service.service.CorporateCardService.OVER_LIMIT_REASON_ACTION,
+                List.of(report.getReportId())).isEmpty();
     }
 
     /** Audit trail for a late submission: who submitted, the missed deadline and the employee's reason. */

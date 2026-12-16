@@ -2488,10 +2488,23 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         }
     }
 
+    /**
+     * A company card is asked for as one card request (manager, then Finance assigns the card), never as a cash advance:
+     * a card-type advance would also be approved, take budget and could be paid out in cash. Older card-type advances
+     * already saved are left as they are.
+     */
+    static void refuseCardAsAdvance(CashAdvanceRequestType type) {
+        if (type == CashAdvanceRequestType.CORPORATE_CARD) {
+            throw new BusinessRuleViolationException(
+                    "A corporate card is requested as a card request, not a cash advance. Choose Corporate Card on the request page to send it.");
+        }
+    }
+
     /** Validates the request type and its amounts, then stores the calculation on the advance. Called on create and update. */
     void applyAllocationRules(CashAdvance entity, CashAdvanceRequest request) {
         CashAdvanceRequestType type = CashAdvanceAllocationRules.typeOrDefault(request.requestType());
         refuseRemovedRollover(type);
+        refuseCardAsAdvance(type);
         refuseCarryForwardWhenDisabled(type);
         BigDecimal amount = request.amount();
         if (!CashAdvanceAllocationRules.addsBalance(type) && request.additionalAmount() != null) {
@@ -2522,6 +2535,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         String employeeId = currentUserService.getEmployeeId();
         CashAdvanceRequestType type = CashAdvanceAllocationRules.typeOrDefault(request.requestType());
         refuseRemovedRollover(type);
+        refuseCardAsAdvance(type);
         refuseCarryForwardWhenDisabled(type);
         String currencyCode = request.currencyId() == null ? null : findCurrency(request.currencyId()).getCurrencyCode();
         Allocation allocation = allocationFor(employeeId, type, request.amount(), currencyCode, request.advanceId());

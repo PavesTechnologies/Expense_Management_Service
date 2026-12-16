@@ -20,9 +20,6 @@ public final class CashAdvanceAllocationRules {
     public static final Set<String> ROLLOVER_ELIGIBLE_STATUSES = Set.of(
             "DISBURSED", "IN_PROGRESS", "SETTLEMENT_PENDING", "PARTIALLY_SETTLED", "PARTIALLY_ADJUSTED", "ADJUSTED");
 
-    /** A justification has to say something; a single word is not enough to explain a separate advance. */
-    public static final int JUSTIFICATION_MIN_LENGTH = 20;
-
     private CashAdvanceAllocationRules() {
     }
 
@@ -70,7 +67,7 @@ public final class CashAdvanceAllocationRules {
         return switch (typeOrDefault(type)) {
             case ADVANCE_PLUS_OUTSTANDING -> eligibleOutstanding.add(amount);
             case ADVANCE_PLUS_CARRY_FORWARD -> (heldCarryForward == null ? BigDecimal.ZERO : heldCarryForward).add(amount);
-            case COMPLETE_NEW -> amount;
+            case COMPLETE_NEW, CORPORATE_CARD -> amount;
         };
     }
 
@@ -89,10 +86,6 @@ public final class CashAdvanceAllocationRules {
                         "Explain why a separate new advance is needed while an outstanding balance remains.");
             }
             return null;
-        }
-        if (trimmed.length() < JUSTIFICATION_MIN_LENGTH) {
-            throw new BusinessRuleViolationException(
-                    "The reason for a separate advance must be at least " + JUSTIFICATION_MIN_LENGTH + " characters.");
         }
         return trimmed;
     }

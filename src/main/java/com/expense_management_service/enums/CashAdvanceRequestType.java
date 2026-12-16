@@ -14,5 +14,7 @@ package com.expense_management_service.enums;
 public enum CashAdvanceRequestType {
     COMPLETE_NEW,
     ADVANCE_PLUS_OUTSTANDING,
-    ADVANCE_PLUS_CARRY_FORWARD
+    ADVANCE_PLUS_CARRY_FORWARD,
+    /** Only the corporate card amount is entered. No balance is added and no reason for a separate advance is asked. */
+    CORPORATE_CARD
 }

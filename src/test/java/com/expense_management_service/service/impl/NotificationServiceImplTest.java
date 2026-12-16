@@ -162,4 +162,18 @@ class NotificationServiceImplTest {
         verify(messagingTemplate).convertAndSendToUser(eq("5100014"), eq("/queue/notifications"), any(Object.class));
         verify(messagingTemplate, never()).convertAndSend(any(String.class), any(Object.class));
     }
+
+    @Test
+    void fitBytes_keepsMessageWithinTinytextBytesEvenWithMultiByteCharacters() {
+        // 230 characters (under 255), but "\u2022" and "\u00b7" are 3 and 2 bytes in UTF-8: well over 255 bytes.
+        String message = ("Card hdfc bank VISA \u2022\u2022\u2022\u2022 4321 \u00b7 ").repeat(8).substring(0, 230);
+        assertThat(message.getBytes(java.nio.charset.StandardCharsets.UTF_8).length).isGreaterThan(255);
+
+        String fitted = NotificationServiceImpl.fitBytes(message, 255);
+
+        assertThat(fitted.getBytes(java.nio.charset.StandardCharsets.UTF_8).length).isLessThanOrEqualTo(255);
+        assertThat(fitted).endsWith("\u2026");
+        assertThat(message).startsWith(fitted.substring(0, fitted.length() - 1));
+        assertThat(NotificationServiceImpl.fitBytes("short", 255)).isEqualTo("short");
+    }
 }

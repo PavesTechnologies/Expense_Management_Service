@@ -3,6 +3,7 @@ package com.expense_management_service.controller;
 import com.expense_management_service.common.ApiResponse;
 import com.expense_management_service.dto.request.CorporateCardAssignRequest;
 import com.expense_management_service.dto.request.CorporateCardRequest;
+import com.expense_management_service.dto.request.CorporateCardSpendLimitRequest;
 import com.expense_management_service.dto.request.CorporateCardStatusRequest;
 import com.expense_management_service.dto.request.CorporateCardTripLinkRequest;
 import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
@@ -23,7 +24,8 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Corporate card master and assignment. Admin and Finance manage cards; Finance Executive may view them.
+ * Corporate card master and assignment. Admin and Finance manage cards. Finance Executive may add, edit, issue, return,
+ * hotlist and reactivate them, but not cancel or delete them.
  * Employees never call this controller: they use {@code EmployeeCorporateCardController}.
  */
 @RestController
@@ -66,8 +68,13 @@ public class CorporateCardController {
         corporateCardService.delete(cardId);
     }
 
+    /**
+     * Hotlist (BLOCKED) or reactivate (ACTIVE): Finance Executive too, so a lost card can be blocked at once.
+     * Cancelling (CLOSED) is final and stays with Admin and Finance.
+     */
     @PutMapping("/{cardId}/status")
-    @PreAuthorize("hasAnyRole('ADMIN','FINANCE')")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE') or (hasRole('FINANCE_EXECUTIVE')"
+            + " and #request.status() != T(com.expense_management_service.enums.CorporateCardStatus).CLOSED)")
     public ApiResponse<CorporateCardResponse> changeStatus(@PathVariable UUID cardId,
                                                            @Valid @RequestBody CorporateCardStatusRequest request) {
         return ApiResponse.success("Card status changed", corporateCardService.changeStatus(cardId, request));
@@ -97,6 +104,14 @@ public class CorporateCardController {
                 ? corporateCardService.linkTrip(cardId, null, null)
                 : corporateCardService.linkTrip(cardId, request.tripReportId(), request.tripCashAdvanceId());
         return ApiResponse.success(unlink ? "Trip link removed" : "Card linked to the trip", card);
+    }
+
+    /** Change the spending limit of the card's current holding (null removes it); the holder is told why. */
+    @PutMapping("/{cardId}/spend-limit")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<CorporateCardResponse> changeSpendLimit(@PathVariable UUID cardId,
+                                                               @Valid @RequestBody CorporateCardSpendLimitRequest request) {
+        return ApiResponse.success("Spending limit updated", corporateCardService.changeSpendLimit(cardId, request));
     }
 
     /** The employee's open trips (expense reports and cash advances) a card can be given for. */

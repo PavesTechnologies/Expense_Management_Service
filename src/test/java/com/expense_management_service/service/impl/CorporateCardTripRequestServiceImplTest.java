@@ -568,4 +568,62 @@ class CorporateCardTripRequestServiceImplTest {
         assertThat(draft.getValue().title()).startsWith("Reminder");
         verify(notificationService, never()).notifyEmployee(eq(MGR), any());
     }
+
+    // ---------------------------------------------------------------- amount needed on the card
+
+    @Test
+    void request_withAmount_recordsItAndTellsTheManager() {
+        withManager();
+        service.request(new CorporateCardTripRequest("EXPENSE_REPORT", report.getReportId(), null, new java.math.BigDecimal("40000")));
+
+        ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
+        verify(auditLogRepository).save(audit.capture());
+        AuditLog row = audit.getValue();
+        assertThat(row.getNewValue()).contains("Amount needed on card: INR 40000");
+        assertThat(CorporateCardTripRequestServiceImpl.amountOf(row)).isEqualByComparingTo("40000");
+
+        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
+        verify(notificationService).notifyEmployee(eq(MGR), draft.capture());
+        assertThat(draft.getValue().message()).contains("INR 40,000.00 needed on the card");
+    }
+
+    @Test
+    void reminderWithoutAmount_keepsTheEarlierAmount() {
+        AuditLog earlier = AuditLog.builder().action(CorporateCardTripRequestServiceImpl.ACTION).performedAt(NOW.minusHours(25))
+                .newValue("Ravi Kumar (5100014) asked for a company card for trip ER-101. Amount needed on card: INR 25000.50")
+                .build();
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(report.getReportId())))
+                .thenReturn(List.of(earlier));
+
+        service.request(new CorporateCardTripRequest("EXPENSE_REPORT", report.getReportId(), null));
+
+        ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
+        verify(auditLogRepository, times(2)).save(audit.capture());
+        assertThat(CorporateCardTripRequestServiceImpl.amountOf(audit.getAllValues().get(0))).isEqualByComparingTo("25000.50");
+    }
+
+    @Test
+    void amountOf_isNullForOlderRowsWithoutAnAmount() {
+        AuditLog old = AuditLog.builder().action(CorporateCardTripRequestServiceImpl.ACTION)
+                .newValue("Ravi Kumar (5100014) asked for a company card for trip ER-101").build();
+        assertThat(CorporateCardTripRequestServiceImpl.amountOf(old)).isNull();
+        AuditLog oldPlanned = AuditLog.builder().action(CorporateCardTripRequestServiceImpl.ACTION_PLANNED)
+                .newValue("{\"employeeId\":\"5100014\",\"startDate\":\"2026-12-10\",\"endDate\":\"2026-12-12\",\"purpose\":\"Pune\"}")
+                .build();
+        assertThat(CorporateCardTripRequestServiceImpl.amountOf(oldPlanned)).isNull();
+    }
+
+    @Test
+    void planned_withAmount_isReadBackForFinance() {
+        var result = service.requestPlanned(new CorporateCardPlannedTripRequest(LocalDate.of(2026, 12, 10),
+                LocalDate.of(2026, 12, 12), "Client visit, Pune", null, new java.math.BigDecimal("30000")));
+        assertThat(result.amountNeeded()).isEqualByComparingTo("30000");
+
+        ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
+        verify(auditLogRepository, times(2)).save(audit.capture());
+        AuditLog row = audit.getAllValues().get(0);
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(result.requestId())))
+                .thenReturn(List.of(row));
+        assertThat(service.plannedRequest(result.requestId()).amountNeeded()).isEqualByComparingTo("30000");
+    }
 }

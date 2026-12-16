@@ -198,7 +198,8 @@ class CorporateCardServiceImplTest {
     void assign_allowsHandoverOnReturnDay() {
         when(assignmentRepository.findByCard_CardIdOrderByAssignedFromDescAssignedAtDesc(card.getCardId()))
                 .thenReturn(List.of(held(TODAY.minusDays(20), TODAY.minusDays(2))));
-        var response = service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY.minusDays(2), "Trip to Pune"));
+        var response = service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY.minusDays(2), "Trip to Pune", null, null, TODAY.plusDays(3)));
         assertThat(response.current()).isTrue();
         assertThat(response.employeeName()).isEqualTo("Ravi Kumar");
     }
@@ -300,7 +301,7 @@ class CorporateCardServiceImplTest {
 
     @Test
     void auditRecordsWhoAssigned() {
-        service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null));
+        service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null, null, null, TODAY.plusDays(3)));
         ArgumentCaptor<com.expense_management_service.entity.AuditLog> captor =
                 ArgumentCaptor.forClass(com.expense_management_service.entity.AuditLog.class);
         verify(auditLogRepository).save(captor.capture());
@@ -572,6 +573,27 @@ class CorporateCardServiceImplTest {
     }
 
     @Test
+    void reportHandedBack_refusedWhileCardExpensesAreNotApprovedByManagerAndFinance() {
+        CorporateCardAssignment a = dueOn(TODAY);
+        when(currentUserService.getEmployeeId()).thenReturn(EMP);
+        when(assignmentRepository.findById(a.getAssignmentId())).thenReturn(Optional.of(a));
+        ExpenseReport pending = ExpenseReport.builder().reportId(UUID.randomUUID()).reportNumber("ER-2026-0042")
+                .reportStatus(com.expense_management_service.enums.ReportStatus.PENDING_FINANCE_VERIFICATION).build();
+        com.expense_management_service.entity.ExpenseLineItem line1 =
+                com.expense_management_service.entity.ExpenseLineItem.builder().report(pending).build();
+        com.expense_management_service.entity.ExpenseLineItem line2 =
+                com.expense_management_service.entity.ExpenseLineItem.builder().report(pending).build();
+        when(expenseLineItemRepository.findUnapprovedCardLines(eq(a.getCard().getCardId()), eq(EMP), any(), any(), any()))
+                .thenReturn(List.of(line1, line2));
+
+        assertThatThrownBy(() -> service.reportHandedBack(a.getAssignmentId(), null))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("ER-2026-0042: 2 expenses waiting for Finance");
+        verify(notificationService, org.mockito.Mockito.never()).notifyRole(any(), any());
+        verify(auditLogRepository, org.mockito.Mockito.never()).save(any());
+    }
+
+    @Test
     void reportHandedBack_refusedTwiceWithinADay() {
         CorporateCardAssignment a = dueOn(TODAY);
         when(currentUserService.getEmployeeId()).thenReturn(EMP);
@@ -618,5 +640,227 @@ class CorporateCardServiceImplTest {
                 ArgumentCaptor.forClass(com.expense_management_service.service.NotificationDraft.class);
         verify(notificationService).notifyRole(eq("FINANCE_EXECUTIVE"), draft.capture());
         assertThat(draft.getValue().message()).contains("employee says it was handed back");
+    }
+
+    // ---------------------------------------------------------------- named vs pooled
+
+    private void makeNamed() {
+        card.setCardType(CorporateCardType.INDIVIDUAL);
+    }
+
+    @Test
+    void assign_pooledCardRequiresReturnDate() {
+        assertThatThrownBy(() -> service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("return due date");
+        verify(assignmentRepository, never()).save(any());
+    }
+
+    @Test
+    void assign_pooledCardWithoutTripButWithReturnDate_isAllowed() {
+        var res = service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null, null, null, TODAY.plusDays(5)));
+        assertThat(res.expectedReturnDate()).isEqualTo(TODAY.plusDays(5));
+        assertThat(res.trip()).isNull();
+    }
+
+    @Test
+    void assign_namedCardIgnoresTripAndReturnDate() {
+        makeNamed();
+        var trip = report("ER-201", EMP);
+        var res = service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, TODAY.plusDays(5)));
+        assertThat(res.trip()).isNull();
+        assertThat(res.expectedReturnDate()).isNull();
+        ArgumentCaptor<CorporateCardAssignment> saved = ArgumentCaptor.forClass(CorporateCardAssignment.class);
+        verify(assignmentRepository).save(saved.capture());
+        assertThat(saved.getValue().hasTrip()).isFalse();
+    }
+
+    @Test
+    void linkTrip_refusedForNamedCard() {
+        makeNamed();
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId()))
+                .thenReturn(Optional.of(held(TODAY.minusDays(3), null)));
+        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, UUID.randomUUID()))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("named card");
+    }
+
+    @Test
+    void update_refusesTypeChangeWhileHeld() {
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId()))
+                .thenReturn(Optional.of(held(TODAY.minusDays(3), null)));
+        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", CardNetwork.VISA, "HDFC Bank", CorporateCardType.INDIVIDUAL,
+                null, null, null);
+        assertThatThrownBy(() -> service.update(card.getCardId(), toNamed))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("type can only be changed");
+        assertThat(card.getCardType()).isEqualTo(CorporateCardType.SHARED_POOL);
+    }
+
+    @Test
+    void update_allowsTypeChangeWhileWithFinance() {
+        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", CardNetwork.VISA, "HDFC Bank", CorporateCardType.INDIVIDUAL,
+                null, null, null);
+        service.update(card.getCardId(), toNamed);
+        assertThat(card.getCardType()).isEqualTo(CorporateCardType.INDIVIDUAL);
+    }
+
+    @Test
+    void returnReminders_skipNamedCards_andNamedCardIsNeverOverdue() {
+        makeNamed();
+        CorporateCardAssignment old = dueOn(TODAY.minusDays(3)); // legacy row with a return date
+        when(assignmentRepository.findByAssignedToIsNull()).thenReturn(List.of(old, dueOn(TODAY)));
+
+        assertThat(service.sendReturnReminders()).isZero();
+        verify(notificationService, never()).notifyEmployee(any(), any());
+        verify(notificationService, never()).notifyRole(any(), any());
+        assertThat(CorporateCardMapper.isOverdue(old, TODAY)).isFalse();
+    }
+
+    // ---------------------------------------------------------------- spending limit
+
+    @Test
+    void assign_savesSpendLimitAndTellsEmployee() {
+        var response = service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null, null, null,
+                TODAY.plusDays(4), new BigDecimal("40000")));
+        assertThat(response.spendLimit()).isEqualByComparingTo("40000");
+        ArgumentCaptor<CorporateCardAssignment> saved = ArgumentCaptor.forClass(CorporateCardAssignment.class);
+        verify(assignmentRepository).save(saved.capture());
+        assertThat(saved.getValue().getSpendLimit()).isEqualByComparingTo("40000");
+        ArgumentCaptor<com.expense_management_service.service.NotificationDraft> sent =
+                ArgumentCaptor.forClass(com.expense_management_service.service.NotificationDraft.class);
+        verify(notificationService).notifyEmployee(eq(EMP), sent.capture());
+        assertThat(sent.getValue().message()).contains("Spending limit for this trip: INR 40,000.00");
+    }
+
+    @Test
+    void assign_withoutLimit_leavesItEmpty() {
+        var response = service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, null, null, TODAY.plusDays(4)));
+        assertThat(response.spendLimit()).isNull();
+    }
+
+    @Test
+    void changeSpendLimit_updatesCurrentHoldingAndNotifies() {
+        CorporateCardAssignment holder = held(TODAY.minusDays(2), null);
+        holder.setSpendLimit(new BigDecimal("40000"));
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(holder));
+        when(expenseLineItemRepository.sumCardSpend(eq(card.getCardId()), eq(EMP), eq(holder.getAssignedFrom()), any()))
+                .thenReturn(new BigDecimal("38000"));
+
+        service.changeSpendLimit(card.getCardId(),
+                new com.expense_management_service.dto.request.CorporateCardSpendLimitRequest(new BigDecimal("50000"), "Trip extended"));
+
+        assertThat(holder.getSpendLimit()).isEqualByComparingTo("50000");
+        ArgumentCaptor<com.expense_management_service.service.NotificationDraft> sent =
+                ArgumentCaptor.forClass(com.expense_management_service.service.NotificationDraft.class);
+        verify(notificationService).notifyEmployee(eq(EMP), sent.capture());
+        assertThat(sent.getValue().message()).contains("INR 50,000.00").contains("INR 12,000.00 left").contains("Trip extended");
+    }
+
+    @Test
+    void changeSpendLimit_refusedWhenCardIsWithNobody() {
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.empty());
+        assertThatThrownBy(() -> service.changeSpendLimit(card.getCardId(),
+                new com.expense_management_service.dto.request.CorporateCardSpendLimitRequest(BigDecimal.TEN, "x")))
+                .isInstanceOf(BusinessRuleViolationException.class);
+    }
+
+    @Test
+    void changeSpendLimit_refusedWhenUnchanged() {
+        CorporateCardAssignment holder = held(TODAY.minusDays(2), null);
+        holder.setSpendLimit(new BigDecimal("40000.00"));
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(holder));
+        assertThatThrownBy(() -> service.changeSpendLimit(card.getCardId(),
+                new com.expense_management_service.dto.request.CorporateCardSpendLimitRequest(new BigDecimal("40000"), "x")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    /** A report of EMP with one company-card line on the card, dated today. */
+    private ExpenseReport reportWithCardLine() {
+        ExpenseReport r = report("ER-300", EMP);
+        var line = com.expense_management_service.entity.ExpenseLineItem.builder().lineItemId(UUID.randomUUID())
+                .report(r).corporateCard(card).expenseDate(TODAY).amount(new BigDecimal("15000")).build();
+        when(expenseLineItemRepository.findByReport_ReportId(r.getReportId())).thenReturn(List.of(line));
+        return r;
+    }
+
+    @Test
+    void limitsForReport_flagsOverLimitWithoutBlocking() {
+        ExpenseReport r = reportWithCardLine();
+        CorporateCardAssignment holding = held(TODAY.minusDays(1), null);
+        holding.setSpendLimit(new BigDecimal("40000"));
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(holding));
+        when(expenseLineItemRepository.sumCardSpend(eq(card.getCardId()), eq(EMP), eq(holding.getAssignedFrom()), any()))
+                .thenReturn(new BigDecimal("43500"));
+
+        var rows = service.limitsForReport(r.getReportId());
+
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).overLimit()).isTrue();
+        assertThat(rows.get(0).overBy()).isEqualByComparingTo("3500");
+        assertThat(rows.get(0).remaining()).isEqualByComparingTo("0");
+        assertThat(rows.get(0).currencyCode()).isEqualTo("INR");
+    }
+
+    @Test
+    void limitsForReport_withinLimitAndNoLimit() {
+        ExpenseReport r = reportWithCardLine();
+        CorporateCardAssignment holding = held(TODAY.minusDays(1), null);
+        holding.setSpendLimit(new BigDecimal("40000"));
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(holding));
+        when(expenseLineItemRepository.sumCardSpend(any(), any(), any(), any())).thenReturn(new BigDecimal("40000"));
+        var atLimit = service.limitsForReport(r.getReportId()).get(0);
+        assertThat(atLimit.overLimit()).isFalse();
+        assertThat(atLimit.remaining()).isEqualByComparingTo("0");
+
+        holding.setSpendLimit(null);
+        var noLimit = service.limitsForReport(r.getReportId()).get(0);
+        assertThat(noLimit.overLimit()).isFalse();
+        assertThat(noLimit.remaining()).isNull();
+        assertThat(noLimit.spent()).isEqualByComparingTo("40000");
+    }
+
+    @Test
+    void limitsForReport_skipsHoldingsTheReportDoesNotUse() {
+        ExpenseReport r = reportWithCardLine();
+        CorporateCardAssignment earlier = held(TODAY.minusDays(30), TODAY.minusDays(20)); // line date not covered
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(earlier));
+        assertThat(service.limitsForReport(r.getReportId())).isEmpty();
+    }
+
+    @Test
+    void limitsForReport_refusedForUnrelatedEmployee() {
+        ExpenseReport r = reportWithCardLine();
+        when(currentUserService.getCurrentUser()).thenReturn(new CurrentUser(UUID.randomUUID(), 2L, "7000001",
+                "other@example.com", "Other", List.of("GENERAL"), List.of()));
+        assertThatThrownBy(() -> service.limitsForReport(r.getReportId()))
+                .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+    }
+
+    @Test
+    void limitsForReport_allowedForReportingManager() {
+        ExpenseReport r = reportWithCardLine();
+        when(employeeCacheRepository.findByEmployeeId(EMP)).thenReturn(Optional.of(EmployeeCache.builder().employeeId(EMP)
+                .firstName("Ravi").lastName("Kumar").employmentStatus("Active").managerEmployeeId("7000002").build()));
+        when(currentUserService.getCurrentUser()).thenReturn(new CurrentUser(UUID.randomUUID(), 3L, "7000002",
+                "mgr@example.com", "Manager", List.of("MANAGER"), List.of()));
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of());
+        assertThat(service.limitsForReport(r.getReportId())).isEmpty();
+    }
+
+    @Test
+    void myCards_carriesLimitAndSpent() {
+        when(currentUserService.getCurrentUser()).thenReturn(new CurrentUser(UUID.randomUUID(), 1L, EMP,
+                "ravi@example.com", "Ravi", List.of("GENERAL"), List.of()));
+        CorporateCardAssignment holding = held(TODAY.minusDays(1), null);
+        holding.setSpendLimit(new BigDecimal("40000"));
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(holding));
+        when(expenseLineItemRepository.sumCardSpend(any(), any(), any(), any())).thenReturn(new BigDecimal("28500"));
+        var mine = service.myCards(null, null).get(0);
+        assertThat(mine.spendLimit()).isEqualByComparingTo("40000");
+        assertThat(mine.spent()).isEqualByComparingTo("28500");
+        assertThat(mine.limitCurrencyCode()).isEqualTo("INR");
     }
 }

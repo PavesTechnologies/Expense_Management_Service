@@ -713,6 +713,143 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         return pending;
     }
 
+    // ------------------------------------------------------------------ history (waiting or not)
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<CorporateCardPendingRequest> financeRequestHistory() {
+        // Finance only ever sees requests the manager approved: not those still with, or rejected by, the manager.
+        return history(r -> r.stage() != CorporateCardRequestStage.PENDING_MANAGER
+                && r.stage() != CorporateCardRequestStage.MANAGER_REJECTED);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<CorporateCardPendingRequest> managerRequestHistory() {
+        String me = callerEmployeeId();
+        return history(r -> me.equals(managerOf(r.employeeId())));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Map<UUID, CorporateCardTripResponse> plannedTripsOf(java.util.Collection<CorporateCardAssignment> holdings) {
+        List<CorporateCardAssignment> unlinked = holdings == null ? List.of() : holdings.stream()
+                .filter(a -> a != null && a.getAssignmentId() != null && a.getEmployeeId() != null && !a.hasTrip())
+                .toList();
+        if (unlinked.isEmpty()) {
+            return Map.of();
+        }
+        // Upcoming-trip requests the manager approved (manager-rejected or Finance-declined ones were never served).
+        record Planned(UUID requestId, PlannedDetails details, LocalDateTime requestedAt) {
+        }
+        List<Planned> planned = new ArrayList<>();
+        recentByRequest().values().forEach(rows -> {
+            AuditLog row = latestRequest(rows);
+            if (row == null || !ACTION_PLANNED.equals(row.getAction())) {
+                return;
+            }
+            CorporateCardRequestStage stage = approvalOf(rows).stage();
+            if (stage != CorporateCardRequestStage.PENDING_FINANCE && stage != CorporateCardRequestStage.CARD_ASSIGNED) {
+                return;
+            }
+            PlannedDetails d = readPlanned(row);
+            if (d != null && d.employeeId() != null) {
+                planned.add(new Planned(row.getEntityId(), d, row.getPerformedAt()));
+            }
+        });
+        if (planned.isEmpty()) {
+            return Map.of();
+        }
+        // Newest request first: a card moved to a later trip shows that trip, not the one it was first issued for.
+        planned.sort(Comparator.comparing(Planned::requestedAt, Comparator.nullsLast(Comparator.reverseOrder())));
+        Map<UUID, CorporateCardTripResponse> out = new LinkedHashMap<>();
+        for (CorporateCardAssignment a : unlinked) {
+            planned.stream()
+                    .filter(p -> a.getEmployeeId().equals(p.details().employeeId()))
+                    // Same rule as servedPlanned: issued after the request, and kept through the trip's dates.
+                    .filter(p -> a.getAssignedAt() == null || p.requestedAt() == null || !a.getAssignedAt().isBefore(p.requestedAt()))
+                    .filter(p -> covers(a, p.details().startDate(), p.details().endDate()))
+                    .findFirst()
+                    .ifPresent(p -> out.put(a.getAssignmentId(), new CorporateCardTripResponse(
+                            CorporateCardPendingRequest.UPCOMING_TRIP, p.requestId(), null, p.details().purpose(),
+                            p.details().startDate(), p.details().endDate(), null, false)));
+        }
+        return out;
+    }
+
+    private List<CorporateCardPendingRequest> history(java.util.function.Predicate<CorporateCardPendingRequest> keep) {
+        return recentByRequest().values().stream()
+                .map(this::historyOf)
+                .filter(Objects::nonNull)
+                .filter(keep)
+                .sorted(Comparator.comparing(CorporateCardPendingRequest::requestedAt,
+                        Comparator.nullsLast(Comparator.reverseOrder())))
+                .toList();
+    }
+
+    /**
+     * A request as a history row, whether it is still waiting or not: its stage ({@code CARD_ASSIGNED} once a card was
+     * given for it) and the card. Null when its trip was deleted or the row cannot be read.
+     */
+    private CorporateCardPendingRequest historyOf(List<AuditLog> rows) {
+        AuditLog row = latestRequest(rows);
+        if (row == null) {
+            return null;
+        }
+        Approval approval = approvalOf(rows);
+        if (ACTION_PLANNED.equals(row.getAction())) {
+            PlannedDetails d = readPlanned(row);
+            if (d == null || d.employeeId() == null) {
+                return null;
+            }
+            CorporateCardAssignment given = servedPlanned(d, row.getPerformedAt());
+            return new CorporateCardPendingRequest(CorporateCardPendingRequest.UPCOMING_TRIP, row.getEntityId(), null,
+                    d.employeeId(), employeeName(d.employeeId()), d.purpose(), d.startDate(), d.endDate(), row.getReason(),
+                    row.getPerformedAt(), d.amountNeeded(), d.neededByDate(), d.settlementDueDate(),
+                    given != null ? CorporateCardRequestStage.CARD_ASSIGNED : approval.stage(),
+                    given != null ? given.getCard().displayLabel() : null);
+        }
+        UUID id = row.getEntityId();
+        TripRef trip = tripRef(id);
+        if (trip == null || trip.ownerId() == null) {
+            return null; // deleted since
+        }
+        CorporateCardTripResponse view = trip.view();
+        // Counted from the first request on the trip: a card given before a later reminder still served it.
+        LocalDateTime firstAsked = rows.stream()
+                .filter(r -> isRequest(r.getAction()))
+                .map(AuditLog::getPerformedAt)
+                .filter(Objects::nonNull)
+                .min(Comparator.naturalOrder())
+                .orElse(row.getPerformedAt());
+        CorporateCardAssignment given = servedTrip(id, trip.ownerId(), view, firstAsked);
+        return new CorporateCardPendingRequest(view.type(), id, id, trip.ownerId(), employeeName(trip.ownerId()),
+                CorporateCardServiceImpl.tripLabel(view), view.startDate(), view.endDate(), row.getReason(),
+                row.getPerformedAt(), latestAmount(rows), null, null,
+                given != null ? CorporateCardRequestStage.CARD_ASSIGNED : approval.stage(),
+                given != null ? given.getCard().displayLabel() : null);
+    }
+
+    /**
+     * The card given for a trip request: one linked to the trip (the one still held first), else an unlinked card
+     * assigned since the request and kept through the trip's dates; null if none.
+     */
+    private CorporateCardAssignment servedTrip(UUID tripId, String owner, CorporateCardTripResponse view,
+                                               LocalDateTime requestedAt) {
+        List<CorporateCardAssignment> all = assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(owner).stream()
+                .filter(a -> a.getCard() != null)
+                .toList();
+        return all.stream()
+                .filter(a -> tripId.equals(a.getTripCashAdvanceId()) || tripId.equals(a.getTripReportId()))
+                .min(Comparator.comparing((CorporateCardAssignment a) -> !a.isCurrent()))
+                .orElseGet(() -> all.stream()
+                        .filter(a -> !a.hasTrip())
+                        .filter(a -> a.getAssignedAt() == null || requestedAt == null || !a.getAssignedAt().isBefore(requestedAt))
+                        .filter(a -> covers(a, view.startDate(), view.endDate()))
+                        .findFirst()
+                        .orElse(null));
+    }
+
     /** The last 60 days of request and decision rows, grouped per request id (trip or upcoming-trip request), newest first. */
     private Map<UUID, List<AuditLog>> recentByRequest() {
         Map<UUID, List<AuditLog>> byId = new LinkedHashMap<>();

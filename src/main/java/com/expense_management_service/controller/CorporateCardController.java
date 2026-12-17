@@ -129,6 +129,13 @@ public class CorporateCardController {
         return ApiResponse.success(tripRequestService.pendingRequests());
     }
 
+    /** Every card request that reached Finance in the last 60 days: waiting, declined or given a card (with the card). */
+    @GetMapping("/requests/history")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<List<CorporateCardPendingRequest>> requestHistory() {
+        return ApiResponse.success(tripRequestService.financeRequestHistory());
+    }
+
     /** Card requests still with the employees' reporting managers (read only for Finance: what is coming). */
     @GetMapping("/requests/awaiting-manager")
     @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")

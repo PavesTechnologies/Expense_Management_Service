@@ -141,6 +141,16 @@ public class EmployeeCorporateCardController {
     }
 
     /**
+     * Every card request from the caller's direct reports in the last 60 days, whatever its stage (including those
+     * Finance has given a card). Empty for anyone who is nobody's reporting manager.
+     */
+    @GetMapping("/xms/manager/corporate-cards/requests/history")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<List<CorporateCardPendingRequest>> teamRequestHistory() {
+        return ApiResponse.success(tripRequestService.managerRequestHistory());
+    }
+
+    /**
      * One card request on its own page (like a cash advance): the request, where it stands, the card Finance assigned
      * and every expense charged on that card. For the employee, their reporting manager, Finance and Admin (the service
      * checks who may see it).

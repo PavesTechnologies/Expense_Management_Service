@@ -223,6 +223,9 @@ public class CashAdvanceCarryForwardService {
         }
         CashAdvance source = lockAdvance(sourceAdvanceId);
         assertSourceCanGiveBalance(source);
+        if (settlementReadiness != null) {
+            settlementReadiness.assertCardReturned(source, "carrying its balance forward");
+        }
         BigDecimal available = carryableNow(source);
         if (requested.compareTo(available) > 0) {
             // Say how much is held for expenses in approval, and on which reports, when that is what limits it.

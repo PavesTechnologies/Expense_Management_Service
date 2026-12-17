@@ -57,6 +57,13 @@ public record CorporateCardResponse(
                 null, null);
     }
 
+    /** This card with its holder replaced (e.g. to add the planned trip). */
+    public CorporateCardResponse withHolder(Holder holder) {
+        return new CorporateCardResponse(cardId, nickname, lastFour, maskedNumber, network, issuingBank, cardType,
+                currencyId, currencyCode, creditLimit, status, statusReason, notes, displayLabel, holder, createdBy,
+                createdAt, updatedAt, spend, costCenter);
+    }
+
     /**
      * Card spend in the organization base currency ({@code currencyCode}): base amount of each line, else its amount.
      * {@code total}/{@code lineCount} cover every expense ever charged on the card; {@code holderTotal}/
@@ -71,11 +78,26 @@ public record CorporateCardResponse(
      * {@code overdue} is true once the expected return date has passed. {@code handBackReportedAt} is when the holder
      * said they handed the card back (Finance still confirms by unassigning); null when they have not.
      * {@code spendLimit} is the most that may be charged during this holding (base currency, compare with
-     * {@link Spend#holderTotal()}); null when no limit was set.
+     * {@link Spend#holderTotal()}); null when no limit was set. {@code plannedTrip}: when {@code trip} is null, the
+     * upcoming-trip request the card was issued for (type {@code UPCOMING_TRIP}; such a trip has no report or advance
+     * to link), so the trip still shows; null otherwise.
      */
     public record Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom,
                          CorporateCardTripResponse trip, LocalDate expectedReturnDate, boolean overdue,
-                         java.time.LocalDateTime handBackReportedAt, BigDecimal spendLimit) {
+                         java.time.LocalDateTime handBackReportedAt, BigDecimal spendLimit,
+                         CorporateCardTripResponse plannedTrip) {
+        public Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom,
+                      CorporateCardTripResponse trip, LocalDate expectedReturnDate, boolean overdue,
+                      java.time.LocalDateTime handBackReportedAt, BigDecimal spendLimit) {
+            this(assignmentId, employeeId, employeeName, assignedFrom, trip, expectedReturnDate, overdue,
+                    handBackReportedAt, spendLimit, null);
+        }
+
+        public Holder withPlannedTrip(CorporateCardTripResponse planned) {
+            return new Holder(assignmentId, employeeId, employeeName, assignedFrom, trip, expectedReturnDate, overdue,
+                    handBackReportedAt, spendLimit, planned);
+        }
+
         public Holder(UUID assignmentId, String employeeId, String employeeName, LocalDate assignedFrom) {
             this(assignmentId, employeeId, employeeName, assignedFrom, null, null, false, null, null);
         }

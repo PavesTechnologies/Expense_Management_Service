@@ -159,6 +159,14 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     @Autowired(required = false)
     private CostCenterRepository costCenterRepository;
 
+    /**
+     * Upcoming-trip card requests, to show which one an unlinked holding was issued for. Lazy: that service only uses
+     * this one's static helpers, but keeps the wiring one way. Optional so tests that build this service by hand keep working.
+     */
+    @Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private com.expense_management_service.service.CorporateCardTripRequestService tripRequestService;
+
     private static final String COST_CENTER_ACTIVE = "ACTIVE";
 
     static final String EVENT_LIMIT_CHANGED = "CORPORATE_CARD_LIMIT_CHANGED";
@@ -230,15 +238,35 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         Map<UUID, LocalDateTime> handBacks = handBacksOf(holders.values());
         LocalDate today = LocalDate.now(clock);
         Map<UUID, Object[]> lifetime = spendByCard();
+        Map<UUID, CorporateCardTripResponse> planned = plannedTripsOf(holders.values());
         return cardRepository.findAllByOrderByNicknameAsc().stream()
                 .map(card -> {
                     CorporateCardAssignment holder = holders.get(card.getCardId());
                     CorporateCardResponse.Spend spend = spendOf(lifetime.get(card.getCardId()), holder);
-                    return holder == null ? mapper.toResponse(card, null, null, null, today, null, spend)
-                            : mapper.toResponse(card, holder, names.get(holder.getEmployeeId()), trips.get(holder.getAssignmentId()),
-                            today, handBacks.get(holder.getAssignmentId()), spend);
+                    if (holder == null) {
+                        return mapper.toResponse(card, null, null, null, today, null, spend);
+                    }
+                    CorporateCardResponse response = mapper.toResponse(card, holder, names.get(holder.getEmployeeId()),
+                            trips.get(holder.getAssignmentId()), today, handBacks.get(holder.getAssignmentId()), spend);
+                    CorporateCardTripResponse plannedTrip = planned.get(holder.getAssignmentId());
+                    return plannedTrip == null || response.currentHolder() == null ? response
+                            : response.withHolder(response.currentHolder().withPlannedTrip(plannedTrip));
                 })
                 .toList();
+    }
+
+    /** The upcoming-trip request each unlinked holding serves; empty when unknown. Never fails the card list. */
+    private Map<UUID, CorporateCardTripResponse> plannedTripsOf(Collection<CorporateCardAssignment> holdings) {
+        if (tripRequestService == null || holdings.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            Map<UUID, CorporateCardTripResponse> planned = tripRequestService.plannedTripsOf(holdings);
+            return planned == null ? Map.of() : planned;
+        } catch (RuntimeException ex) {
+            log.warn("Could not match held cards to upcoming-trip requests: {}", ex.getMessage());
+            return Map.of();
+        }
     }
 
     /** Lifetime spend per card: cardId -> [cardId, lineCount, amount]. Empty when nothing was charged. */
@@ -349,6 +377,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         if (expectedReturn == null && trip != null && trip.endDate() != null && !trip.endDate().isBefore(from)) {
             expectedReturn = trip.endDate();
         }
+        assertReturnNotAfterSettlement(expectedReturn, tripReportId, tripCashAdvanceId);
 
         LocalDate lastReturn = assignmentRepository.findByCard_CardIdOrderByAssignedFromDescAssignedAtDesc(cardId).stream()
                 .map(CorporateCardAssignment::getAssignedTo)
@@ -502,12 +531,15 @@ public class CorporateCardServiceImpl implements CorporateCardService {
 
         String before = tripsOf(List.of(holder)).get(holder.getAssignmentId()) == null ? "no trip"
                 : tripLabel(tripsOf(List.of(holder)).get(holder.getAssignmentId()));
+        LocalDate expectedReturn = holder.getExpectedReturnDate();
+        if (expectedReturn == null && trip != null && trip.endDate() != null
+                && !trip.endDate().isBefore(holder.getAssignedFrom())) {
+            expectedReturn = trip.endDate();
+        }
+        assertReturnNotAfterSettlement(expectedReturn, tripReportId, tripCashAdvanceId);
         holder.setTripReportId(tripReportId);
         holder.setTripCashAdvanceId(tripCashAdvanceId);
-        if (holder.getExpectedReturnDate() == null && trip != null && trip.endDate() != null
-                && !trip.endDate().isBefore(holder.getAssignedFrom())) {
-            holder.setExpectedReturnDate(trip.endDate());
-        }
+        holder.setExpectedReturnDate(expectedReturn);
         assignmentRepository.save(holder);
         audit(cardId, trip != null ? "CORPORATE_CARD_TRIP_LINKED" : "CORPORATE_CARD_TRIP_UNLINKED",
                 before, trip != null ? tripLabel(trip) : "no trip", name + " (" + holder.getEmployeeId() + ")");
@@ -1024,6 +1056,29 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     }
 
     // ------------------------------------------------------------------ trips
+
+    /**
+     * The card return date and the advance's settlement date track different things (card back to Finance at the trip
+     * end; expenses settled later), but the card must never be due back after the advance is due to be settled.
+     * The settlement date comes from the advance, or from the advance a trip report is linked to; no date, no check.
+     */
+    private void assertReturnNotAfterSettlement(LocalDate expectedReturn, UUID tripReportId, UUID tripCashAdvanceId) {
+        if (expectedReturn == null) {
+            return;
+        }
+        CashAdvance advance = null;
+        if (tripCashAdvanceId != null) {
+            advance = cashAdvanceRepository.findById(tripCashAdvanceId).orElse(null);
+        } else if (tripReportId != null) {
+            advance = expenseReportRepository.findById(tripReportId).map(ExpenseReport::getCashAdvance).orElse(null);
+        }
+        LocalDate settleBy = advance == null ? null : advance.getSettlementDueDate();
+        if (settleBy != null && expectedReturn.isAfter(settleBy)) {
+            throw new IllegalArgumentException("The card return date (" + DAY.format(expectedReturn) + ") cannot be after"
+                    + " the advance's settlement date (" + DAY.format(settleBy) + "). The card comes back first, usually"
+                    + " at the trip end; the expenses are settled after that.");
+        }
+    }
 
     /** Checks a trip for an assignment: at most one of the two, the employee's own, and still open. Null when neither. */
     private CorporateCardTripResponse resolveTrip(UUID tripReportId, UUID tripCashAdvanceId, String employeeId, String employeeName) {

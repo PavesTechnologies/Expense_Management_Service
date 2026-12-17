@@ -3,14 +3,21 @@ package com.expense_management_service.service.impl;
 import com.expense_management_service.common.exception.BusinessRuleViolationException;
 import com.expense_management_service.dto.response.CashAdvanceUtilizationResponse;
 import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.enums.ReportStatus;
+import com.expense_management_service.repository.CorporateCardAssignmentRepository;
+import com.expense_management_service.repository.ExpenseReportRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
@@ -34,6 +41,13 @@ public class CashAdvanceSettlementReadiness {
 
     private final CashAdvanceUtilizationCalculator utilizationCalculator;
 
+    /** Optional so unit tests that build this class directly still work; without them the card check is skipped. */
+    @Autowired(required = false)
+    private CorporateCardAssignmentRepository assignmentRepository;
+
+    @Autowired(required = false)
+    private ExpenseReportRepository expenseReportRepository;
+
     public CashAdvanceUtilizationResponse utilization(CashAdvance advance) {
         return utilizationCalculator.calculate(advance);
     }
@@ -53,6 +67,37 @@ public class CashAdvanceSettlementReadiness {
         }
         throw new BusinessRuleViolationException("Link at least one expense to this advance before " + action + ". "
                 + "Without a linked expense, the advance cannot be closed.");
+    }
+
+    /**
+     * The card return date and the settlement date track different things: the card comes back to Finance when the trip
+     * ends, the paperwork is settled later. Settling still comes last, so it is refused while a company card given for
+     * this advance's trip (on the advance itself or on one of its reports) has not been handed back.
+     */
+    public void assertCardReturned(CashAdvance advance, String action) {
+        if (assignmentRepository == null || advance == null || advance.getAdvanceId() == null) {
+            return;
+        }
+        UUID advanceId = advance.getAdvanceId();
+        List<CorporateCardAssignment> open = assignmentRepository.findByAssignedToIsNull().stream()
+                .filter(a -> a.getTripCashAdvanceId() != null || a.getTripReportId() != null)
+                .toList();
+        if (open.isEmpty()) {
+            return;
+        }
+        Set<UUID> reportIds = expenseReportRepository == null ? Set.of()
+                : expenseReportRepository.findByCashAdvance_AdvanceIdOrderByCreatedAtAsc(advanceId).stream()
+                        .map(ExpenseReport::getReportId)
+                        .collect(Collectors.toSet());
+        open.stream()
+                .filter(a -> advanceId.equals(a.getTripCashAdvanceId())
+                        || (a.getTripReportId() != null && reportIds.contains(a.getTripReportId())))
+                .findFirst()
+                .ifPresent(a -> {
+                    String card = a.getCard() != null ? a.getCard().displayLabel() : "The company card";
+                    throw new BusinessRuleViolationException(card + " given for this trip has not been returned to Finance yet."
+                            + " Record the card as returned before " + action + ".");
+                });
     }
 
     /** Refuses an amount above what can be settled now, and says how much is held and for which reports. */

@@ -28,9 +28,22 @@ public record CorporateCardPendingRequest(
         /** {@code UPCOMING_TRIP} only: when the card must reach the employee; null when not given. */
         LocalDate neededByDate,
         /** {@code UPCOMING_TRIP} only: when the employee submits the trip's expenses; null when not given. */
-        LocalDate settlementDueDate
+        LocalDate settlementDueDate,
+        /** History lists only: where the request stands ({@code CARD_ASSIGNED} once a card was given); null on waiting lists. */
+        com.expense_management_service.enums.CorporateCardRequestStage stage,
+        /** History lists only: the card given for the request ("Travel pool •••• 1234"); null when none yet. */
+        String assignedCard
 ) {
     public static final String UPCOMING_TRIP = "UPCOMING_TRIP";
+
+    /** A waiting request: no stage or card on the row. */
+    public CorporateCardPendingRequest(String kind, UUID requestId, UUID tripId, String employeeId, String employeeName,
+                                       String title, LocalDate startDate, LocalDate endDate, String note,
+                                       LocalDateTime requestedAt, java.math.BigDecimal amountNeeded,
+                                       LocalDate neededByDate, LocalDate settlementDueDate) {
+        this(kind, requestId, tripId, employeeId, employeeName, title, startDate, endDate, note, requestedAt,
+                amountNeeded, neededByDate, settlementDueDate, null, null);
+    }
 
     /** A request without the needed-by and settlement dates. */
     public CorporateCardPendingRequest(String kind, UUID requestId, UUID tripId, String employeeId, String employeeName,

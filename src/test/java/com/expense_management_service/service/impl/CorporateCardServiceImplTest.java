@@ -356,6 +356,26 @@ class CorporateCardServiceImplTest {
     }
 
     @Test
+    void assign_refusesReturnDateAfterTheAdvanceSettlementDate() {
+        var trip = report("ER-103", EMP);
+        trip.setCashAdvance(com.expense_management_service.entity.CashAdvance.builder()
+                .advanceId(UUID.randomUUID()).settlementDueDate(TODAY.plusDays(10)).build());
+        assertThatThrownBy(() -> service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, TODAY.plusDays(11))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be after the advance's settlement date");
+    }
+
+    @Test
+    void assign_allowsReturnDateBeforeTheAdvanceSettlementDate() {
+        var trip = report("ER-104", EMP);
+        trip.setCashAdvance(com.expense_management_service.entity.CashAdvance.builder()
+                .advanceId(UUID.randomUUID()).settlementDueDate(TODAY.plusDays(10)).build());
+        var res = service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, null));
+        assertThat(res.expectedReturnDate()).isEqualTo(TODAY.plusDays(4));
+    }
+
+    @Test
     void line_cardGivenForTrip_onlyOnThatTripsReport() {
         var trip = report("ER-103", EMP);
         var other = com.expense_management_service.entity.ExpenseReport.builder().reportId(UUID.randomUUID())

@@ -137,6 +137,7 @@ public class SalaryDeductionService {
         var utilization = settlementReadiness != null ? settlementReadiness.utilization(advance) : null;
         if (utilization != null) {
             settlementReadiness.assertHasLinkedExpense(utilization, "settling it");
+            settlementReadiness.assertCardReturned(advance, "settling this advance");
         } else {
             boolean hasLinkedExpense = adjustmentRepository.findByCashAdvance_AdvanceId(advanceId).stream()
                     .anyMatch(a -> a.isActive());
@@ -250,7 +251,10 @@ public class SalaryDeductionService {
         }
     }
 
-    /** The checks {@link #create} makes before any deduction: recoverable status and at least one linked expense. */
+    /**
+     * The checks {@link #create} makes before any deduction: recoverable status, at least one linked expense, and any
+     * company card given for the trip already returned.
+     */
     void assertCanDeduct(CashAdvance advance) {
         if (!RECOVERABLE_STATUSES.contains(upper(advance.getStatus()))) {
             throw new BusinessRuleViolationException("Salary deduction is not available for an advance in status " + advance.getStatus() + ".");
@@ -258,6 +262,7 @@ public class SalaryDeductionService {
         var utilization = settlementReadiness != null ? settlementReadiness.utilization(advance) : null;
         if (utilization != null) {
             settlementReadiness.assertHasLinkedExpense(utilization, "settling it");
+            settlementReadiness.assertCardReturned(advance, "settling this advance");
         } else if (adjustmentRepository.findByCashAdvance_AdvanceId(advance.getAdvanceId()).stream().noneMatch(a -> a.isActive())) {
             throw new BusinessRuleViolationException("Link at least one expense to this advance before settling it. "
                     + "Without a linked expense, the advance cannot be closed.");

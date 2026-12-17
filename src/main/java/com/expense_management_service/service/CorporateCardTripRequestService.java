@@ -8,7 +8,11 @@ import com.expense_management_service.dto.response.CorporateCardRequestDetails;
 import com.expense_management_service.dto.response.CorporateCardTripRequestStatus;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
 
+import com.expense_management_service.entity.CorporateCardAssignment;
+
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -99,4 +103,24 @@ public interface CorporateCardTripRequestService {
      * employee is told and may ask again, which sends it back to the manager. Recorded as an audit row only.
      */
     CorporateCardPendingRequest financeDecline(UUID requestId, String note);
+
+    /**
+     * Finance: every request from the last 60 days that reached Finance (manager approved), whatever happened next:
+     * still waiting, declined, or given a card ({@code CARD_ASSIGNED}, with the card). Newest first.
+     */
+    List<CorporateCardPendingRequest> financeRequestHistory();
+
+    /**
+     * Reporting manager: every request from the caller's direct reports in the last 60 days, whatever its stage
+     * (waiting for them, approved, rejected, declined by Finance or given a card). Newest first.
+     */
+    List<CorporateCardPendingRequest> managerRequestHistory();
+
+    /**
+     * The upcoming-trip request each of these holdings was given for, keyed by assignment id. A card issued for an
+     * upcoming trip has no report or advance to link to, so this is how Finance still sees which trip it is for.
+     * Holdings already linked to a trip, or that serve no upcoming-trip request, are left out. The trip comes back as
+     * type {@code UPCOMING_TRIP}, its id the request id.
+     */
+    Map<UUID, CorporateCardTripResponse> plannedTripsOf(Collection<CorporateCardAssignment> holdings);
 }

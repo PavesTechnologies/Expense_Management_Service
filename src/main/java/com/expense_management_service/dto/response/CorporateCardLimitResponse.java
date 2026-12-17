@@ -14,6 +14,7 @@ import java.util.UUID;
  * @param spent      everything charged on the card during this holding, on any of the employee's reports
  * @param remaining  {@code spendLimit - spent}, never below zero
  * @param overBy     how far {@code spent} is above the limit; zero when within it
+ * @param overLimitReason the employee's reason for going over the limit, given when submitting the report (null if none)
  */
 public record CorporateCardLimitResponse(
         UUID assignmentId,
@@ -28,6 +29,7 @@ public record CorporateCardLimitResponse(
         BigDecimal remaining,
         BigDecimal overBy,
         boolean overLimit,
-        String currencyCode
+        String currencyCode,
+        String overLimitReason
 ) {
 }

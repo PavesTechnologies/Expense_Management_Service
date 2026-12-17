@@ -12,5 +12,7 @@ public enum CorporateCardRequestStage {
     /** Approved by the reporting manager (or sent straight on when the employee has none); waiting for Finance. */
     PENDING_FINANCE,
     /** Rejected by the reporting manager. The employee can ask again. */
-    MANAGER_REJECTED
+    MANAGER_REJECTED,
+    /** Approved by the manager, then declined by Finance with a reason (e.g. no card available). The employee can ask again. */
+    FINANCE_DECLINED
 }

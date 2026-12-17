@@ -555,6 +555,76 @@ class CorporateCardTripRequestServiceImplTest {
     }
 
     @Test
+    void financeDecline_needsReason_tellsEmployee_andDropsOffFinanceList() {
+        withManager();
+        AuditLog request = plannedRow("2026-12-10", "2026-12-12", NOW.minusHours(3));
+        AuditLog approval = approved(request);
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(request.getEntityId())))
+                .thenReturn(List.of(approval, request));
+        actAs("FIN01");
+
+        assertThatThrownBy(() -> service.financeDecline(request.getEntityId(), " "))
+                .isInstanceOf(IllegalArgumentException.class);
+        service.financeDecline(request.getEntityId(), "No pooled card free those dates");
+
+        ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
+        verify(auditLogRepository).save(audit.capture());
+        AuditLog decline = audit.getValue();
+        assertThat(decline.getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION_FINANCE_DECLINED);
+        assertThat(decline.getReason()).isEqualTo("No pooled card free those dates");
+        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
+        verify(notificationService).notifyEmployee(eq(EMP), draft.capture());
+        assertThat(draft.getValue().message()).contains("No pooled card free those dates");
+
+        // Once declined: off Finance's list, the stage says so, and Finance cannot decline it twice.
+        decline.setEntityId(request.getEntityId());
+        decline.setPerformedAt(NOW.minusMinutes(5));
+        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new PageImpl<>(List.of(decline, approval, request)));
+        assertThat(service.pendingRequests()).isEmpty();
+        assertThat(CorporateCardTripRequestServiceImpl.approvalOf(List.of(decline, approval, request)).stage())
+                .isEqualTo(CorporateCardRequestStage.FINANCE_DECLINED);
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(request.getEntityId())))
+                .thenReturn(List.of(decline, approval, request));
+        assertThatThrownBy(() -> service.financeDecline(request.getEntityId(), "again"))
+                .isInstanceOf(BusinessRuleViolationException.class);
+    }
+
+    @Test
+    void financeDecline_refusedWhileStillWithTheManager() {
+        withManager();
+        AuditLog request = plannedRow("2026-12-10", "2026-12-12", NOW.minusHours(3));
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(request.getEntityId())))
+                .thenReturn(List.of(request));
+        assertThatThrownBy(() -> service.financeDecline(request.getEntityId(), "No card"))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("reporting manager");
+    }
+
+    @Test
+    void askingAgainAfterFinanceDeclined_goesBackToTheManager() {
+        AuditLog request = plannedRow("2026-12-10", "2026-12-12", NOW.minusHours(5));
+        AuditLog approval = approved(request);
+        AuditLog decline = AuditLog.builder().entityId(request.getEntityId())
+                .action(CorporateCardTripRequestServiceImpl.ACTION_FINANCE_DECLINED).reason("No card")
+                .performedAt(NOW.minusHours(4)).build();
+        AuditLog again = AuditLog.builder().entityId(request.getEntityId())
+                .action(CorporateCardTripRequestServiceImpl.ACTION_PLANNED).performedAt(NOW.minusHours(1)).build();
+        assertThat(CorporateCardTripRequestServiceImpl.approvalOf(List.of(again, decline, approval, request)).stage())
+                .isEqualTo(CorporateCardRequestStage.PENDING_MANAGER);
+    }
+
+    @Test
+    void awaitingManager_listsOnlyUndecidedRequests() {
+        withManager();
+        AuditLog undecided = plannedRow("2026-12-10", "2026-12-12", NOW.minusHours(3));
+        AuditLog approvedOne = plannedRow("2026-12-14", "2026-12-15", NOW.minusHours(2));
+        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new PageImpl<>(List.of(approved(approvedOne), approvedOne, undecided)));
+        assertThat(service.awaitingManagerRequests()).extracting(r -> r.requestId()).containsExactly(undecided.getEntityId());
+    }
+
+    @Test
     void reminderAfterManagerApproved_goesToFinance() {
         withManager();
         AuditLog earlier = AuditLog.builder().entityId(report.getReportId()).action(CorporateCardTripRequestServiceImpl.ACTION)

@@ -4,6 +4,7 @@ import com.expense_management_service.dto.request.CorporateCardPlannedTripReques
 import com.expense_management_service.dto.request.CorporateCardTripRequest;
 import com.expense_management_service.dto.response.CorporateCardPendingRequest;
 import com.expense_management_service.dto.response.CorporateCardPlannedTripResponse;
+import com.expense_management_service.dto.response.CorporateCardRequestDetails;
 import com.expense_management_service.dto.response.CorporateCardTripRequestStatus;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
 
@@ -61,6 +62,13 @@ public interface CorporateCardTripRequestService {
     CorporateCardPlannedTripResponse plannedRequest(UUID requestId);
 
     /**
+     * Any card request (upcoming trip, or a cash advance / expense report id) on its own page: what was asked, the
+     * manager's and Finance's decisions, and the card assigned for it. Without the card's expenses: the caller adds them
+     * from {@code assignmentId}. Only for the employee, their reporting manager, Finance and Admin.
+     */
+    CorporateCardRequestDetails details(UUID requestId);
+
+    /**
      * Requests from the last 60 days approved by the reporting manager and still waiting for a card, oldest first: no
      * card assigned for them since the request, and the trip neither ended nor closed. One row per trip (its latest
      * request).
@@ -79,4 +87,16 @@ public interface CorporateCardTripRequestService {
      * {@link #managerPendingRequests}.
      */
     CorporateCardPendingRequest decide(UUID requestId, boolean approve, String note);
+
+    /**
+     * Finance: requests still with the employees' reporting managers (not yet approved), oldest first, so Finance can
+     * see what is coming. Read only; same window and "still open" rules as {@link #pendingRequests}.
+     */
+    List<CorporateCardPendingRequest> awaitingManagerRequests();
+
+    /**
+     * Finance declines a request the manager approved (for example, no card is available). A reason is required; the
+     * employee is told and may ask again, which sends it back to the manager. Recorded as an audit row only.
+     */
+    CorporateCardPendingRequest financeDecline(UUID requestId, String note);
 }

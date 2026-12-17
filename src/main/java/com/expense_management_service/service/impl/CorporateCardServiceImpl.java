@@ -9,6 +9,7 @@ import com.expense_management_service.dto.request.CorporateCardRequest;
 import com.expense_management_service.dto.request.CorporateCardSpendLimitRequest;
 import com.expense_management_service.dto.request.CorporateCardStatusRequest;
 import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
+import com.expense_management_service.dto.response.CardCostCenterResponse;
 import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
 import com.expense_management_service.dto.response.CorporateCardLimitResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
@@ -20,6 +21,7 @@ import com.expense_management_service.entity.AuditLog;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.entity.CostCenter;
 import com.expense_management_service.entity.Currency;
 import com.expense_management_service.entity.EmployeeCache;
 import com.expense_management_service.entity.ExpenseLineItem;
@@ -35,6 +37,7 @@ import com.expense_management_service.repository.AuditLogRepository;
 import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.repository.CorporateCardAssignmentRepository;
 import com.expense_management_service.repository.CorporateCardRepository;
+import com.expense_management_service.repository.CostCenterRepository;
 import com.expense_management_service.repository.CurrencyRepository;
 import com.expense_management_service.repository.EmployeeCacheRepository;
 import com.expense_management_service.repository.ExpenseLineItemRepository;
@@ -152,6 +155,12 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     @Autowired(required = false)
     private DelegationService delegationService;
 
+    /** Cost centers for a card's default cost center. Optional so tests that build this service by hand keep working. */
+    @Autowired(required = false)
+    private CostCenterRepository costCenterRepository;
+
+    private static final String COST_CENTER_ACTIVE = "ACTIVE";
+
     static final String EVENT_LIMIT_CHANGED = "CORPORATE_CARD_LIMIT_CHANGED";
 
     // ------------------------------------------------------------------ master
@@ -164,6 +173,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         CorporateCard card = new CorporateCard();
         mapper.applyRequest(card, request);
         card.setCurrency(findCurrency(request.currencyId()));
+        card.setCostCenter(findCardCostCenter(request, null));
         card.setStatus(CorporateCardStatus.ACTIVE);
         card.setCreatedBy(currentUserService.getActorId());
         // Fill the legacy NOT NULL gl_account_id column (see CorporateCard#legacyGlAccountId).
@@ -194,8 +204,10 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         }
 
         String before = describe(card);
+        UUID previousCostCenterId = card.getCostCenter() != null ? card.getCostCenter().getCostCenterId() : null;
         mapper.applyRequest(card, request);
         card.setCurrency(findCurrency(request.currencyId()));
+        card.setCostCenter(findCardCostCenter(request, previousCostCenterId));
 
         CorporateCard saved = cardRepository.save(card);
         audit(cardId, "CORPORATE_CARD_UPDATED", before, describe(saved), null);
@@ -314,6 +326,18 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         LocalDate from = request.assignedFrom();
         // A named card stays with its holder: it is never tied to a trip and is never due back.
         boolean named = card.getCardType() == CorporateCardType.INDIVIDUAL;
+        // ...and it is mapped to one employee only: an employee holds at most one named card at a time.
+        if (named) {
+            assignmentRepository.findByEmployeeIdInAndAssignedToIsNull(List.of(employeeId)).stream()
+                    .filter(a -> a.getCard() != null && a.getCard().getCardType() == CorporateCardType.INDIVIDUAL)
+                    .filter(a -> !cardId.equals(a.getCard().getCardId()))
+                    .findFirst()
+                    .ifPresent(held -> {
+                        throw new BusinessRuleViolationException(fullName(employee) + " already holds the named card "
+                                + held.getCard().displayLabel() + ". An employee can hold only one named card."
+                                + " Return that card first (with the reason) to issue this one.");
+                    });
+        }
         UUID tripReportId = named ? null : request.tripReportId();
         UUID tripCashAdvanceId = named ? null : request.tripCashAdvanceId();
         CorporateCardTripResponse trip = resolveTrip(tripReportId, tripCashAdvanceId, employeeId, fullName(employee));
@@ -411,6 +435,12 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         }
 
         String reason = request == null ? null : trimToNull(request.reason());
+        // A named card stays with its holder until they leave or change role, so taking it back needs a reason.
+        if (card.getCardType() == CorporateCardType.INDIVIDUAL && reason == null) {
+            throw new IllegalArgumentException("Card " + card.displayLabel() + " is a named card, mapped to "
+                    + employeeName(holder.getEmployeeId()) + ". Give the reason it is taken back, e.g. the employee is"
+                    + " leaving, their role changed, or the card is being reassigned.");
+        }
         holder.setAssignedTo(returnDate);
         holder.setUnassignedBy(currentUserService.getActorId());
         holder.setUnassignedAt(LocalDateTime.now(clock));
@@ -658,8 +688,12 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                     BigDecimal spent = a.isCurrent() || a.getSpendLimit() != null ? spentDuring(a) : null;
                     // Only for the owner's own list (not when a report asks which card it may use).
                     List<String> blockers = a.isCurrent() && forReport == null ? returnBlockers(a) : null;
-                    return mapper.toEmployeeResponse(a, onDate != null && reason == null, trip, reason,
-                            handBacks.get(a.getAssignmentId()), spent, baseCurrencyCode, blockers);
+                    boolean selectable = onDate != null && reason == null;
+                    // Only for a card that can be chosen: it is what the expense line's cost center is prefilled with.
+                    DefaultCostCenter costCenter = selectable ? defaultCostCenter(a.getCard(), a, a.getEmployeeId(), forReport) : null;
+                    return mapper.toEmployeeResponse(a, selectable, trip, reason,
+                            handBacks.get(a.getAssignmentId()), spent, baseCurrencyCode, blockers,
+                            costCenter == null ? null : CorporateCardMapper.costCenter(costCenter.costCenter(), costCenter.source()));
                 })
                 .sorted(Comparator.comparing(EmployeeCorporateCardResponse::selectable).reversed()
                         .thenComparing(Comparator.comparing(EmployeeCorporateCardResponse::current).reversed()))
@@ -701,6 +735,19 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         ExpenseReport report = expenseReportRepository.findById(reportId)
                 .orElseThrow(() -> new ResourceNotFoundException("ExpenseReport not found with id: " + reportId));
         assertCanSeeReportCards(report);
+        return limitsOf(report);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public boolean isOverCardLimit(UUID reportId) {
+        return expenseReportRepository.findById(reportId)
+                .map(r -> limitsOf(r).stream().anyMatch(CorporateCardLimitResponse::overLimit))
+                .orElse(false);
+    }
+
+    private List<CorporateCardLimitResponse> limitsOf(ExpenseReport report) {
+        UUID reportId = report.getReportId();
         String owner = report.getEmployeeId();
         if (owner == null) {
             return List.of();
@@ -714,20 +761,30 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                         && a.covers(l.getExpenseDate())))
                 .toList();
         Map<UUID, CorporateCardTripResponse> trips = tripsOf(holdings);
+        String reason = overLimitReason(reportId);
         return holdings.stream()
-                .map(a -> toLimit(a, trips.get(a.getAssignmentId())))
+                .map(a -> toLimit(a, trips.get(a.getAssignmentId()), reason))
                 .sorted(Comparator.comparing(CorporateCardLimitResponse::assignedFrom, Comparator.nullsLast(Comparator.naturalOrder())))
                 .toList();
     }
 
-    private CorporateCardLimitResponse toLimit(CorporateCardAssignment a, CorporateCardTripResponse trip) {
+    /** The employee's latest reason for going over the limit on this report, given when submitting it; null if none. */
+    private String overLimitReason(UUID reportId) {
+        return auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc("ExpenseReport",
+                        OVER_LIMIT_REASON_ACTION, List.of(reportId)).stream()
+                .map(AuditLog::getNewValue)
+                .filter(Objects::nonNull)
+                .findFirst().orElse(null);
+    }
+
+    private CorporateCardLimitResponse toLimit(CorporateCardAssignment a, CorporateCardTripResponse trip, String reason) {
         BigDecimal limit = a.getSpendLimit();
         BigDecimal spent = spentDuring(a);
         BigDecimal remaining = limit == null ? null : limit.subtract(spent).max(BigDecimal.ZERO);
         BigDecimal overBy = limit == null ? null : spent.subtract(limit).max(BigDecimal.ZERO);
         return new CorporateCardLimitResponse(a.getAssignmentId(), a.getCard().getCardId(), a.getCard().displayLabel(),
                 a.getEmployeeId(), a.getAssignedFrom(), a.getAssignedTo(), trip, limit, spent, remaining, overBy,
-                overBy != null && overBy.signum() > 0, baseCurrencyCode);
+                overBy != null && overBy.signum() > 0, baseCurrencyCode, reason);
     }
 
     /** Charged on the card by its holder during this holding (base currency); zero when nothing. */
@@ -842,6 +899,116 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                     + " and cannot be chosen on an expense.");
         }
         return card;
+    }
+
+    // ------------------------------------------------------------------ cost center
+
+    @Override
+    @Transactional(readOnly = true)
+    public CostCenter defaultCostCenterForLine(CorporateCard card, ExpenseReport report, String ownerEmployeeId,
+                                               LocalDate expenseDate) {
+        if (card == null) {
+            return null;
+        }
+        CorporateCardAssignment holding = ownerEmployeeId == null || expenseDate == null ? null
+                : assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(ownerEmployeeId).stream()
+                .filter(a -> a.getCard() != null && card.getCardId().equals(a.getCard().getCardId()) && a.covers(expenseDate))
+                .findFirst().orElse(null);
+        DefaultCostCenter result = defaultCostCenter(card, holding, ownerEmployeeId, report);
+        return result == null ? null : result.costCenter();
+    }
+
+    /** A cost center and where it came from (a {@link CardCostCenterResponse} source). */
+    private record DefaultCostCenter(CostCenter costCenter, String source) {
+    }
+
+    /**
+     * What spend on {@code card} defaults to (null when nothing can be worked out):
+     * <ul>
+     *   <li>Named card: the holder's home cost center, i.e. an active cost center of their department.</li>
+     *   <li>Pooled card with its own (active) cost center: that one.</li>
+     *   <li>Pooled card without one: the cost center of the trip it is checked out for ({@code holding}'s trip report
+     *       or cash advance), else the cost center of {@code report}, the trip's expense report.</li>
+     * </ul>
+     */
+    private DefaultCostCenter defaultCostCenter(CorporateCard card, CorporateCardAssignment holding, String holderId,
+                                                ExpenseReport report) {
+        if (card.getCardType() == CorporateCardType.INDIVIDUAL) {
+            CostCenter home = homeCostCenter(holderId, report);
+            return home == null ? null : new DefaultCostCenter(home, CardCostCenterResponse.HOME);
+        }
+        if (isActiveCostCenter(card.getCostCenter())) {
+            return new DefaultCostCenter(card.getCostCenter(), CardCostCenterResponse.CARD);
+        }
+        CostCenter trip = tripCostCenter(holding, report);
+        return trip == null ? null : new DefaultCostCenter(trip, CardCostCenterResponse.TRIP);
+    }
+
+    /**
+     * The employee's home cost center: an active cost center of their department. When the department has several,
+     * the report's own cost center if it is one of them, else the first by code.
+     */
+    private CostCenter homeCostCenter(String employeeId, ExpenseReport report) {
+        if (costCenterRepository == null || employeeId == null) {
+            return null;
+        }
+        String department = employeeCacheRepository.findByEmployeeId(employeeId)
+                .map(EmployeeCache::getDepartmentUuid).orElse(null);
+        if (department == null || department.isBlank()) {
+            return null;
+        }
+        UUID departmentUuid;
+        try {
+            departmentUuid = UUID.fromString(department.trim());
+        } catch (IllegalArgumentException e) {
+            log.warn("EmployeeCache.departmentUuid '{}' of {} is not a valid UUID", department, employeeId);
+            return null;
+        }
+        List<CostCenter> home = costCenterRepository.findByDepartmentUuidOrderByCostCenterCodeAsc(departmentUuid).stream()
+                .filter(CorporateCardServiceImpl::isActiveCostCenter).toList();
+        CostCenter reportCostCenter = report != null ? report.getCostCenter() : null;
+        if (reportCostCenter != null && home.stream().anyMatch(cc -> cc.getCostCenterId().equals(reportCostCenter.getCostCenterId()))) {
+            return reportCostCenter;
+        }
+        return home.isEmpty() ? null : home.get(0);
+    }
+
+    /** The cost center of the trip a pooled card is checked out for, else of {@code report}; null when neither has one. */
+    private CostCenter tripCostCenter(CorporateCardAssignment holding, ExpenseReport report) {
+        if (holding != null && holding.getTripReportId() != null) {
+            ExpenseReport trip = report != null && holding.getTripReportId().equals(report.getReportId()) ? report
+                    : expenseReportRepository.findById(holding.getTripReportId()).orElse(null);
+            if (trip != null && isActiveCostCenter(trip.getCostCenter())) {
+                return trip.getCostCenter();
+            }
+        } else if (holding != null && holding.getTripCashAdvanceId() != null) {
+            CostCenter advance = cashAdvanceRepository.findById(holding.getTripCashAdvanceId())
+                    .map(CashAdvance::getCostCenter).orElse(null);
+            if (isActiveCostCenter(advance)) {
+                return advance;
+            }
+        }
+        return report != null && isActiveCostCenter(report.getCostCenter()) ? report.getCostCenter() : null;
+    }
+
+    /** A pooled card's dedicated cost center from the form: must be active unless it is the one the card already had. */
+    private CostCenter findCardCostCenter(CorporateCardRequest request, UUID previousCostCenterId) {
+        if (request.cardType() == CorporateCardType.INDIVIDUAL || request.costCenterId() == null) {
+            return null;
+        }
+        if (costCenterRepository == null) {
+            throw new IllegalStateException("Cost centers are not available");
+        }
+        CostCenter cc = costCenterRepository.findById(request.costCenterId())
+                .orElseThrow(() -> new ResourceNotFoundException("Cost center not found with id: " + request.costCenterId()));
+        if (!isActiveCostCenter(cc) && !cc.getCostCenterId().equals(previousCostCenterId)) {
+            throw new BusinessRuleViolationException("Cost center " + cc.getCostCenterCode() + " is not Active and cannot be chosen.");
+        }
+        return cc;
+    }
+
+    private static boolean isActiveCostCenter(CostCenter cc) {
+        return cc != null && COST_CENTER_ACTIVE.equalsIgnoreCase(cc.getStatus());
     }
 
     // ------------------------------------------------------------------ helpers
@@ -1110,7 +1277,8 @@ public class CorporateCardServiceImpl implements CorporateCardService {
 
     private String describe(CorporateCard card) {
         return card.displayLabel() + ", type " + card.getCardType()
-                        + ", limit " + (card.getCreditLimit() != null ? card.getCreditLimit().toPlainString() : "-");
+                        + ", limit " + (card.getCreditLimit() != null ? card.getCreditLimit().toPlainString() : "-")
+                        + ", cost center " + (card.getCostCenter() != null ? card.getCostCenter().getCostCenterCode() : "-");
     }
 
     // ------------------------------------------------------------------ return tracking

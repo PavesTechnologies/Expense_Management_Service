@@ -146,4 +146,12 @@ class CashAdvanceAllocationRulesTest {
         assertEquals("Client visit to Chennai office, separate trip",
                 CashAdvanceAllocationRules.validJustification(false, "Client visit to Chennai office, separate trip"));
     }
+
+    @Test
+    void corporateCardIsNeverACashAdvance() {
+        BusinessRuleViolationException ex = assertThrows(BusinessRuleViolationException.class,
+                () -> CashAdvanceServiceImpl.refuseCardAsAdvance(CashAdvanceRequestType.CORPORATE_CARD));
+        assertTrue(ex.getMessage().contains("card request"));
+        assertDoesNotThrow(() -> CashAdvanceServiceImpl.refuseCardAsAdvance(CashAdvanceRequestType.COMPLETE_NEW));
+    }
 }

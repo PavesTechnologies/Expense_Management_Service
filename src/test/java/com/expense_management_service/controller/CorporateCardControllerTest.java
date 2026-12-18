@@ -29,6 +29,7 @@ import static com.expense_management_service.security.RoleConstants.ROLE_FINANCE
 import static com.expense_management_service.security.RoleConstants.ROLE_GENERAL;
 import static com.expense_management_service.security.RoleConstants.ROLE_MANAGER;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -52,6 +53,9 @@ class CorporateCardControllerTest {
 
     @MockitoBean
     private CorporateCardTripRequestService tripRequestService;
+
+    @MockitoBean
+    private com.expense_management_service.service.CashAdvanceService cashAdvanceService;
 
     @MockitoBean
     private JwtDecoder jwtDecoder;
@@ -132,11 +136,23 @@ class CorporateCardControllerTest {
     }
 
     @Test
-    void blockCloseAndDelete_stillForbiddenForFinanceExecutive() throws Exception {
+    void hotlistAndReactivate_allowedForFinanceExecutive() throws Exception {
+        String base = "/xms/admin/corporate-cards/" + UUID.randomUUID();
+        SimpleGrantedAuthority role = new SimpleGrantedAuthority(ROLE_FINANCE_EXECUTIVE);
+        for (String to : List.of("BLOCKED", "ACTIVE")) {
+            mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(base + "/status")
+                            .with(jwt().authorities(role)).contentType("application/json")
+                            .content("{\"status\":\"" + to + "\",\"reason\":\"lost\"}"))
+                    .andExpect(status().isOk());
+        }
+    }
+
+    @Test
+    void cancelAndDelete_stillForbiddenForFinanceExecutive() throws Exception {
         String base = "/xms/admin/corporate-cards/" + UUID.randomUUID();
         SimpleGrantedAuthority role = new SimpleGrantedAuthority(ROLE_FINANCE_EXECUTIVE);
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(base + "/status")
-                        .with(jwt().authorities(role)).contentType("application/json").content("{\"status\":\"BLOCKED\",\"reason\":\"lost\"}"))
+                        .with(jwt().authorities(role)).contentType("application/json").content("{\"status\":\"CLOSED\",\"reason\":\"lost\"}"))
                 .andExpect(status().isForbidden());
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(base).with(jwt().authorities(role)))
                 .andExpect(status().isForbidden());
@@ -203,6 +219,25 @@ class CorporateCardControllerTest {
     }
 
     @Test
+    void financeDeclineAndAwaitingManager_forFinanceOnly() throws Exception {
+        SimpleGrantedAuthority employee = new SimpleGrantedAuthority(ROLE_GENERAL);
+        String decline = "/xms/admin/corporate-cards/requests/" + UUID.randomUUID() + "/decline";
+        mockMvc.perform(post(decline).with(jwt().authorities(employee))
+                        .contentType("application/json").content("{\"note\":\"No card\"}"))
+                .andExpect(status().isForbidden());
+        for (String role : List.of(ROLE_ADMIN, ROLE_FINANCE, ROLE_FINANCE_EXECUTIVE)) {
+            mockMvc.perform(post(decline).with(jwt().authorities(new SimpleGrantedAuthority(role)))
+                            .contentType("application/json").content("{\"note\":\"No card\"}"))
+                    .andExpect(status().isOk());
+        }
+        mockMvc.perform(get("/xms/admin/corporate-cards/requests/awaiting-manager").with(jwt().authorities(employee)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/xms/admin/corporate-cards/requests/awaiting-manager")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_FINANCE_EXECUTIVE))))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     void upcomingTripRequest_needsPurpose() throws Exception {
         mockMvc.perform(post("/xms/employee/corporate-cards/requests/planned")
                         .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL)))
@@ -223,5 +258,68 @@ class CorporateCardControllerTest {
     @Test
     void unauthenticated_isRejected() throws Exception {
         mockMvc.perform(get("/xms/admin/corporate-cards")).andExpect(status().isUnauthorized());
+    }
+
+    // ---------------------------------------------------------------- spending limit
+
+    @Test
+    void changeSpendLimit_allowedForFinance_forbiddenForEmployee_andNeedsReason() throws Exception {
+        UUID cardId = UUID.randomUUID();
+        when(corporateCardService.changeSpendLimit(eq(cardId), any())).thenReturn(sample());
+        String ok = "{\"spendLimit\":50000,\"reason\":\"Trip extended\"}";
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .put("/xms/admin/corporate-cards/" + cardId + "/spend-limit")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_FINANCE)))
+                        .contentType("application/json").content(ok))
+                .andExpect(status().isOk());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .put("/xms/admin/corporate-cards/" + cardId + "/spend-limit")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL)))
+                        .contentType("application/json").content(ok))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .put("/xms/admin/corporate-cards/" + cardId + "/spend-limit")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_FINANCE)))
+                        .contentType("application/json").content("{\"spendLimit\":-5,\"reason\":\"x\"}"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void limitsForReport_returnsRowsForAnyStaffRole() throws Exception {
+        UUID reportId = UUID.randomUUID();
+        when(corporateCardService.limitsForReport(reportId)).thenReturn(List.of(
+                new com.expense_management_service.dto.response.CorporateCardLimitResponse(UUID.randomUUID(), UUID.randomUUID(),
+                        "HDFC Bank VISA •••• 4321 (Travel Pool 1)", "5100014", java.time.LocalDate.of(2026, 12, 5), null, null,
+                        new java.math.BigDecimal("40000"), new java.math.BigDecimal("43500"), java.math.BigDecimal.ZERO,
+                        new java.math.BigDecimal("3500"), true, "INR", null)));
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .get("/xms/employee/corporate-cards/limits").param("reportId", reportId.toString())
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_MANAGER))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].overLimit").value(true))
+                .andExpect(jsonPath("$.data[0].overBy").value(3500));
+    }
+
+    @Test
+    void advanceCardHistory_checksAdvanceAccessFirst_thenReturnsHistory() throws Exception {
+        UUID advanceId = UUID.randomUUID();
+        when(tripRequestService.advanceCardHistory(advanceId)).thenReturn(null);
+        mockMvc.perform(get("/xms/employee/corporate-cards/advances/" + advanceId + "/history")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_MANAGER))))
+                .andExpect(status().isOk());
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(cashAdvanceService, tripRequestService);
+        order.verify(cashAdvanceService).getById(advanceId);
+        order.verify(tripRequestService).advanceCardHistory(advanceId);
+    }
+
+    @Test
+    void advanceCardHistory_refusedWhenAdvanceNotVisible() throws Exception {
+        UUID advanceId = UUID.randomUUID();
+        when(cashAdvanceService.getById(advanceId)).thenThrow(
+                new com.expense_management_service.common.exception.ResourceNotFoundException("Cash advance not found"));
+        mockMvc.perform(get("/xms/employee/corporate-cards/advances/" + advanceId + "/history")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL))))
+                .andExpect(status().isNotFound());
+        org.mockito.Mockito.verifyNoInteractions(tripRequestService);
     }
 }

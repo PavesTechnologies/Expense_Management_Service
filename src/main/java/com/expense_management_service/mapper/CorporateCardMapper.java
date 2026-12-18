@@ -1,6 +1,7 @@
 package com.expense_management_service.mapper;
 
 import com.expense_management_service.dto.request.CorporateCardRequest;
+import com.expense_management_service.dto.response.CardCostCenterResponse;
 import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
@@ -8,6 +9,7 @@ import com.expense_management_service.dto.response.CorporateCardUsageResponse;
 import com.expense_management_service.dto.response.EmployeeCorporateCardResponse;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.entity.CostCenter;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDate;
@@ -41,6 +43,14 @@ public class CorporateCardMapper {
     public CorporateCardResponse toResponse(CorporateCard card, CorporateCardAssignment current, String holderName,
                                             CorporateCardTripResponse trip, LocalDate today,
                                             java.time.LocalDateTime handBackReportedAt) {
+        return toResponse(card, current, holderName, trip, today, handBackReportedAt, null);
+    }
+
+    /** As above, with what has been charged on the card ({@code spend}, null when not computed). */
+    public CorporateCardResponse toResponse(CorporateCard card, CorporateCardAssignment current, String holderName,
+                                            CorporateCardTripResponse trip, LocalDate today,
+                                            java.time.LocalDateTime handBackReportedAt,
+                                            CorporateCardResponse.Spend spend) {
         var currency = card.getCurrency();
         return new CorporateCardResponse(
                 card.getCardId(),
@@ -59,10 +69,32 @@ public class CorporateCardMapper {
                 card.displayLabel(),
                 current == null ? null : new CorporateCardResponse.Holder(current.getAssignmentId(),
                         current.getEmployeeId(), holderName, current.getAssignedFrom(),
-                        trip, current.getExpectedReturnDate(), isOverdue(current, today), handBackReportedAt),
+                        trip, current.getExpectedReturnDate(), isOverdue(current, today), handBackReportedAt,
+                        current.getSpendLimit()),
                 card.getCreatedBy(),
                 card.getCreatedAt(),
-                card.getUpdatedAt());
+                card.getUpdatedAt(),
+                spend,
+                cardCostCenter(card));
+    }
+
+    /**
+     * Where the card itself says its spend goes: HOME for a named card (the holder's home cost center, so no id here),
+     * CARD for a pooled card with its own cost center, TRIP for a pooled card without one.
+     */
+    public static CardCostCenterResponse cardCostCenter(CorporateCard card) {
+        if (card.getCardType() == com.expense_management_service.enums.CorporateCardType.INDIVIDUAL) {
+            return new CardCostCenterResponse(null, null, null, CardCostCenterResponse.HOME);
+        }
+        if (card.getCostCenter() != null) {
+            return costCenter(card.getCostCenter(), CardCostCenterResponse.CARD);
+        }
+        return new CardCostCenterResponse(null, null, null, CardCostCenterResponse.TRIP);
+    }
+
+    public static CardCostCenterResponse costCenter(CostCenter cc, String source) {
+        return cc == null ? null
+                : new CardCostCenterResponse(cc.getCostCenterId(), cc.getCostCenterCode(), cc.getCostCenterName(), source);
     }
 
     public CorporateCardAssignmentResponse toAssignmentResponse(CorporateCardAssignment a, String employeeName) {
@@ -90,7 +122,11 @@ public class CorporateCardMapper {
                 trip,
                 a.getExpectedReturnDate(),
                 isOverdue(a, today),
-                usage == null ? List.of() : usage);
+                usage == null ? List.of() : usage,
+                a.getSpendLimit(),
+                usage == null ? null : usage.stream()
+                        .map(u -> u.amount() == null ? java.math.BigDecimal.ZERO : u.amount())
+                        .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add));
     }
 
     public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable) {
@@ -105,6 +141,34 @@ public class CorporateCardMapper {
     public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable,
                                                             CorporateCardTripResponse trip, String unavailableReason,
                                                             java.time.LocalDateTime handBackReportedAt) {
+        return toEmployeeResponse(a, selectable, trip, unavailableReason, handBackReportedAt, null, null);
+    }
+
+    /** As above, with what was charged during this holding ({@code spent}, null when not computed) in {@code currencyCode}. */
+    public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable,
+                                                            CorporateCardTripResponse trip, String unavailableReason,
+                                                            java.time.LocalDateTime handBackReportedAt,
+                                                            java.math.BigDecimal spent, String currencyCode) {
+        return toEmployeeResponse(a, selectable, trip, unavailableReason, handBackReportedAt, spent, currencyCode, null);
+    }
+
+    /** As above, with why the holder cannot hand the card back yet ({@code returnBlockers}, null when not checked). */
+    public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable,
+                                                            CorporateCardTripResponse trip, String unavailableReason,
+                                                            java.time.LocalDateTime handBackReportedAt,
+                                                            java.math.BigDecimal spent, String currencyCode,
+                                                            java.util.List<String> returnBlockers) {
+        return toEmployeeResponse(a, selectable, trip, unavailableReason, handBackReportedAt, spent, currencyCode,
+                returnBlockers, null);
+    }
+
+    /** As above, with the cost center an expense on this card defaults to ({@code defaultCostCenter}, null when none). */
+    public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable,
+                                                            CorporateCardTripResponse trip, String unavailableReason,
+                                                            java.time.LocalDateTime handBackReportedAt,
+                                                            java.math.BigDecimal spent, String currencyCode,
+                                                            java.util.List<String> returnBlockers,
+                                                            CardCostCenterResponse defaultCostCenter) {
         CorporateCard card = a.getCard();
         return new EmployeeCorporateCardResponse(
                 card.getCardId(),
@@ -123,12 +187,19 @@ public class CorporateCardMapper {
                 trip,
                 a.getExpectedReturnDate(),
                 selectable ? null : unavailableReason,
-                a.isCurrent() ? handBackReportedAt : null);
+                a.isCurrent() ? handBackReportedAt : null,
+                a.getSpendLimit(),
+                spent,
+                currencyCode,
+                a.isCurrent() ? returnBlockers : null,
+                defaultCostCenter);
     }
 
     /** Still held after the day it was due back. False when no date was given or {@code today} is unknown. */
+    /** Only pooled cards can be overdue: a named card stays with its holder, whatever return date an old row carries. */
     public static boolean isOverdue(CorporateCardAssignment a, LocalDate today) {
         return a != null && a.isCurrent() && today != null && a.getExpectedReturnDate() != null
+                && (a.getCard() == null || a.getCard().getCardType() != com.expense_management_service.enums.CorporateCardType.INDIVIDUAL)
                 && today.isAfter(a.getExpectedReturnDate());
     }
 

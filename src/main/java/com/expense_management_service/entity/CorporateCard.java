@@ -71,6 +71,17 @@ public class CorporateCard {
     @ToString.Exclude
     private UUID legacyGlAccountId;
 
+    /**
+     * Dedicated cost center of a pooled card (e.g. a "Marketing Events" card always bills Marketing). Optional, and only
+     * for {@link CorporateCardType#SHARED_POOL}: when null, a pooled card's spend takes the cost center of the trip it
+     * is checked out for. A named ({@link CorporateCardType#INDIVIDUAL}) card never carries one: its spend takes the
+     * holder's home cost center. See {@code CorporateCardServiceImpl#defaultCostCenter}.
+     */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "cost_center_id")
+    @ToString.Exclude
+    private CostCenter costCenter;
+
     @Column(name = "credit_limit", precision = 19, scale = 4)
     private BigDecimal creditLimit;
 

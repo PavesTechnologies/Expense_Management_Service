@@ -82,6 +82,14 @@ public class CorporateCardAssignment {
     @Column(name = "expected_return_date")
     private LocalDate expectedReturnDate;
 
+    /**
+     * Most that may be charged on the card during this assignment, in the organization base currency. Pre-filled from
+     * the amount the employee asked for on the card request; Finance may lower or raise it. Null means no limit.
+     * Going over it does not stop an expense from being saved: reviewers see the card as over its limit.
+     */
+    @Column(name = "spend_limit", precision = 19, scale = 4)
+    private java.math.BigDecimal spendLimit;
+
     /** True when the assignment names a trip, so the card may only be charged on that trip's report. */
     public boolean hasTrip() {
         return tripReportId != null || tripCashAdvanceId != null;

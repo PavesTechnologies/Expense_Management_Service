@@ -13,7 +13,7 @@ public record CashAdvanceUtilizationResponse(
         UUID advanceId,
         String currencyCode,
         BigDecimal advanceAmount,
-        /** Sum of every line on the linked reports. */
+        /** Sum of every line on the linked reports, company-card lines included (they count against the advance). */
         BigDecimal claimedAmount,
         /** Lines whose line-level review is fully APPROVED. */
         BigDecimal approvedAmount,

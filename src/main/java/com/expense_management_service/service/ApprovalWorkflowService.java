@@ -29,7 +29,16 @@ public interface ApprovalWorkflowService {
      * Same as {@link #submit(UUID)}; {@code lateSubmissionReason} lets the employee submit a report that is past its
      * submission deadline by explaining the delay (ignored when the report is on time).
      */
-    ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason);
+    default ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason) {
+        return submit(reportId, lateSubmissionReason, null);
+    }
+
+    /**
+     * Same as {@link #submit(UUID, String)}; {@code overLimitReason} is the employee's explanation when the report's
+     * company card spend is over the trip's spending limit. Required then (unless one was already given for this
+     * report), ignored otherwise. Over the limit never blocks the report: the reason is shown to every approver.
+     */
+    ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason);
 
     /** Employee-initiated: PENDING_APPROVAL/AWAITING_CORRECTION -> DRAFT. Blocked once any level has approved (§6). */
     ExpenseReportResponse recall(UUID reportId, String actingEmployeeId);

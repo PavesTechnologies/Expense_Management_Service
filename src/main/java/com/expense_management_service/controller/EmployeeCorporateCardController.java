@@ -7,10 +7,13 @@ import com.expense_management_service.dto.request.CorporateCardRequestDecision;
 import com.expense_management_service.dto.request.CorporateCardTripRequest;
 import com.expense_management_service.dto.response.CorporateCardPendingRequest;
 import com.expense_management_service.dto.response.CorporateCardPlannedTripResponse;
+import com.expense_management_service.dto.response.CorporateCardRequestDetails;
 import com.expense_management_service.dto.response.CorporateCardResponse;
 import com.expense_management_service.dto.response.CorporateCardTripRequestStatus;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
+import com.expense_management_service.dto.response.CorporateCardLimitResponse;
 import com.expense_management_service.dto.response.EmployeeCorporateCardResponse;
+import com.expense_management_service.service.CashAdvanceService;
 import com.expense_management_service.service.CorporateCardService;
 import com.expense_management_service.service.CorporateCardTripRequestService;
 import jakarta.validation.Valid;
@@ -35,6 +38,7 @@ public class EmployeeCorporateCardController {
 
     private final CorporateCardService corporateCardService;
     private final CorporateCardTripRequestService tripRequestService;
+    private final CashAdvanceService cashAdvanceService;
 
     /**
      * The caller's cards (or, with {@code reportId}, the report owner's). With {@code date}, each card says whether it
@@ -46,6 +50,16 @@ public class EmployeeCorporateCardController {
             @RequestParam(required = false) UUID reportId,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
         return ApiResponse.success(corporateCardService.myCards(reportId, date));
+    }
+
+    /**
+     * How much of each company card's spending limit an expense report has used. For the report owner, Admin/Finance,
+     * the owner's reporting manager and the report's approvers. Over the limit is shown, never blocked.
+     */
+    @GetMapping("/xms/employee/corporate-cards/limits")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<List<CorporateCardLimitResponse>> limitsForReport(@RequestParam UUID reportId) {
+        return ApiResponse.success(corporateCardService.limitsForReport(reportId));
     }
 
     /** The caller's own open cash advances (trip not ended) a card can be requested for. */
@@ -60,6 +74,18 @@ public class EmployeeCorporateCardController {
     @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
     public ApiResponse<CorporateCardTripRequestStatus> requestStatus(@RequestParam String tripType, @RequestParam UUID tripId) {
         return ApiResponse.success(tripRequestService.status(tripType, tripId));
+    }
+
+    /**
+     * The company card on a cash advance: request, manager decision, which card Finance assigned (limit, dates) and its
+     * return. For whoever may open the advance (owner, its approvers, Finance, Admin): the advance is loaded first, which
+     * refuses anyone else. Empty ({@code data: null}) when no card was asked for or given.
+     */
+    @GetMapping("/xms/employee/corporate-cards/advances/{advanceId}/history")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','FINANCE_EXECUTIVE','MANAGER') or (hasRole('REPORTING_MANAGER') and @cashAdvanceReviewAccess.isAssignedApprover(#advanceId))")
+    public ApiResponse<CorporateCardTripRequestStatus> advanceCardHistory(@PathVariable UUID advanceId) {
+        cashAdvanceService.getById(advanceId); // access check: same rule as opening the advance
+        return ApiResponse.success(tripRequestService.advanceCardHistory(advanceId));
     }
 
     /** Ask Finance for a company card for one of the caller's own open trips. Finance is notified; nothing is assigned. */
@@ -112,6 +138,30 @@ public class EmployeeCorporateCardController {
     @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
     public ApiResponse<List<CorporateCardPendingRequest>> requestsAwaitingMe() {
         return ApiResponse.success(tripRequestService.managerPendingRequests());
+    }
+
+    /**
+     * Every card request from the caller's direct reports in the last 60 days, whatever its stage (including those
+     * Finance has given a card). Empty for anyone who is nobody's reporting manager.
+     */
+    @GetMapping("/xms/manager/corporate-cards/requests/history")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<List<CorporateCardPendingRequest>> teamRequestHistory() {
+        return ApiResponse.success(tripRequestService.managerRequestHistory());
+    }
+
+    /**
+     * One card request on its own page (like a cash advance): the request, where it stands, the card Finance assigned
+     * and every expense charged on that card. For the employee, their reporting manager, Finance and Admin (the service
+     * checks who may see it).
+     */
+    @GetMapping("/xms/employee/corporate-cards/requests/{requestId}/details")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<CorporateCardRequestDetails> requestDetails(@PathVariable UUID requestId) {
+        CorporateCardRequestDetails details = tripRequestService.details(requestId);
+        return ApiResponse.success(details.assignmentId() == null
+                ? details
+                : details.withTransactions(corporateCardService.transactions(details.assignmentId())));
     }
 
     /** The reporting manager approves a card request; it then goes to Finance, who assign a card. */

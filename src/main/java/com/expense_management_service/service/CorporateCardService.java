@@ -2,9 +2,11 @@ package com.expense_management_service.service;
 
 import com.expense_management_service.dto.request.CorporateCardAssignRequest;
 import com.expense_management_service.dto.request.CorporateCardRequest;
+import com.expense_management_service.dto.request.CorporateCardSpendLimitRequest;
 import com.expense_management_service.dto.request.CorporateCardStatusRequest;
 import com.expense_management_service.dto.request.CorporateCardUnassignRequest;
 import com.expense_management_service.dto.response.CorporateCardAssignmentResponse;
+import com.expense_management_service.dto.response.CorporateCardLimitResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
 import com.expense_management_service.dto.response.EmployeeCorporateCardResponse;
@@ -46,6 +48,12 @@ public interface CorporateCardService {
      * both ids are null, without handing the card back.
      */
     CorporateCardResponse linkTrip(UUID cardId, UUID tripReportId, UUID tripCashAdvanceId);
+
+    /**
+     * Changes the spending limit of the card's current holding (null removes it). The holder is told the new limit
+     * and the reason. Going over a limit never blocks an expense; reviewers see it as over the limit.
+     */
+    CorporateCardResponse changeSpendLimit(UUID cardId, CorporateCardSpendLimitRequest request);
 
     List<CorporateCardAssignmentResponse> history(UUID cardId);
 
@@ -103,4 +111,27 @@ public interface CorporateCardService {
      */
     CorporateCard resolveCardForLine(ExpenseReport report, String ownerEmployeeId, EmployeePaymentMethod method,
                                      UUID requestedCardId, LocalDate expenseDate, UUID previousCardId);
+
+    /**
+     * The cost center an expense line charged on {@code card} defaults to when none was chosen; null when none can be
+     * worked out. A named card: the holder's home cost center. A pooled card: its own cost center, else the cost
+     * center of the trip it is checked out for (the holding of {@code ownerEmployeeId} on {@code expenseDate}).
+     */
+    com.expense_management_service.entity.CostCenter defaultCostCenterForLine(CorporateCard card, ExpenseReport report,
+                                                                              String ownerEmployeeId, LocalDate expenseDate);
+
+    /**
+     * Spending limit use for an expense report: one row per card holding of the report owner that the report charges
+     * or was given for. Visible to the owner, Admin/Finance, the owner's reporting manager and the report's approvers.
+     */
+    List<CorporateCardLimitResponse> limitsForReport(UUID reportId);
+
+    /** Audit action under which the employee's reason for going over a card's spending limit is kept (on the report). */
+    String OVER_LIMIT_REASON_ACTION = "CARD_OVER_LIMIT_REASON";
+
+    /**
+     * True when any card holding of the report (see {@link #limitsForReport}) has spent more than its limit. Internal:
+     * no caller access check, used by the submit flow.
+     */
+    boolean isOverCardLimit(UUID reportId);
 }

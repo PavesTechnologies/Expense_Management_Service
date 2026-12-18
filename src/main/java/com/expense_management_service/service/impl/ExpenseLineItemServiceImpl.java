@@ -316,6 +316,13 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         }
         entity.setCorporateCard(corporateCardService.resolveCardForLine(report, report.getEmployeeId(),
                 request.employeePaymentMethod(), request.corporateCardId(), request.expenseDate(), previousCardId));
+        // No cost center chosen on a card line (a split line has its own): take the card's. A named card bills the
+        // holder's home cost center; a pooled card its own one, else the trip's.
+        if (entity.getCorporateCard() != null && request.costCenterId() == null
+                && (entity.getExpenseSplits() == null || entity.getExpenseSplits().isEmpty())) {
+            entity.setCostCenter(corporateCardService.defaultCostCenterForLine(entity.getCorporateCard(), report,
+                    report.getEmployeeId(), request.expenseDate()));
+        }
     }
 
     private void applyRelations(ExpenseLineItem entity, ExpenseLineItemRequest request) {
@@ -600,9 +607,8 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         // (Stage 1, S1-12). A null sum (no lines, or no repository result) falls back to the total.
         BigDecimal reimbursableGross = expenseReportRepository.sumReimbursableBaseAmount(report.getReportId(),
                 com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
-        if (reimbursableGross == null) {
-            reimbursableGross = total;
-        }
+        // On a report linked to a cash advance, company-card lines count against the advance like cash.
+        reimbursableGross = ReimbursementCalculator.grossForReport(report.getCashAdvance() != null, total, reimbursableGross);
         // Gross less cash advance adjustments (BR-TAX-013). Policy-based non-reimbursable portions
         // (e.g. personal-use exclusions) are a later Policy Management concern.
         report.setReimbursableAmount(ReimbursementCalculator.reimbursable(reimbursableGross, report.getCashAdvanceAdjustments()));

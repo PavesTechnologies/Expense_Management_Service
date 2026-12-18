@@ -137,6 +137,47 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
     List<Object[]> summarizeCardUsage(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
                                       @Param("from") LocalDate from, @Param("to") LocalDate to);
 
+    /**
+     * Total charged on a card while one employee held it (base amount, else line amount), for lines dated
+     * {@code from}..{@code to} (inclusive). Same lines as {@link #summarizeCardUsage}, so the two always agree.
+     * Zero when nothing was charged. Used for the assignment's spending limit.
+     */
+    @Query("select coalesce(sum(coalesce(l.baseAmount, l.amount)), 0) "
+            + "from ExpenseLineItem l where l.corporateCard.cardId = :cardId and l.report.employeeId = :employeeId "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to")
+    java.math.BigDecimal sumCardSpend(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                      @Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    /**
+     * The employee's lines charged to the card, dated {@code from}..{@code to} (inclusive), that are not yet approved
+     * by both the Manager and Finance, with their report. A line counts as approved when its report is in one of
+     * {@code settledStatuses} (fully approved or later; also abandoned/rejected reports, which are no claim), or
+     * when Finance verified the line on a level that is still in force and no Manager review of it in force is
+     * anything but approved. Used to hold back the return of a card until its expenses are through approval.
+     */
+    @Query("select l from ExpenseLineItem l join fetch l.report r "
+            + "where l.corporateCard.cardId = :cardId and r.employeeId = :employeeId "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to "
+            + "and r.reportStatus not in :settledStatuses "
+            + "and not (exists (select f from FinanceVerificationReview f where f.lineItem = l "
+            + "    and f.status = com.expense_management_service.enums.FinanceVerificationStatus.VERIFIED "
+            + "    and f.levelInstance.status <> com.expense_management_service.enums.LevelInstanceStatus.CANCELLED) "
+            + "  and not exists (select m from ApprovalLineItemReview m where m.lineItem = l "
+            + "    and m.status <> com.expense_management_service.enums.LineItemReviewStatus.APPROVED "
+            + "    and m.levelInstance.status <> com.expense_management_service.enums.LevelInstanceStatus.CANCELLED)) "
+            + "order by r.reportId, l.expenseDate")
+    List<ExpenseLineItem> findUnapprovedCardLines(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                                  @Param("from") LocalDate from, @Param("to") LocalDate to,
+                                                  @Param("settledStatuses") java.util.Collection<ReportStatus> settledStatuses);
+
+    /**
+     * Everything ever charged on each card, one row per card that has lines.
+     * Each row: [cardId (UUID), lineCount (Long), amount (BigDecimal: base amount, else line amount)].
+     */
+    @Query("select l.corporateCard.cardId, count(l), sum(coalesce(l.baseAmount, l.amount)) "
+            + "from ExpenseLineItem l where l.corporateCard is not null group by l.corporateCard.cardId")
+    List<Object[]> summarizeSpendByCard();
+
     /** The lines behind {@link #summarizeCardUsage}: every line paid with the card while one employee held it, oldest first. */
     @Query("select l from ExpenseLineItem l join fetch l.report r left join fetch l.category left join fetch l.currency "
             + "where l.corporateCard.cardId = :cardId and r.employeeId = :employeeId "

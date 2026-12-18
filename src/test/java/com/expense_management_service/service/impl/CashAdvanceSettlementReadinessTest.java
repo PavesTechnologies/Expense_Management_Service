@@ -3,7 +3,13 @@ package com.expense_management_service.service.impl;
 import com.expense_management_service.common.exception.BusinessRuleViolationException;
 import com.expense_management_service.dto.response.CashAdvanceUtilizationResponse;
 import com.expense_management_service.dto.response.CashAdvanceUtilizationResponse.LinkedReport;
+import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.entity.ExpenseReport;
+import com.expense_management_service.repository.CorporateCardAssignmentRepository;
+import com.expense_management_service.repository.ExpenseReportRepository;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -11,7 +17,9 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class CashAdvanceSettlementReadinessTest {
 
@@ -60,5 +68,48 @@ class CashAdvanceSettlementReadinessTest {
     void noExpenseAtAll_isRefused() {
         assertThatThrownBy(() -> readiness.assertHasLinkedExpense(utilization("0", "0", "4000"), "settling it"))
                 .hasMessageContaining("Link at least one expense to this advance before settling it");
+    }
+
+    // ------------------------------------------------------------------ card must be back before settling
+
+    private CashAdvanceSettlementReadiness withCards(List<CorporateCardAssignment> open, List<ExpenseReport> reports) {
+        CorporateCardAssignmentRepository assignments = mock(CorporateCardAssignmentRepository.class);
+        ExpenseReportRepository reportRepo = mock(ExpenseReportRepository.class);
+        when(assignments.findByAssignedToIsNull()).thenReturn(open);
+        when(reportRepo.findByCashAdvance_AdvanceIdOrderByCreatedAtAsc(any())).thenReturn(reports);
+        CashAdvanceSettlementReadiness r = new CashAdvanceSettlementReadiness(mock(CashAdvanceUtilizationCalculator.class));
+        ReflectionTestUtils.setField(r, "assignmentRepository", assignments);
+        ReflectionTestUtils.setField(r, "expenseReportRepository", reportRepo);
+        return r;
+    }
+
+    @Test
+    void cardStillOutForTheAdvance_blocksSettling() {
+        UUID advanceId = UUID.randomUUID();
+        var r = withCards(List.of(CorporateCardAssignment.builder().tripCashAdvanceId(advanceId).build()), List.of());
+
+        assertThatThrownBy(() -> r.assertCardReturned(CashAdvance.builder().advanceId(advanceId).build(), "settling this advance"))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("has not been returned to Finance yet")
+                .hasMessageContaining("before settling this advance");
+    }
+
+    @Test
+    void cardStillOutForOneOfTheAdvanceReports_blocksSettling() {
+        UUID advanceId = UUID.randomUUID();
+        UUID reportId = UUID.randomUUID();
+        var r = withCards(List.of(CorporateCardAssignment.builder().tripReportId(reportId).build()),
+                List.of(ExpenseReport.builder().reportId(reportId).build()));
+
+        assertThatThrownBy(() -> r.assertCardReturned(CashAdvance.builder().advanceId(advanceId).build(), "settling this advance"))
+                .isInstanceOf(BusinessRuleViolationException.class);
+    }
+
+    @Test
+    void cardOutForAnotherTrip_doesNotBlock() {
+        var r = withCards(List.of(CorporateCardAssignment.builder().tripCashAdvanceId(UUID.randomUUID()).build()), List.of());
+
+        assertThatCode(() -> r.assertCardReturned(CashAdvance.builder().advanceId(UUID.randomUUID()).build(), "settling this advance"))
+                .doesNotThrowAnyException();
     }
 }

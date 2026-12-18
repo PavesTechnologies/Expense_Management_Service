@@ -130,9 +130,9 @@ class CashAdvanceAllocationRulesTest {
     }
 
     @Test
-    void justification_mustBeLongEnoughToExplain() {
-        assertThrows(BusinessRuleViolationException.class,
-                () -> CashAdvanceAllocationRules.validJustification(true, "Urgent trip"));
+    void justification_hasNoMinimumLength() {
+        assertEquals("Urgent trip", CashAdvanceAllocationRules.validJustification(true, "Urgent trip"));
+        assertEquals("x", CashAdvanceAllocationRules.validJustification(false, " x "));
     }
 
     @Test
@@ -147,11 +147,11 @@ class CashAdvanceAllocationRulesTest {
                 CashAdvanceAllocationRules.validJustification(false, "Client visit to Chennai office, separate trip"));
     }
 
-    @ParameterizedTest
-    @CsvSource({"19", "1"})
-    void justification_belowTheMinimum_isRejectedEvenWhenNotRequired(int length) {
-        String tooShort = "x".repeat(length);
-        assertThrows(BusinessRuleViolationException.class,
-                () -> CashAdvanceAllocationRules.validJustification(false, tooShort));
+    @Test
+    void corporateCardIsNeverACashAdvance() {
+        BusinessRuleViolationException ex = assertThrows(BusinessRuleViolationException.class,
+                () -> CashAdvanceServiceImpl.refuseCardAsAdvance(CashAdvanceRequestType.CORPORATE_CARD));
+        assertTrue(ex.getMessage().contains("card request"));
+        assertDoesNotThrow(() -> CashAdvanceServiceImpl.refuseCardAsAdvance(CashAdvanceRequestType.COMPLETE_NEW));
     }
 }

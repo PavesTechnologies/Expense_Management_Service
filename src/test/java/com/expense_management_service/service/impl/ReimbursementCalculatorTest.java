@@ -85,4 +85,20 @@ class ReimbursementCalculatorTest {
         assertThat(BillingPayloadFactory.costBasis(ExpenseLineItem.builder().baseAmount(new BigDecimal("500")).build()))
                 .isEqualByComparingTo("500");
     }
+
+    /** 2,840 of meals on the company card against a 1,500 advance: all of it counts, 1,500 offset, 1,340 to the employee. */
+    @Test
+    void companyCardLinesCountAgainstALinkedAdvance() {
+        BigDecimal gross = ReimbursementCalculator.grossForReport(true, new BigDecimal("2840"), BigDecimal.ZERO);
+        CashAdvanceAdjustment offset = CashAdvanceAdjustment.builder().adjustedAmount(new BigDecimal("1500")).build();
+
+        assertThat(gross).isEqualByComparingTo("2840");
+        assertThat(ReimbursementCalculator.reimbursable(gross, List.of(offset))).isEqualByComparingTo("1340");
+    }
+
+    @Test
+    void companyCardLinesAreLeftOutWithoutAnAdvance() {
+        assertThat(ReimbursementCalculator.grossForReport(false, new BigDecimal("2840"), BigDecimal.ZERO))
+                .isEqualByComparingTo("0");
+    }
 }

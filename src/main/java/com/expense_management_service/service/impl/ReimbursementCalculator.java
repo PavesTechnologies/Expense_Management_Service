@@ -30,6 +30,18 @@ final class ReimbursementCalculator {
         return reimbursable.compareTo(WRITE_OFF_BELOW) < 0 ? BigDecimal.ZERO : reimbursable;
     }
 
+    /**
+     * The gross a report's reimbursement and advance offset start from. On a report linked to a cash advance every line
+     * counts, company-card lines included: what the employee spent on the trip is set against the advance, and what goes
+     * past it is paid to the employee. Without an advance, company-card lines were paid by the company and are left out.
+     */
+    static BigDecimal grossForReport(boolean linkedToAdvance, BigDecimal total, BigDecimal totalWithoutCompanyCard) {
+        if (linkedToAdvance || totalWithoutCompanyCard == null) {
+            return total != null ? total : BigDecimal.ZERO;
+        }
+        return totalWithoutCompanyCard;
+    }
+
     static BigDecimal reimbursable(BigDecimal gross, Collection<CashAdvanceAdjustment> adjustments) {
         BigDecimal total = gross != null ? gross : BigDecimal.ZERO;
         BigDecimal adjusted = adjustments == null ? BigDecimal.ZERO : adjustments.stream()
@@ -51,8 +63,15 @@ final class ReimbursementCalculator {
 
     static PaymentBreakdown breakdown(BigDecimal claimed, Collection<ExpenseLineItem> lines,
                                       Collection<CashAdvanceAdjustment> adjustments, BigDecimal toPay) {
+        return breakdown(claimed, lines, adjustments, toPay, false);
+    }
+
+    /** {@code linkedToAdvance}: company-card lines count against the advance (see grossForReport), so none is set apart. */
+    static PaymentBreakdown breakdown(BigDecimal claimed, Collection<ExpenseLineItem> lines,
+                                      Collection<CashAdvanceAdjustment> adjustments, BigDecimal toPay,
+                                      boolean linkedToAdvance) {
         BigDecimal gross = claimed != null ? claimed : BigDecimal.ZERO;
-        java.util.List<ExpenseLineItem> card = lines == null ? java.util.List.of() : lines.stream()
+        java.util.List<ExpenseLineItem> card = lines == null || linkedToAdvance ? java.util.List.of() : lines.stream()
                 .filter(l -> l.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
                 .toList();
         BigDecimal companyCard = sum(card, ExpenseLineItem::getBaseAmount);

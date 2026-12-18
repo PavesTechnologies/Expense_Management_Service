@@ -1678,11 +1678,12 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
      * computed (always 0) - so approval reset every adjustment to 0 and advances never settled.
      */
     private void processCashAdvanceAdjustmentsForReport(ExpenseReport report) {
-        // Company-card lines are excluded from what the employee is owed (Stage 1, S1-12); null falls back to the total.
+        // Company-card lines are excluded from what the employee is owed (Stage 1, S1-12), except on a report linked to
+        // a cash advance: there they count against the advance like cash (see ReimbursementCalculator.grossForReport).
         BigDecimal reimbursableGross = expenseReportRepository.sumReimbursableBaseAmount(report.getReportId(),
                 com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
-        BigDecimal gross = reimbursableGross != null ? reimbursableGross
-                : (report.getTotalAmount() != null ? report.getTotalAmount() : BigDecimal.ZERO);
+        BigDecimal gross = ReimbursementCalculator.grossForReport(report.getCashAdvance() != null,
+                report.getTotalAmount(), reimbursableGross);
         List<CashAdvanceAdjustment> adjustments = cashAdvanceAdjustmentRepository == null ? List.of()
                 : cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId()).stream().filter(CashAdvanceAdjustment::countsForReport)
                         .filter(CashAdvanceAdjustment::isActive).toList();

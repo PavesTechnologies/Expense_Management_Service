@@ -105,7 +105,7 @@ public class ApPaymentServiceImpl implements ApPaymentService {
     private ApPaymentQueueItemResponse toQueueItem(ExpenseReport report) {
         BigDecimal owed = amountOwed(report);
         ReimbursementCalculator.PaymentBreakdown why = ReimbursementCalculator.breakdown(report.getTotalAmount(),
-                report.getExpenseLineItems(), report.getCashAdvanceAdjustments(), owed);
+                report.getExpenseLineItems(), report.getCashAdvanceAdjustments(), owed, report.getCashAdvance() != null);
         return new ApPaymentQueueItemResponse(
                 report.getReportId(), report.getReportNumber(), report.getEmployeeId(), report.getTitle(),
                 report.getTotalAmount(), baseCurrencyCode,

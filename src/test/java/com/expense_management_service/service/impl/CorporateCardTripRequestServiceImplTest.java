@@ -67,6 +67,7 @@ class CorporateCardTripRequestServiceImplTest {
     @Mock private AuditLogRepository auditLogRepository;
     @Mock private CurrentUserService currentUserService;
     @Mock private NotificationService notificationService;
+    @Mock private com.expense_management_service.repository.CurrencyRepository currencyRepository;
 
     private CorporateCardTripRequestServiceImpl service;
     private ExpenseReport report;
@@ -74,8 +75,17 @@ class CorporateCardTripRequestServiceImplTest {
     @BeforeEach
     void setUp() {
         service = new CorporateCardTripRequestServiceImpl(expenseReportRepository, cashAdvanceRepository, assignmentRepository,
-                employeeCacheRepository, auditLogRepository, currentUserService, notificationService);
+                employeeCacheRepository, auditLogRepository, currentUserService, notificationService, currencyRepository);
         ReflectionTestUtils.setField(service, "clock", Clock.fixed(NOW.atZone(IST).toInstant(), IST));
+        com.expense_management_service.entity.Currency inr = new com.expense_management_service.entity.Currency();
+        inr.setCurrencyCode("INR");
+        when(currencyRepository.findByCurrencyCodeIgnoreCase("INR")).thenReturn(Optional.of(inr));
+        // A saved card advance gets its id, as the database would give it.
+        when(cashAdvanceRepository.save(any(com.expense_management_service.entity.CashAdvance.class))).thenAnswer(inv -> {
+            com.expense_management_service.entity.CashAdvance a = inv.getArgument(0);
+            if (a.getAdvanceId() == null) a.setAdvanceId(UUID.randomUUID());
+            return a;
+        });
 
         report = new ExpenseReport();
         report.setReportId(UUID.randomUUID());
@@ -103,25 +113,52 @@ class CorporateCardTripRequestServiceImplTest {
     // ---------------------------------------------------------------- upcoming trip (no report / advance yet)
 
     @Test
-    void planned_storesDetailsAndNotifiesWithRequestLink() throws Exception {
+    void planned_isOneCardAdvance_withItsCardRequest() throws Exception {
+        // Read back what was saved, as the database would.
+        var stored = new java.util.concurrent.atomic.AtomicReference<com.expense_management_service.entity.CashAdvance>();
+        when(cashAdvanceRepository.save(any(com.expense_management_service.entity.CashAdvance.class))).thenAnswer(inv -> {
+            com.expense_management_service.entity.CashAdvance a = inv.getArgument(0);
+            if (a.getAdvanceId() == null) a.setAdvanceId(UUID.randomUUID());
+            stored.set(a);
+            return a;
+        });
+        when(cashAdvanceRepository.findById(any())).thenAnswer(inv ->
+                stored.get() != null && stored.get().getAdvanceId().equals(inv.getArgument(0))
+                        ? Optional.of(stored.get()) : Optional.empty());
+
         var result = service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12)));
 
-        assertThat(result.purpose()).isEqualTo("Client visit, Pune");
+        // One record: a cash advance of type Corporate Card, with no cash on it.
+        ArgumentCaptor<com.expense_management_service.entity.CashAdvance> saved =
+                ArgumentCaptor.forClass(com.expense_management_service.entity.CashAdvance.class);
+        verify(cashAdvanceRepository).save(saved.capture());
+        var advance = saved.getValue();
+        assertThat(advance.getRequestType()).isEqualTo(CorporateCardServiceImpl.CARD_ADVANCE_TYPE);
+        assertThat(advance.getStatus()).isEqualTo(CorporateCardServiceImpl.CARD_REQUESTED);
+        assertThat(advance.getOutstandingBalance()).isEqualByComparingTo("0");
+        assertThat(advance.getDisbursedAt()).isNull();
+        assertThat(advance.getEmployeeId()).isEqualTo(EMP);
+        assertThat(advance.getTitle()).isEqualTo("Client visit, Pune");
+        assertThat(advance.getExpectedTripStartDate()).isEqualTo(LocalDate.of(2026, 12, 10));
+        assertThat(advance.getExpectedTripEndDate()).isEqualTo(LocalDate.of(2026, 12, 12));
+
+        // The card request is made on that advance, so Finance issues the card linked to it.
+        assertThat(result.requestId()).isEqualTo(advance.getAdvanceId());
+        assertThat(result.tripType()).isEqualTo(com.expense_management_service.dto.response.CorporateCardTripResponse.CASH_ADVANCE);
+        assertThat(result.purpose()).contains("Client visit, Pune");
         assertThat(result.assignedCard()).isNull();
-        // No reporting manager on record: the request row plus an automatic approval, straight to Finance.
+        // Advance created, the request row, then (no reporting manager on record) the automatic approval.
         ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
-        verify(auditLogRepository, times(2)).save(audit.capture());
-        AuditLog requestRow = audit.getAllValues().get(0);
-        assertThat(requestRow.getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION_PLANNED);
-        assertThat(requestRow.getEntityId()).isEqualTo(result.requestId());
-        assertThat(requestRow.getNewValue()).contains(EMP, "2026-12-10", "2026-12-12", "Client visit, Pune");
-        assertThat(audit.getAllValues().get(1).getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION_MANAGER_APPROVED);
+        verify(auditLogRepository, times(3)).save(audit.capture());
+        AuditLog requestRow = audit.getAllValues().get(1);
+        assertThat(requestRow.getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION);
+        assertThat(requestRow.getEntityId()).isEqualTo(advance.getAdvanceId());
+        assertThat(audit.getAllValues().get(2).getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION_MANAGER_APPROVED);
         assertThat(result.stage()).isEqualTo(CorporateCardRequestStage.PENDING_FINANCE);
 
         ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
         verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), draft.capture());
-        assertThat(draft.getValue().link()).endsWith("cardRequestId=" + result.requestId());
-        assertThat(draft.getValue().message()).contains("Ravi Kumar", "10 Dec 2026", "Hotel needs a card");
+        assertThat(draft.getValue().link()).contains("tripType=CASH_ADVANCE", "tripId=" + advance.getAdvanceId());
     }
 
     @Test
@@ -147,15 +184,26 @@ class CorporateCardTripRequestServiceImplTest {
     }
 
     @Test
-    void planned_sameDatesWithin24HoursRefused() {
-        AuditLog earlier = AuditLog.builder().entityId(UUID.randomUUID()).action(CorporateCardTripRequestServiceImpl.ACTION_PLANNED)
-                .newValue("{\"employeeId\":\"" + EMP + "\",\"startDate\":\"2026-12-10\",\"endDate\":\"2026-12-12\",\"purpose\":\"x\"}")
-                .performedAt(NOW.minusHours(2)).build();
-        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any()))
-                .thenReturn(new PageImpl<>(List.of(earlier)));
+    void planned_sameDatesStillOpenRefused() {
+        var earlier = com.expense_management_service.entity.CashAdvance.builder()
+                .advanceId(UUID.randomUUID()).advanceNumber("ADV-2026-2027-AAAA0001").employeeId(EMP)
+                .requestType(CorporateCardServiceImpl.CARD_ADVANCE_TYPE).status(CorporateCardServiceImpl.CARD_REQUESTED)
+                .expectedTripStartDate(LocalDate.of(2026, 12, 10)).expectedTripEndDate(LocalDate.of(2026, 12, 12)).build();
+        when(cashAdvanceRepository.findByEmployeeId(EMP)).thenReturn(List.of(earlier));
         assertThatThrownBy(() -> service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12))))
                 .isInstanceOf(BusinessRuleViolationException.class)
-                .hasMessageContaining("reminder");
+                .hasMessageContaining("already asked", "ADV-2026-2027-AAAA0001");
+    }
+
+    @Test
+    void planned_sameDatesAllowedAgainAfterRejection() {
+        var rejected = com.expense_management_service.entity.CashAdvance.builder()
+                .advanceId(UUID.randomUUID()).employeeId(EMP)
+                .requestType(CorporateCardServiceImpl.CARD_ADVANCE_TYPE).status("REJECTED")
+                .expectedTripStartDate(LocalDate.of(2026, 12, 10)).expectedTripEndDate(LocalDate.of(2026, 12, 12)).build();
+        when(cashAdvanceRepository.findByEmployeeId(EMP)).thenReturn(List.of(rejected));
+        assertThat(service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12))).requestId())
+                .isNotEqualTo(rejected.getAdvanceId());
     }
 
     @Test
@@ -456,6 +504,34 @@ class CorporateCardTripRequestServiceImplTest {
     }
 
     @Test
+    void cardAdvanceRequest_reachesManager_evenWhenAnotherUnlinkedCardCoversItsDates() {
+        withManager();
+        // The card request (a card-type advance, 18-19 Dec) ...
+        var advance = com.expense_management_service.entity.CashAdvance.builder()
+                .advanceId(UUID.randomUUID()).advanceNumber("ADV-2026-2027-51C9F596").employeeId(EMP).title("card req check")
+                .requestType(CorporateCardServiceImpl.CARD_ADVANCE_TYPE).status(CorporateCardServiceImpl.CARD_REQUESTED)
+                .expectedTripStartDate(LocalDate.of(2026, 12, 18)).expectedTripEndDate(LocalDate.of(2026, 12, 19)).build();
+        when(cashAdvanceRepository.findById(advance.getAdvanceId())).thenReturn(Optional.of(advance));
+        AuditLog row = AuditLog.builder().entityId(advance.getAdvanceId()).action(CorporateCardTripRequestServiceImpl.ACTION)
+                .newValue("Ravi Kumar (" + EMP + ") asked for a company card").performedAt(NOW.minusHours(1)).build();
+        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new PageImpl<>(List.of(row)));
+        // ... while the employee holds a card issued later for another request, unlinked, covering 18-21 Dec.
+        CorporateCardAssignment other = held(null, null);
+        other.setAssignedFrom(LocalDate.of(2026, 12, 18));
+        other.setExpectedReturnDate(LocalDate.of(2026, 12, 21));
+        other.setAssignedAt(NOW);
+        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(other));
+
+        actAs(MGR);
+        assertThat(service.managerPendingRequests()).extracting(r -> r.requestId()).containsExactly(advance.getAdvanceId());
+
+        // Served only by the card Finance issues on it (linked to the advance).
+        other.setTripCashAdvanceId(advance.getAdvanceId());
+        assertThat(service.managerPendingRequests()).isEmpty();
+    }
+
+    @Test
     void pending_financeSeesOnlyManagerApproved_managerSeesOnlyUndecided() {
         withManager();
         AuditLog undecided = plannedRow("2026-12-10", "2026-12-12", NOW.minusHours(3));
@@ -689,11 +765,13 @@ class CorporateCardTripRequestServiceImplTest {
                 LocalDate.of(2026, 12, 12), "Client visit, Pune", null, new java.math.BigDecimal("30000")));
         assertThat(result.amountNeeded()).isEqualByComparingTo("30000");
 
+        // The card advance carries the amount, and the request row carries it for Finance's spending limit.
+        ArgumentCaptor<com.expense_management_service.entity.CashAdvance> saved =
+                ArgumentCaptor.forClass(com.expense_management_service.entity.CashAdvance.class);
+        verify(cashAdvanceRepository).save(saved.capture());
+        assertThat(saved.getValue().getAmount()).isEqualByComparingTo("30000");
         ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
-        verify(auditLogRepository, times(2)).save(audit.capture());
-        AuditLog row = audit.getAllValues().get(0);
-        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(result.requestId())))
-                .thenReturn(List.of(row));
-        assertThat(service.plannedRequest(result.requestId()).amountNeeded()).isEqualByComparingTo("30000");
+        verify(auditLogRepository, times(3)).save(audit.capture());
+        assertThat(CorporateCardTripRequestServiceImpl.amountOf(audit.getAllValues().get(1))).isEqualByComparingTo("30000");
     }
 }

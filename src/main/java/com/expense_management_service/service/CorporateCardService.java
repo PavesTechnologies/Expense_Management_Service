@@ -45,9 +45,10 @@ public interface CorporateCardService {
 
     /**
      * Sets the trip of the card's current holding (one of the holder's open reports or advances), or removes it when
-     * both ids are null, without handing the card back.
+     * both ids are null, without handing the card back. Linking a trip needs the date the card is due back; removing
+     * the link keeps the current return date when {@code expectedReturnDate} is null.
      */
-    CorporateCardResponse linkTrip(UUID cardId, UUID tripReportId, UUID tripCashAdvanceId);
+    CorporateCardResponse linkTrip(UUID cardId, UUID tripReportId, UUID tripCashAdvanceId, LocalDate expectedReturnDate);
 
     /**
      * Changes the spending limit of the card's current holding (null removes it). The holder is told the new limit

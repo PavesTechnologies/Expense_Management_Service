@@ -119,6 +119,7 @@ public class EmployeeMoneyReportService {
         // ---- cash advances (every live one), with their adjustments, repayments and balance
         List<CashAdvance> liveAdvances = cashAdvanceRepository.findAll().stream()
                 .filter(a -> !"DRAFT".equalsIgnoreCase(a.getStatus()))
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a)) // a card request asks for no cash
                 .toList();
         List<CashAdvance> advances = liveAdvances.stream()
                 .filter(a -> inRange(a.getCreatedAt(), start, end))

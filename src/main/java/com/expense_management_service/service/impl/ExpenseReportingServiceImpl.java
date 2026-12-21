@@ -257,6 +257,7 @@ public class ExpenseReportingServiceImpl implements ExpenseReportingService {
         TypedQuery<com.expense_management_service.entity.CashAdvance> query = em.createQuery("""
                         select a from CashAdvance a
                         where a.createdAt >= :start and a.createdAt < :end and a.status <> 'DRAFT'
+                          and (a.requestType is null or a.requestType <> 'CORPORATE_CARD')
                         """ + (scopeIds != null ? " and a.employeeId in :ids" : ""),
                 com.expense_management_service.entity.CashAdvance.class)
                 .setParameter("start", start.atStartOfDay()).setParameter("end", end.plusDays(1).atStartOfDay());

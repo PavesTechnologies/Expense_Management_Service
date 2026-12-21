@@ -102,8 +102,8 @@ public class CorporateCardController {
                                                        @RequestBody(required = false) CorporateCardTripLinkRequest request) {
         boolean unlink = request == null || (request.tripReportId() == null && request.tripCashAdvanceId() == null);
         CorporateCardResponse card = unlink
-                ? corporateCardService.linkTrip(cardId, null, null)
-                : corporateCardService.linkTrip(cardId, request.tripReportId(), request.tripCashAdvanceId());
+                ? corporateCardService.linkTrip(cardId, null, null, request == null ? null : request.expectedReturnDate())
+                : corporateCardService.linkTrip(cardId, request.tripReportId(), request.tripCashAdvanceId(), request.expectedReturnDate());
         return ApiResponse.success(unlink ? "Trip link removed" : "Card linked to the trip", card);
     }
 

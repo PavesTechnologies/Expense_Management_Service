@@ -147,6 +147,7 @@ public class DashboardServiceImpl implements DashboardService {
         List<com.expense_management_service.entity.CashAdvance> allAdvances = cashAdvanceRepository.findByEmployeeId(me);
         List<com.expense_management_service.entity.CashAdvance> myAdvances = allAdvances.stream()
                 .filter(a -> a.getStatus() != null && !List.of("DRAFT", "REJECTED", "CANCELLED").contains(a.getStatus().toUpperCase()))
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a)) // a card request asks for no cash
                 .toList();
         BigDecimal caRequested = BigDecimal.ZERO;
         BigDecimal caApproved = BigDecimal.ZERO;

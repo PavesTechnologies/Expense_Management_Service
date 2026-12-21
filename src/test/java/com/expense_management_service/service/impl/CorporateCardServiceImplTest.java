@@ -14,7 +14,6 @@ import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.EmployeeCache;
-import com.expense_management_service.enums.CardNetwork;
 import com.expense_management_service.enums.CorporateCardStatus;
 import com.expense_management_service.enums.CorporateCardType;
 import com.expense_management_service.enums.EmployeePaymentMethod;
@@ -85,7 +84,7 @@ class CorporateCardServiceImplTest {
                 Clock.fixed(TODAY.atStartOfDay(ZoneId.of("Asia/Kolkata")).toInstant(), ZoneId.of("Asia/Kolkata")));
 
         card = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Travel Pool 1").lastFour("4321")
-                .network(CardNetwork.VISA).issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL)
+                .network("VISA").issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL)
                 .status(CorporateCardStatus.ACTIVE).build();
 
         when(currentUserService.getCurrentUser()).thenReturn(new CurrentUser(UUID.randomUUID(), 1L, "9000001",
@@ -99,7 +98,7 @@ class CorporateCardServiceImplTest {
     }
 
     private CorporateCardRequest request(String nickname) {
-        return new CorporateCardRequest(nickname, "4321", CardNetwork.VISA, "HDFC Bank", CorporateCardType.SHARED_POOL,
+        return new CorporateCardRequest(nickname, "4321", "VISA", "HDFC Bank", CorporateCardType.SHARED_POOL,
                 null, null, null);
     }
 
@@ -119,7 +118,7 @@ class CorporateCardServiceImplTest {
 
     @Test
     void create_refusesSamePhysicalCardTwice() {
-        when(cardRepository.findByIssuingBankIgnoreCaseAndNetworkAndLastFourAndStatusNot("HDFC Bank", CardNetwork.VISA, "4321",
+        when(cardRepository.findByIssuingBankIgnoreCaseAndNetworkAndLastFourAndStatusNot("HDFC Bank", "VISA", "4321",
                 CorporateCardStatus.CLOSED)).thenReturn(List.of(card));
         assertThatThrownBy(() -> service.create(request("Another name")))
                 .isInstanceOf(DuplicateResourceException.class)
@@ -259,7 +258,7 @@ class CorporateCardServiceImplTest {
     @Test
     void line_companyCard_refusedWhenSeveralCardsHeldAndNoneChosen() {
         CorporateCard other = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Mine").lastFour("1111")
-                .network(CardNetwork.RUPAY).issuingBank("SBI").cardType(CorporateCardType.INDIVIDUAL).status(CorporateCardStatus.ACTIVE).build();
+                .network("RUPAY").issuingBank("SBI").cardType(CorporateCardType.INDIVIDUAL).status(CorporateCardStatus.ACTIVE).build();
         CorporateCardAssignment second = held(TODAY.minusDays(30), null);
         second.setCard(other);
         when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(TODAY.minusDays(5), null), second));
@@ -323,11 +322,34 @@ class CorporateCardServiceImplTest {
     }
 
     @Test
-    void assign_withTrip_defaultsReturnDateToTripEnd() {
+    void assign_withTrip_needsAReturnDate_neverFilledFromTheTripEnd() {
         var trip = report("ER-101", EMP);
-        var res = service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, null));
-        assertThat(res.trip().reference()).isEqualTo("ER-101");
-        assertThat(res.expectedReturnDate()).isEqualTo(TODAY.plusDays(4));
+        assertThatThrownBy(() -> service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("must have a return due date");
+    }
+
+    @Test
+    void assign_withTrip_returnDateWithin30DaysAfterTheTripEnd() {
+        var trip = report("ER-105", EMP); // ends TODAY + 4
+        var res = service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, TODAY.plusDays(34)));
+        assertThat(res.trip().reference()).isEqualTo("ER-105");
+        assertThat(res.expectedReturnDate()).isEqualTo(TODAY.plusDays(34));
+    }
+
+    @Test
+    void assign_withTrip_refusesReturnDateOutsideTheWindow() {
+        var trip = report("ER-106", EMP); // ends TODAY + 4
+        assertThatThrownBy(() -> service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, TODAY.plusDays(3))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("can't be before the trip ends");
+        assertThatThrownBy(() -> service.assign(card.getCardId(),
+                new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, TODAY.plusDays(35))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("within 30 days after the trip ends");
     }
 
     @Test
@@ -371,7 +393,7 @@ class CorporateCardServiceImplTest {
         var trip = report("ER-104", EMP);
         trip.setCashAdvance(com.expense_management_service.entity.CashAdvance.builder()
                 .advanceId(UUID.randomUUID()).settlementDueDate(TODAY.plusDays(10)).build());
-        var res = service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, null));
+        var res = service.assign(card.getCardId(), new CorporateCardAssignRequest(EMP, TODAY, null, trip.getReportId(), null, TODAY.plusDays(4)));
         assertThat(res.expectedReturnDate()).isEqualTo(TODAY.plusDays(4));
     }
 
@@ -514,12 +536,50 @@ class CorporateCardServiceImplTest {
         when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(current));
         CashAdvance advance = openAdvance();
 
-        service.linkTrip(card.getCardId(), null, advance.getAdvanceId());
+        service.linkTrip(card.getCardId(), null, advance.getAdvanceId(), LocalDate.of(2026, 12, 14));
 
         assertThat(current.getTripCashAdvanceId()).isEqualTo(advance.getAdvanceId());
         assertThat(current.getExpectedReturnDate()).isEqualTo(LocalDate.of(2026, 12, 14));
         assertThat(current.isCurrent()).isTrue();
         verify(auditLogRepository).save(any());
+    }
+
+    @Test
+    void linkTrip_movingToAnotherTripReplacesTheOldReturnDate() {
+        CorporateCardAssignment current = held(LocalDate.of(2026, 12, 8), null);
+        current.setExpectedReturnDate(LocalDate.of(2026, 12, 9));
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(current));
+        CashAdvance advance = openAdvance();
+
+        service.linkTrip(card.getCardId(), null, advance.getAdvanceId(), LocalDate.of(2026, 12, 15));
+
+        assertThat(current.getExpectedReturnDate()).isEqualTo(LocalDate.of(2026, 12, 15));
+    }
+
+    @Test
+    void linkTrip_refusedWithoutReturnDate() {
+        CorporateCardAssignment current = held(LocalDate.of(2026, 12, 8), null);
+        current.setExpectedReturnDate(LocalDate.of(2026, 12, 9));
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(current));
+        CashAdvance advance = openAdvance();
+
+        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, advance.getAdvanceId(), null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("due back");
+        assertThat(current.getTripCashAdvanceId()).isNull();
+        assertThat(current.getExpectedReturnDate()).isEqualTo(LocalDate.of(2026, 12, 9));
+    }
+
+    @Test
+    void linkTrip_refusedWhenReturnDateBeforeIssueDate() {
+        CorporateCardAssignment current = held(LocalDate.of(2026, 12, 8), null);
+        when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(current));
+        CashAdvance advance = openAdvance();
+
+        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, advance.getAdvanceId(), LocalDate.of(2026, 12, 7)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("before the day it was issued");
+        assertThat(current.getTripCashAdvanceId()).isNull();
     }
 
     @Test
@@ -535,7 +595,7 @@ class CorporateCardServiceImplTest {
                         LocalDate.of(2026, 12, 9), LocalDate.of(2026, 12, 9)}));
         when(expenseReportRepository.findAllById(any())).thenReturn(List.of(other));
 
-        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, advance.getAdvanceId()))
+        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, advance.getAdvanceId(), LocalDate.of(2026, 12, 14)))
                 .isInstanceOf(BusinessRuleViolationException.class)
                 .hasMessageContaining("ER-77");
         assertThat(current.getTripCashAdvanceId()).isNull();
@@ -544,7 +604,7 @@ class CorporateCardServiceImplTest {
     @Test
     void linkTrip_refusedWhenCardNotHeld() {
         when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.empty());
-        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, UUID.randomUUID()))
+        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, UUID.randomUUID(), LocalDate.of(2026, 12, 14)))
                 .isInstanceOf(BusinessRuleViolationException.class);
     }
 
@@ -554,7 +614,7 @@ class CorporateCardServiceImplTest {
         current.setTripCashAdvanceId(UUID.randomUUID());
         when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId())).thenReturn(Optional.of(current));
 
-        service.linkTrip(card.getCardId(), null, null);
+        service.linkTrip(card.getCardId(), null, null, null);
 
         assertThat(current.hasTrip()).isFalse();
     }
@@ -702,7 +762,7 @@ class CorporateCardServiceImplTest {
     void assign_namedCard_refusedWhenEmployeeAlreadyHoldsANamedCard() {
         makeNamed();
         CorporateCard other = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Ravi Named").lastFour("1111")
-                .network(CardNetwork.RUPAY).issuingBank("SBI").cardType(CorporateCardType.INDIVIDUAL).status(CorporateCardStatus.ACTIVE).build();
+                .network("RUPAY").issuingBank("SBI").cardType(CorporateCardType.INDIVIDUAL).status(CorporateCardStatus.ACTIVE).build();
         CorporateCardAssignment existing = held(TODAY.minusDays(30), null);
         existing.setCard(other);
         when(assignmentRepository.findByEmployeeIdInAndAssignedToIsNull(List.of(EMP))).thenReturn(List.of(existing));
@@ -716,7 +776,7 @@ class CorporateCardServiceImplTest {
     void assign_namedCard_allowedWhenEmployeeHoldsOnlyAPooledCard() {
         makeNamed();
         CorporateCard pooled = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Pool 9").lastFour("2222")
-                .network(CardNetwork.VISA).issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL).status(CorporateCardStatus.ACTIVE).build();
+                .network("VISA").issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL).status(CorporateCardStatus.ACTIVE).build();
         CorporateCardAssignment existing = held(TODAY.minusDays(3), null);
         existing.setCard(pooled);
         when(assignmentRepository.findByEmployeeIdInAndAssignedToIsNull(List.of(EMP))).thenReturn(List.of(existing));
@@ -749,7 +809,7 @@ class CorporateCardServiceImplTest {
         makeNamed();
         when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId()))
                 .thenReturn(Optional.of(held(TODAY.minusDays(3), null)));
-        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, UUID.randomUUID()))
+        assertThatThrownBy(() -> service.linkTrip(card.getCardId(), null, UUID.randomUUID(), LocalDate.of(2026, 12, 14)))
                 .isInstanceOf(BusinessRuleViolationException.class)
                 .hasMessageContaining("named card");
     }
@@ -758,7 +818,7 @@ class CorporateCardServiceImplTest {
     void update_refusesTypeChangeWhileHeld() {
         when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId()))
                 .thenReturn(Optional.of(held(TODAY.minusDays(3), null)));
-        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", CardNetwork.VISA, "HDFC Bank", CorporateCardType.INDIVIDUAL,
+        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", "VISA", "HDFC Bank", CorporateCardType.INDIVIDUAL,
                 null, null, null);
         assertThatThrownBy(() -> service.update(card.getCardId(), toNamed))
                 .isInstanceOf(BusinessRuleViolationException.class)
@@ -768,7 +828,7 @@ class CorporateCardServiceImplTest {
 
     @Test
     void update_allowsTypeChangeWhileWithFinance() {
-        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", CardNetwork.VISA, "HDFC Bank", CorporateCardType.INDIVIDUAL,
+        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", "VISA", "HDFC Bank", CorporateCardType.INDIVIDUAL,
                 null, null, null);
         service.update(card.getCardId(), toNamed);
         assertThat(card.getCardType()).isEqualTo(CorporateCardType.INDIVIDUAL);
@@ -989,12 +1049,12 @@ class CorporateCardServiceImplTest {
         CostCenter marketing = costCenter("MKT-01", "ACTIVE");
         when(repo.findById(marketing.getCostCenterId())).thenReturn(Optional.of(marketing));
 
-        var pooled = service.create(new CorporateCardRequest("Marketing Events", "1111", CardNetwork.VISA, "HDFC Bank",
+        var pooled = service.create(new CorporateCardRequest("Marketing Events", "1111", "VISA", "HDFC Bank",
                 CorporateCardType.SHARED_POOL, null, null, null, marketing.getCostCenterId()));
         assertThat(pooled.costCenter().costCenterId()).isEqualTo(marketing.getCostCenterId());
         assertThat(pooled.costCenter().source()).isEqualTo("CARD");
 
-        var named = service.create(new CorporateCardRequest("Ravi's card", "2222", CardNetwork.VISA, "HDFC Bank",
+        var named = service.create(new CorporateCardRequest("Ravi's card", "2222", "VISA", "HDFC Bank",
                 CorporateCardType.INDIVIDUAL, null, null, null, marketing.getCostCenterId()));
         assertThat(named.costCenter().costCenterId()).isNull();
         assertThat(named.costCenter().source()).isEqualTo("HOME");
@@ -1006,7 +1066,7 @@ class CorporateCardServiceImplTest {
         CostCenter closed = costCenter("OLD-01", "INACTIVE");
         when(repo.findById(closed.getCostCenterId())).thenReturn(Optional.of(closed));
 
-        assertThatThrownBy(() -> service.create(new CorporateCardRequest("Old pool", "3333", CardNetwork.VISA, "HDFC Bank",
+        assertThatThrownBy(() -> service.create(new CorporateCardRequest("Old pool", "3333", "VISA", "HDFC Bank",
                 CorporateCardType.SHARED_POOL, null, null, null, closed.getCostCenterId())))
                 .isInstanceOf(BusinessRuleViolationException.class)
                 .hasMessageContaining("OLD-01");

@@ -72,6 +72,9 @@ public class CashAdvanceRecoveryService {
         CashAdvance advance = cashAdvanceRepository.findById(advanceId)
                 .orElseThrow(() -> new ResourceNotFoundException("Cash advance not found: " + advanceId));
 
+        if (CorporateCardServiceImpl.isCardAdvance(advance)) {
+            throw new BusinessRuleViolationException("This is a company card request: no cash was paid, so there is nothing to recover.");
+        }
         BigDecimal outstanding = outstanding(advance);
         if (outstanding.signum() <= 0 || "CLOSED".equalsIgnoreCase(advance.getStatus())) {
             throw new BusinessRuleViolationException("This advance has no outstanding balance to recover.");

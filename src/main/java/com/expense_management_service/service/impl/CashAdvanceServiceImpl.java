@@ -649,6 +649,13 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         CashAdvance entity =
                 findEntity(advanceId);
 
+        // A company card request never enters the cash approval (no cash is paid on it). A rejected one is asked again
+        // with a new card request.
+        if (CorporateCardServiceImpl.isCardAdvance(entity)) {
+            throw new BusinessRuleViolationException(
+                    "This is a company card request, not a cash advance. Send a new card request to ask again.");
+        }
+
         if ("SUBMITTED".equalsIgnoreCase(entity.getStatus())
                 || "PENDING_APPROVAL".equalsIgnoreCase(entity.getStatus())
                 || "PENDING_COST_CENTER_APPROVAL".equalsIgnoreCase(entity.getStatus())
@@ -825,10 +832,12 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         String oldStatus = entity.getStatus();
 
+        // Who approved is recorded even for a Finance account whose token has no employee id (falls back to email / user id),
+        // so the approval trail never shows an approval with no approver.
         String actingUser =
                 (approverId != null && !approverId.isBlank())
                         ? approverId
-                        : currentUserService.getEmployeeId();
+                        : currentUserService.getActorId();
 
         String nextStatus;
 
@@ -1079,7 +1088,9 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
             );
         }
 
-        if (!"APPROVED".equalsIgnoreCase(currentStatusUpper)) {
+        // An approved advance wrongly marked OVERDUE before any payment (see restoreNeverDisbursedOverdue) is still an
+        // approved advance waiting for its money: Finance can disburse it without waiting for the nightly correction.
+        if (!"APPROVED".equalsIgnoreCase(currentStatusUpper) && !markedOverdueBeforePayment(entity)) {
 
             throw new BusinessRuleViolationException(
                     "Only APPROVED cash advances can be disbursed."
@@ -1582,6 +1593,8 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     @Override
     public void processOverdueAdvances() {
 
+        restoreNeverDisbursedOverdue();
+
         List<CashAdvance> activeAdvances =
                 cashAdvanceRepository.findByStatusIn(
                         List.of(
@@ -1643,6 +1656,50 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     }
 
 
+    /** OVERDUE with nothing paid out, and APPROVED just before it was marked (from the OVERDUE_MARKED audit row). */
+    boolean markedOverdueBeforePayment(CashAdvance advance) {
+        if (!"OVERDUE".equalsIgnoreCase(advance.getStatus())
+                || advance.getDisbursedAt() != null
+                || (advance.getDisbursedAmount() != null && advance.getDisbursedAmount().signum() > 0)) {
+            return false;
+        }
+        return auditLogRepository
+                .findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc("CashAdvance", advance.getAdvanceId()).stream()
+                .filter(a -> "OVERDUE_MARKED".equals(a.getAction()))
+                .map(AuditLog::getOldValue)
+                .findFirst()
+                .map("APPROVED"::equals)
+                .orElse(false);
+    }
+
+    /**
+     * Only money actually paid out can be overdue. An advance marked OVERDUE while it was still waiting to be disbursed
+     * (by an older version of the sweep) is put back to the status it had then - normally APPROVED - so Finance can
+     * disburse it. The status comes from the OVERDUE_MARKED audit row; an advance without one is left alone.
+     */
+    void restoreNeverDisbursedOverdue() {
+        for (CashAdvance advance : cashAdvanceRepository.findByStatusIn(List.of("OVERDUE"))) {
+            if (!markedOverdueBeforePayment(advance)) {
+                continue; // only the known case: approved, then wrongly marked overdue before any payment
+            }
+            String before = "APPROVED";
+            advance.setStatus(before);
+            cashAdvanceRepository.save(advance);
+            auditLogRepository.save(AuditLog.builder()
+                    .entityName("CashAdvance")
+                    .entityId(advance.getAdvanceId())
+                    .action("OVERDUE_CLEARED")
+                    .oldValue("OVERDUE")
+                    .newValue(before)
+                    .reason("Never disbursed: an advance is overdue only after its money is paid out")
+                    .performedBy("SYSTEM")
+                    .performedAt(LocalDateTime.now())
+                    .build());
+            log.info("Advance {} was marked overdue before it was disbursed; restored to {}", advance.getAdvanceId(), before);
+        }
+    }
+
+
     // ============================================================
     // CANCEL
     // ============================================================
@@ -1657,6 +1714,13 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
                 entity.getStatus() != null
                         ? entity.getStatus().toUpperCase()
                         : "";
+
+        // A company card request can be withdrawn only while it waits; once the card is issued, Finance takes it back.
+        if (CorporateCardServiceImpl.isCardAdvance(entity) && !CorporateCardServiceImpl.CARD_REQUESTED.equals(st)) {
+            throw new BusinessRuleViolationException(CorporateCardServiceImpl.CARD_ISSUED.equals(st)
+                    ? "The company card was already issued for this request. Return the card to Finance instead."
+                    : "This company card request is already closed.");
+        }
 
         if (List.of(
                 "DISBURSED",
@@ -1686,9 +1750,13 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     @Override
     public void delete(UUID advanceId) {
 
-        cashAdvanceRepository.delete(
-                findEntity(advanceId)
-        );
+        CashAdvance entity = findEntity(advanceId);
+        // A company card request is a record of the request and of the card issued on it: cancel it, never delete it.
+        if (CorporateCardServiceImpl.isCardAdvance(entity)) {
+            throw new BusinessRuleViolationException(
+                    "A company card request cannot be deleted. Cancel it while it is waiting instead.");
+        }
+        cashAdvanceRepository.delete(entity);
     }
 
 

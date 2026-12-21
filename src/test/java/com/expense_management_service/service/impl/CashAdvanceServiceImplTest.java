@@ -393,6 +393,40 @@ class CashAdvanceServiceImplTest {
     }
 
     @Test
+    void disburse_acceptsAnApprovedAdvanceWronglyMarkedOverdueBeforePayment() {
+        CashAdvance advance = CashAdvance.builder()
+                .advanceId(advanceId)
+                .amount(new BigDecimal("2500.00"))
+                .status("OVERDUE")
+                .build();
+        when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
+        when(cashAdvanceRepository.save(any(CashAdvance.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc("CashAdvance", advanceId))
+                .thenReturn(List.of(com.expense_management_service.entity.AuditLog.builder()
+                        .action("OVERDUE_MARKED").oldValue("APPROVED").newValue("OVERDUE").build()));
+
+        CashAdvanceResponse response = cashAdvanceService.disburse(advanceId, "FIN001", bankTransfer());
+
+        assertEquals("IN_PROGRESS", response.status());
+    }
+
+    @Test
+    void disburse_refusesAnOverdueAdvanceThatWasNotApprovedBeforeIt() {
+        CashAdvance advance = CashAdvance.builder()
+                .advanceId(advanceId)
+                .amount(new BigDecimal("2500.00"))
+                .status("OVERDUE")
+                .build();
+        when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc("CashAdvance", advanceId))
+                .thenReturn(List.of());
+
+        org.junit.jupiter.api.Assertions.assertThrows(
+                com.expense_management_service.common.exception.BusinessRuleViolationException.class,
+                () -> cashAdvanceService.disburse(advanceId, "FIN001", bankTransfer()));
+    }
+
+    @Test
     void disburse_bankTransfer_recordsTransferDetailsAndStartsExpenseWindow() {
         CashAdvance advance = approvedAdvance();
         when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
@@ -801,6 +835,46 @@ class CashAdvanceServiceImplTest {
         assertEquals("OVERDUE", pastWindow.getStatus());
         verify(cashAdvanceRepository).save(pastWindow);
         verify(approvalEventPublisher).publish(eq("CASH_ADVANCE_OVERDUE"), eq(advanceId), anyString());
+    }
+
+    @Test
+    void processOverdueAdvances_restoresAnAdvanceMarkedOverdueBeforeItWasDisbursed() {
+        CashAdvance neverPaid = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("2500.00"))
+                .approvedAmount(new BigDecimal("2500.00"))
+                .status("OVERDUE")
+                .build();
+        when(cashAdvanceRepository.findByStatusIn(List.of("OVERDUE"))).thenReturn(List.of(neverPaid));
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc("CashAdvance", advanceId))
+                .thenReturn(List.of(com.expense_management_service.entity.AuditLog.builder()
+                        .action("OVERDUE_MARKED").oldValue("APPROVED").newValue("OVERDUE").build()));
+
+        cashAdvanceService.processOverdueAdvances();
+
+        assertEquals("APPROVED", neverPaid.getStatus());
+        verify(cashAdvanceRepository).save(neverPaid);
+        verify(auditLogRepository).save(org.mockito.ArgumentMatchers.argThat(a ->
+                "OVERDUE_CLEARED".equals(a.getAction()) && "APPROVED".equals(a.getNewValue())));
+    }
+
+    @Test
+    void processOverdueAdvances_keepsAPaidOutAdvanceOverdue() {
+        CashAdvance paidOut = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("2500.00"))
+                .disbursedAt(LocalDateTime.now().minusDays(60))
+                .status("OVERDUE")
+                .build();
+        when(cashAdvanceRepository.findByStatusIn(List.of("OVERDUE"))).thenReturn(List.of(paidOut));
+
+        cashAdvanceService.processOverdueAdvances();
+
+        assertEquals("OVERDUE", paidOut.getStatus());
+        verify(auditLogRepository, org.mockito.Mockito.never())
+                .findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc("CashAdvance", advanceId);
     }
 
     @Test

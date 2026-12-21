@@ -20,6 +20,7 @@ import com.expense_management_service.dto.response.EmployeeCorporateCardResponse
 import com.expense_management_service.entity.AuditLog;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CorporateCard;
+import com.expense_management_service.entity.CorporateCardProfile;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.CostCenter;
 import com.expense_management_service.entity.Currency;
@@ -111,6 +112,15 @@ public class CorporateCardServiceImpl implements CorporateCardService {
             EnumSet.of(ReportStatus.REJECTED, ReportStatus.CANCELLED, ReportStatus.CLOSED, ReportStatus.REIMBURSED);
     /** Cash advance statuses that end a trip. */
     private static final Set<String> CLOSED_TRIP_ADVANCES = Set.of("REJECTED", "CANCELLED", "SETTLED", "CLOSED");
+    /**
+     * A company card request is a cash advance of this type: one record, no cash. It is never paid out, never owes a
+     * balance and never goes through the cash approval; the card Finance issues is linked to it.
+     */
+    public static final String CARD_ADVANCE_TYPE = "CORPORATE_CARD";
+    /** Card advance waiting for the reporting manager or Finance. */
+    public static final String CARD_REQUESTED = "CARD_REQUESTED";
+    /** Card advance whose card Finance issued; closed ({@code CLOSED}) when the card is returned. */
+    public static final String CARD_ISSUED = "CARD_ISSUED";
     /** Upper bound for "still held" periods in date-range queries (MySQL DATE max). */
     private static final LocalDate OPEN_END = LocalDate.of(9999, 12, 31);
 
@@ -159,6 +169,18 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     @Autowired(required = false)
     private CostCenterRepository costCenterRepository;
 
+    /** Card configurations (Masters). Optional so tests that build this service by hand keep working. */
+    @Autowired(required = false)
+    private com.expense_management_service.repository.CorporateCardProfileRepository profileRepository;
+
+    /** Bank master: a card entered by hand must name an active bank. Optional so hand-built tests keep working. */
+    @Autowired(required = false)
+    private com.expense_management_service.service.CardIssuingBankService bankService;
+
+    /** Network master: a card entered by hand must name an active network. Optional for hand-built tests. */
+    @Autowired(required = false)
+    private com.expense_management_service.service.CardNetworkService networkService;
+
     /**
      * Upcoming-trip card requests, to show which one an unlinked holding was issued for. Lazy: that service only uses
      * this one's static helpers, but keeps the wiring one way. Optional so tests that build this service by hand keep working.
@@ -174,12 +196,15 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     // ------------------------------------------------------------------ master
 
     @Override
-    public CorporateCardResponse create(CorporateCardRequest request) {
+    public CorporateCardResponse create(CorporateCardRequest rawRequest) {
+        CorporateCardProfile profile = findProfile(rawRequest.cardProfileId(), null);
+        CorporateCardRequest request = withMasters(withProfile(rawRequest, profile), profile, null, null);
         assertNicknameFree(request.nickname(), null);
         assertNotAlreadyRegistered(request, null);
 
         CorporateCard card = new CorporateCard();
         mapper.applyRequest(card, request);
+        card.setProfile(profile);
         card.setCurrency(findCurrency(request.currencyId()));
         card.setCostCenter(findCardCostCenter(request, null));
         card.setStatus(CorporateCardStatus.ACTIVE);
@@ -197,8 +222,11 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     }
 
     @Override
-    public CorporateCardResponse update(UUID cardId, CorporateCardRequest request) {
+    public CorporateCardResponse update(UUID cardId, CorporateCardRequest rawRequest) {
         CorporateCard card = findCard(cardId);
+        CorporateCardProfile profile = findProfile(rawRequest.cardProfileId(),
+                card.getProfile() != null ? card.getProfile().getProfileId() : null);
+        CorporateCardRequest request = withMasters(withProfile(rawRequest, profile), profile, card.getIssuingBank(), card.getNetwork());
         if (card.getStatus() == CorporateCardStatus.CLOSED) {
             throw new BusinessRuleViolationException("Card " + card.displayLabel() + " is closed and can no longer be edited.");
         }
@@ -214,6 +242,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         String before = describe(card);
         UUID previousCostCenterId = card.getCostCenter() != null ? card.getCostCenter().getCostCenterId() : null;
         mapper.applyRequest(card, request);
+        card.setProfile(profile);
         card.setCurrency(findCurrency(request.currencyId()));
         card.setCostCenter(findCardCostCenter(request, previousCostCenterId));
 
@@ -374,9 +403,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
             throw new IllegalArgumentException("The expected return date cannot be before the card is handed over ("
                     + DAY.format(from) + ").");
         }
-        if (expectedReturn == null && trip != null && trip.endDate() != null && !trip.endDate().isBefore(from)) {
-            expectedReturn = trip.endDate();
-        }
+        assertReturnWithinWindow(expectedReturn, trip);
         assertReturnNotAfterSettlement(expectedReturn, tripReportId, tripCashAdvanceId);
 
         LocalDate lastReturn = assignmentRepository.findByCard_CardIdOrderByAssignedFromDescAssignedAtDesc(cardId).stream()
@@ -405,6 +432,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .expectedReturnDate(expectedReturn)
                 .spendLimit(request.spendLimit())
                 .build());
+        markCardIssued(tripCashAdvanceId);
         audit(cardId, "CORPORATE_CARD_ASSIGNED", null,
                 fullName(employee) + " (" + employeeId + ") from " + from
                         + (trip != null ? " for trip " + tripLabel(trip) : "")
@@ -475,6 +503,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         holder.setUnassignedAt(LocalDateTime.now(clock));
         holder.setUnassignReason(reason);
         CorporateCardAssignment saved = assignmentRepository.save(holder);
+        markCardReturned(holder.getTripCashAdvanceId());
         String name = employeeName(holder.getEmployeeId());
         audit(cardId, "CORPORATE_CARD_UNASSIGNED", name + " (" + holder.getEmployeeId() + ")", "returned " + returnDate, reason);
         log.info("Unassigned corporate card {} from employee {} (returned {})", cardId, holder.getEmployeeId(), returnDate);
@@ -497,10 +526,11 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     /**
      * Links the card's current holding to one of the holder's open trips, changes it, or removes it (both ids null),
      * without handing the card back. Refused when the holder already charged the card on a report that would no longer
-     * be allowed. The expected return date is filled from the trip end when it was not set.
+     * be allowed. Linking a trip needs the date the card is due back (a new trip means a new return date, so the old
+     * one is never silently carried over); removing the link keeps the current return date unless a new one is given.
      */
     @Override
-    public CorporateCardResponse linkTrip(UUID cardId, UUID tripReportId, UUID tripCashAdvanceId) {
+    public CorporateCardResponse linkTrip(UUID cardId, UUID tripReportId, UUID tripCashAdvanceId, LocalDate expectedReturnDate) {
         CorporateCard card = findCard(cardId);
         CorporateCardAssignment holder = assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(cardId)
                 .orElseThrow(() -> new BusinessRuleViolationException("Card " + card.displayLabel()
@@ -531,18 +561,28 @@ public class CorporateCardServiceImpl implements CorporateCardService {
 
         String before = tripsOf(List.of(holder)).get(holder.getAssignmentId()) == null ? "no trip"
                 : tripLabel(tripsOf(List.of(holder)).get(holder.getAssignmentId()));
-        LocalDate expectedReturn = holder.getExpectedReturnDate();
-        if (expectedReturn == null && trip != null && trip.endDate() != null
-                && !trip.endDate().isBefore(holder.getAssignedFrom())) {
-            expectedReturn = trip.endDate();
+        if (trip != null && expectedReturnDate == null) {
+            throw new IllegalArgumentException("Choose when " + card.displayLabel() + " is due back to Finance for trip "
+                    + tripLabel(trip) + ".");
+        }
+        if (expectedReturnDate != null && expectedReturnDate.isBefore(holder.getAssignedFrom())) {
+            throw new IllegalArgumentException("The card return date (" + DAY.format(expectedReturnDate)
+                    + ") can't be before the day it was issued (" + DAY.format(holder.getAssignedFrom()) + ").");
+        }
+        LocalDate previousReturn = holder.getExpectedReturnDate();
+        LocalDate expectedReturn = expectedReturnDate != null ? expectedReturnDate : previousReturn;
+        if (expectedReturnDate != null || trip != null) {
+            assertReturnWithinWindow(expectedReturn, trip);
         }
         assertReturnNotAfterSettlement(expectedReturn, tripReportId, tripCashAdvanceId);
         holder.setTripReportId(tripReportId);
         holder.setTripCashAdvanceId(tripCashAdvanceId);
         holder.setExpectedReturnDate(expectedReturn);
         assignmentRepository.save(holder);
+        markCardIssued(tripCashAdvanceId);
         audit(cardId, trip != null ? "CORPORATE_CARD_TRIP_LINKED" : "CORPORATE_CARD_TRIP_UNLINKED",
-                before, trip != null ? tripLabel(trip) : "no trip", name + " (" + holder.getEmployeeId() + ")");
+                before + dueSuffix(previousReturn), (trip != null ? tripLabel(trip) : "no trip") + dueSuffix(expectedReturn),
+                name + " (" + holder.getEmployeeId() + ")");
         log.info("Corporate card {} held by {}: trip set to {}", cardId, holder.getEmployeeId(), trip == null ? "-" : trip.id());
         return toResponse(card);
     }
@@ -595,10 +635,15 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         List<CorporateCardAssignment> rows = assignmentRepository.findByCard_CardIdOrderByAssignedFromDescAssignedAtDesc(cardId);
         Map<String, String> names = employeeNames(rows.stream().map(CorporateCardAssignment::getEmployeeId).toList());
         Map<UUID, CorporateCardTripResponse> trips = tripsOf(rows);
+        // An issue with no linked report/advance shows the upcoming-trip request it was given for, as the card list does.
+        Map<UUID, CorporateCardTripResponse> planned = plannedTripsOf(rows);
         LocalDate today = LocalDate.now(clock);
         return rows.stream()
-                .map(a -> mapper.toAssignmentResponse(a, names.get(a.getEmployeeId()), trips.get(a.getAssignmentId()),
-                        today, usageOf(a)))
+                .map(a -> {
+                    CorporateCardTripResponse trip = trips.get(a.getAssignmentId());
+                    return mapper.toAssignmentResponse(a, names.get(a.getEmployeeId()),
+                            trip != null ? trip : planned.get(a.getAssignmentId()), today, usageOf(a));
+                })
                 .toList();
     }
 
@@ -644,7 +689,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         if (a.getTripCashAdvanceId() != null) {
             CashAdvance advance = cashAdvanceRepository.findById(a.getTripCashAdvanceId()).orElse(null);
             if (advance != null) {
-                requestedLabel = "Cash advance requested";
+                requestedLabel = isCardAdvance(advance) ? "Amount needed on card" : "Cash advance requested";
                 requested = advance.getApprovedAmount() != null ? advance.getApprovedAmount() : advance.getAmount();
                 if (currencyCode == null && advance.getCurrency() != null) {
                     currencyCode = advance.getCurrency().getCurrencyCode();
@@ -1024,6 +1069,64 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     }
 
     /** A pooled card's dedicated cost center from the form: must be active unless it is the one the card already had. */
+    /**
+     * The card configuration a card is onboarded from. It must be active, unless the card already uses it (a
+     * deactivated configuration stops new cards, not edits to existing ones).
+     */
+    private CorporateCardProfile findProfile(UUID profileId, UUID previousProfileId) {
+        if (profileId == null) {
+            return null;
+        }
+        if (profileRepository == null) {
+            throw new BusinessRuleViolationException("Card configurations are not available.");
+        }
+        CorporateCardProfile profile = profileRepository.findById(profileId)
+                .orElseThrow(() -> new ResourceNotFoundException("Card configuration not found with id: " + profileId));
+        if (!profile.isActive() && !profileId.equals(previousProfileId)) {
+            throw new BusinessRuleViolationException("Card configuration \"" + profile.getName()
+                    + "\" is inactive. Activate it in Masters, or pick another one.");
+        }
+        return profile;
+    }
+
+    /**
+     * The request as the card will be saved: a configuration's type, network, bank and currency win; its cost center
+     * and default limit fill those fields only when the form left them empty. Without a configuration, type, network
+     * and bank are required.
+     */
+    /**
+     * A card entered by hand (no configuration) must name an active bank and network from their masters, as the
+     * masters spell them; a card keeps the bank and network it already had. A configuration's bank and network were
+     * checked when the configuration was saved.
+     */
+    private CorporateCardRequest withMasters(CorporateCardRequest r, CorporateCardProfile profile, String previousBank,
+                                             String previousNetwork) {
+        if (profile != null) {
+            return r;
+        }
+        String bank = bankService != null ? bankService.requireActiveBank(r.issuingBank(), previousBank) : r.issuingBank();
+        String network = networkService != null ? networkService.requireActiveNetwork(r.network(), previousNetwork)
+                : r.network() == null ? null : r.network().trim().toUpperCase();
+        return new CorporateCardRequest(r.nickname(), r.lastFour(), network, bank, r.cardType(), r.currencyId(),
+                r.creditLimit(), r.notes(), r.costCenterId(), r.cardProfileId());
+    }
+
+    static CorporateCardRequest withProfile(CorporateCardRequest r, CorporateCardProfile p) {
+        if (p == null) {
+            if (r.cardType() == null || r.network() == null || r.network().isBlank() || r.issuingBank() == null || r.issuingBank().isBlank()) {
+                throw new BusinessRuleViolationException("Card type, network and issuing bank are required"
+                        + " when the card is not onboarded from a card configuration.");
+            }
+            return r;
+        }
+        UUID currencyId = p.getCurrency() != null ? p.getCurrency().getCurrencyId() : r.currencyId();
+        UUID costCenterId = r.costCenterId() != null ? r.costCenterId()
+                : p.getCostCenter() != null ? p.getCostCenter().getCostCenterId() : null;
+        BigDecimal limit = r.creditLimit() != null ? r.creditLimit() : p.getDefaultCreditLimit();
+        return new CorporateCardRequest(r.nickname(), r.lastFour(), p.getNetwork(), p.getIssuingBank(), p.getCardType(),
+                currencyId, limit, r.notes(), costCenterId, p.getProfileId());
+    }
+
     private CostCenter findCardCostCenter(CorporateCardRequest request, UUID previousCostCenterId) {
         if (request.cardType() == CorporateCardType.INDIVIDUAL || request.costCenterId() == null) {
             return null;
@@ -1062,6 +1165,33 @@ public class CorporateCardServiceImpl implements CorporateCardService {
      * end; expenses settled later), but the card must never be due back after the advance is due to be settled.
      * The settlement date comes from the advance, or from the advance a trip report is linked to; no date, no check.
      */
+    /** ", due 21 Dec 2026" for the audit trail, or nothing when there is no return date. */
+    private static String dueSuffix(LocalDate due) {
+        return due == null ? "" : ", due " + DAY.format(due);
+    }
+
+    /** A pooled card is returned between the trip end and this many days after it. */
+    static final int RETURN_WINDOW_DAYS = 30;
+
+    /**
+     * The card return date must fall between the trip's end and {@link #RETURN_WINDOW_DAYS} days after it. No trip, or
+     * a trip without an end date, no check.
+     */
+    private static void assertReturnWithinWindow(LocalDate expectedReturn, CorporateCardTripResponse trip) {
+        if (expectedReturn == null || trip == null || trip.endDate() == null) {
+            return;
+        }
+        LocalDate end = trip.endDate();
+        if (expectedReturn.isBefore(end)) {
+            throw new IllegalArgumentException("The card return date (" + DAY.format(expectedReturn) + ") can't be before"
+                    + " the trip ends (" + DAY.format(end) + ").");
+        }
+        if (expectedReturn.isAfter(end.plusDays(RETURN_WINDOW_DAYS))) {
+            throw new IllegalArgumentException("The card must be returned within " + RETURN_WINDOW_DAYS + " days after the"
+                    + " trip ends (" + DAY.format(end) + "), so by " + DAY.format(end.plusDays(RETURN_WINDOW_DAYS)) + " at the latest.");
+        }
+    }
+
     private void assertReturnNotAfterSettlement(LocalDate expectedReturn, UUID tripReportId, UUID tripCashAdvanceId) {
         if (expectedReturn == null) {
             return;
@@ -1167,6 +1297,39 @@ public class CorporateCardServiceImpl implements CorporateCardService {
 
     static boolean isClosedAdvance(CashAdvance a) {
         return a.getStatus() != null && CLOSED_TRIP_ADVANCES.contains(a.getStatus().trim().toUpperCase());
+    }
+
+    /** True for a company card request stored as a cash advance (no cash on it). */
+    public static boolean isCardAdvance(CashAdvance a) {
+        return a != null && CARD_ADVANCE_TYPE.equalsIgnoreCase(a.getRequestType());
+    }
+
+    /** A card was issued (or linked) for this card advance: it moves from requested to issued. Other advances: no-op. */
+    private void markCardIssued(UUID advanceId) {
+        if (advanceId == null) {
+            return;
+        }
+        cashAdvanceRepository.findById(advanceId)
+                .filter(CorporateCardServiceImpl::isCardAdvance)
+                .filter(a -> CARD_REQUESTED.equalsIgnoreCase(a.getStatus()))
+                .ifPresent(a -> {
+                    a.setStatus(CARD_ISSUED);
+                    cashAdvanceRepository.save(a);
+                });
+    }
+
+    /** The card of this card advance came back: the request is done. Other advances: no-op. */
+    private void markCardReturned(UUID advanceId) {
+        if (advanceId == null) {
+            return;
+        }
+        cashAdvanceRepository.findById(advanceId)
+                .filter(CorporateCardServiceImpl::isCardAdvance)
+                .filter(a -> CARD_ISSUED.equalsIgnoreCase(a.getStatus()) || CARD_REQUESTED.equalsIgnoreCase(a.getStatus()))
+                .ifPresent(a -> {
+                    a.setStatus("CLOSED");
+                    cashAdvanceRepository.save(a);
+                });
     }
 
     /** True when the card may be charged on {@code report}: no trip named, report unknown, or the report is that trip. */

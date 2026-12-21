@@ -1,6 +1,5 @@
 package com.expense_management_service.entity;
 
-import com.expense_management_service.enums.CardNetwork;
 import com.expense_management_service.enums.CorporateCardStatus;
 import com.expense_management_service.enums.CorporateCardType;
 import jakarta.persistence.*;
@@ -46,9 +45,9 @@ public class CorporateCard {
     @Column(name = "last_four", length = 4, nullable = false)
     private String lastFour;
 
-    @Enumerated(EnumType.STRING)
+    /** Network code from the card network master (Masters > Card Configuration > Networks), e.g. VISA. */
     @Column(name = "network", length = 20, nullable = false)
-    private CardNetwork network;
+    private String network;
 
     @Column(name = "issuing_bank", length = 100, nullable = false)
     private String issuingBank;
@@ -81,6 +80,12 @@ public class CorporateCard {
     @JoinColumn(name = "cost_center_id")
     @ToString.Exclude
     private CostCenter costCenter;
+
+    /** The card configuration (Masters) the card was onboarded from; null for cards added before configurations. */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "card_profile_id")
+    @ToString.Exclude
+    private CorporateCardProfile profile;
 
     @Column(name = "credit_limit", precision = 19, scale = 4)
     private BigDecimal creditLimit;

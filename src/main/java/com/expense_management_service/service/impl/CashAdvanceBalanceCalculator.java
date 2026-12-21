@@ -133,6 +133,9 @@ public class CashAdvanceBalanceCalculator {
         Map<UUID, BigDecimal> computed = rawOutstandingFor(advances);
         List<Drift> drift = new ArrayList<>();
         for (CashAdvance a : advances) {
+            if (CorporateCardServiceImpl.isCardAdvance(a)) {
+                continue; // a company card request: no cash was paid, so there is no balance to check
+            }
             BigDecimal calc = computed.get(a.getAdvanceId());
             BigDecimal stored = a.getOutstandingBalance();
             BigDecimal difference = stored == null ? null : stored.subtract(calc);

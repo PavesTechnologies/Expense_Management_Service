@@ -11,7 +11,6 @@ import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.EmployeeCache;
 import com.expense_management_service.entity.ExpenseReport;
-import com.expense_management_service.enums.CardNetwork;
 import com.expense_management_service.enums.CorporateCardRequestStage;
 import com.expense_management_service.enums.CorporateCardStatus;
 import com.expense_management_service.enums.CorporateCardType;
@@ -319,7 +318,7 @@ class CorporateCardTripRequestServiceImplTest {
 
     private CorporateCardAssignment held(UUID tripReportId, UUID tripAdvanceId) {
         CorporateCard card = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Travel Pool 1").lastFour("4321")
-                .network(CardNetwork.VISA).issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL)
+                .network("VISA").issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL)
                 .status(CorporateCardStatus.ACTIVE).build();
         return CorporateCardAssignment.builder().assignmentId(UUID.randomUUID()).card(card).employeeId(EMP)
                 .assignedFrom(LocalDate.of(2026, 12, 1)).tripReportId(tripReportId).tripCashAdvanceId(tripAdvanceId).build();

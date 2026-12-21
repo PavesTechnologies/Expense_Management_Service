@@ -34,8 +34,25 @@ public record CorporateCardResponse(
          * Where the card's spend is charged: source HOME (named card, the holder's home cost center; no id here),
          * CARD (pooled card with its own cost center) or TRIP (pooled card without one: the trip's cost center).
          */
-        CardCostCenterResponse costCenter
+        CardCostCenterResponse costCenter,
+        /** The card configuration (Masters) the card was onboarded from; null when none. */
+        ProfileRef cardProfile
 ) {
+    /** A card configuration, by id and name. */
+    public record ProfileRef(UUID profileId, String name) {
+    }
+
+    /** The form without a card configuration. */
+    public CorporateCardResponse(UUID cardId, String nickname, String lastFour, String maskedNumber, String network,
+                                 String issuingBank, String cardType, UUID currencyId, String currencyCode,
+                                 BigDecimal creditLimit, String status, String statusReason, String notes,
+                                 String displayLabel, Holder currentHolder, String createdBy, LocalDateTime createdAt,
+                                 LocalDateTime updatedAt, Spend spend, CardCostCenterResponse costCenter) {
+        this(cardId, nickname, lastFour, maskedNumber, network, issuingBank, cardType, currencyId, currencyCode,
+                creditLimit, status, statusReason, notes, displayLabel, currentHolder, createdBy, createdAt, updatedAt,
+                spend, costCenter, null);
+    }
+
     /** The form without a cost center. */
     public CorporateCardResponse(UUID cardId, String nickname, String lastFour, String maskedNumber, String network,
                                  String issuingBank, String cardType, UUID currencyId, String currencyCode,
@@ -61,7 +78,7 @@ public record CorporateCardResponse(
     public CorporateCardResponse withHolder(Holder holder) {
         return new CorporateCardResponse(cardId, nickname, lastFour, maskedNumber, network, issuingBank, cardType,
                 currencyId, currencyCode, creditLimit, status, statusReason, notes, displayLabel, holder, createdBy,
-                createdAt, updatedAt, spend, costCenter);
+                createdAt, updatedAt, spend, costCenter, cardProfile);
     }
 
     /**

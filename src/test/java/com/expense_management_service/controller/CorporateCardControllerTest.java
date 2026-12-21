@@ -3,7 +3,6 @@ package com.expense_management_service.controller;
 import com.expense_management_service.config.SecurityConfig;
 import com.expense_management_service.dto.request.CorporateCardRequest;
 import com.expense_management_service.dto.response.CorporateCardResponse;
-import com.expense_management_service.enums.CardNetwork;
 import com.expense_management_service.enums.CorporateCardType;
 import com.expense_management_service.security.JwtAuthConverter;
 import com.expense_management_service.service.CorporateCardService;
@@ -67,7 +66,7 @@ class CorporateCardControllerTest {
     }
 
     private String body() throws Exception {
-        return objectMapper.writeValueAsString(new CorporateCardRequest("Travel Pool 1", "4321", CardNetwork.VISA,
+        return objectMapper.writeValueAsString(new CorporateCardRequest("Travel Pool 1", "4321", "VISA",
                 "HDFC Bank", CorporateCardType.SHARED_POOL, null, null, null));
     }
 

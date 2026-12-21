@@ -20,6 +20,7 @@ import com.expense_management_service.dto.response.EmployeeCorporateCardResponse
 import com.expense_management_service.entity.AuditLog;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CorporateCard;
+import com.expense_management_service.entity.CorporateCardProfile;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.CostCenter;
 import com.expense_management_service.entity.Currency;
@@ -159,6 +160,18 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     @Autowired(required = false)
     private CostCenterRepository costCenterRepository;
 
+    /** Card configurations (Masters). Optional so tests that build this service by hand keep working. */
+    @Autowired(required = false)
+    private com.expense_management_service.repository.CorporateCardProfileRepository profileRepository;
+
+    /** Bank master: a card entered by hand must name an active bank. Optional so hand-built tests keep working. */
+    @Autowired(required = false)
+    private com.expense_management_service.service.CardIssuingBankService bankService;
+
+    /** Network master: a card entered by hand must name an active network. Optional for hand-built tests. */
+    @Autowired(required = false)
+    private com.expense_management_service.service.CardNetworkService networkService;
+
     /**
      * Upcoming-trip card requests, to show which one an unlinked holding was issued for. Lazy: that service only uses
      * this one's static helpers, but keeps the wiring one way. Optional so tests that build this service by hand keep working.
@@ -174,12 +187,15 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     // ------------------------------------------------------------------ master
 
     @Override
-    public CorporateCardResponse create(CorporateCardRequest request) {
+    public CorporateCardResponse create(CorporateCardRequest rawRequest) {
+        CorporateCardProfile profile = findProfile(rawRequest.cardProfileId(), null);
+        CorporateCardRequest request = withMasters(withProfile(rawRequest, profile), profile, null, null);
         assertNicknameFree(request.nickname(), null);
         assertNotAlreadyRegistered(request, null);
 
         CorporateCard card = new CorporateCard();
         mapper.applyRequest(card, request);
+        card.setProfile(profile);
         card.setCurrency(findCurrency(request.currencyId()));
         card.setCostCenter(findCardCostCenter(request, null));
         card.setStatus(CorporateCardStatus.ACTIVE);
@@ -197,8 +213,11 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     }
 
     @Override
-    public CorporateCardResponse update(UUID cardId, CorporateCardRequest request) {
+    public CorporateCardResponse update(UUID cardId, CorporateCardRequest rawRequest) {
         CorporateCard card = findCard(cardId);
+        CorporateCardProfile profile = findProfile(rawRequest.cardProfileId(),
+                card.getProfile() != null ? card.getProfile().getProfileId() : null);
+        CorporateCardRequest request = withMasters(withProfile(rawRequest, profile), profile, card.getIssuingBank(), card.getNetwork());
         if (card.getStatus() == CorporateCardStatus.CLOSED) {
             throw new BusinessRuleViolationException("Card " + card.displayLabel() + " is closed and can no longer be edited.");
         }
@@ -214,6 +233,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         String before = describe(card);
         UUID previousCostCenterId = card.getCostCenter() != null ? card.getCostCenter().getCostCenterId() : null;
         mapper.applyRequest(card, request);
+        card.setProfile(profile);
         card.setCurrency(findCurrency(request.currencyId()));
         card.setCostCenter(findCardCostCenter(request, previousCostCenterId));
 
@@ -1024,6 +1044,64 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     }
 
     /** A pooled card's dedicated cost center from the form: must be active unless it is the one the card already had. */
+    /**
+     * The card configuration a card is onboarded from. It must be active, unless the card already uses it (a
+     * deactivated configuration stops new cards, not edits to existing ones).
+     */
+    private CorporateCardProfile findProfile(UUID profileId, UUID previousProfileId) {
+        if (profileId == null) {
+            return null;
+        }
+        if (profileRepository == null) {
+            throw new BusinessRuleViolationException("Card configurations are not available.");
+        }
+        CorporateCardProfile profile = profileRepository.findById(profileId)
+                .orElseThrow(() -> new ResourceNotFoundException("Card configuration not found with id: " + profileId));
+        if (!profile.isActive() && !profileId.equals(previousProfileId)) {
+            throw new BusinessRuleViolationException("Card configuration \"" + profile.getName()
+                    + "\" is inactive. Activate it in Masters, or pick another one.");
+        }
+        return profile;
+    }
+
+    /**
+     * The request as the card will be saved: a configuration's type, network, bank and currency win; its cost center
+     * and default limit fill those fields only when the form left them empty. Without a configuration, type, network
+     * and bank are required.
+     */
+    /**
+     * A card entered by hand (no configuration) must name an active bank and network from their masters, as the
+     * masters spell them; a card keeps the bank and network it already had. A configuration's bank and network were
+     * checked when the configuration was saved.
+     */
+    private CorporateCardRequest withMasters(CorporateCardRequest r, CorporateCardProfile profile, String previousBank,
+                                             String previousNetwork) {
+        if (profile != null) {
+            return r;
+        }
+        String bank = bankService != null ? bankService.requireActiveBank(r.issuingBank(), previousBank) : r.issuingBank();
+        String network = networkService != null ? networkService.requireActiveNetwork(r.network(), previousNetwork)
+                : r.network() == null ? null : r.network().trim().toUpperCase();
+        return new CorporateCardRequest(r.nickname(), r.lastFour(), network, bank, r.cardType(), r.currencyId(),
+                r.creditLimit(), r.notes(), r.costCenterId(), r.cardProfileId());
+    }
+
+    static CorporateCardRequest withProfile(CorporateCardRequest r, CorporateCardProfile p) {
+        if (p == null) {
+            if (r.cardType() == null || r.network() == null || r.network().isBlank() || r.issuingBank() == null || r.issuingBank().isBlank()) {
+                throw new BusinessRuleViolationException("Card type, network and issuing bank are required"
+                        + " when the card is not onboarded from a card configuration.");
+            }
+            return r;
+        }
+        UUID currencyId = p.getCurrency() != null ? p.getCurrency().getCurrencyId() : r.currencyId();
+        UUID costCenterId = r.costCenterId() != null ? r.costCenterId()
+                : p.getCostCenter() != null ? p.getCostCenter().getCostCenterId() : null;
+        BigDecimal limit = r.creditLimit() != null ? r.creditLimit() : p.getDefaultCreditLimit();
+        return new CorporateCardRequest(r.nickname(), r.lastFour(), p.getNetwork(), p.getIssuingBank(), p.getCardType(),
+                currencyId, limit, r.notes(), costCenterId, p.getProfileId());
+    }
+
     private CostCenter findCardCostCenter(CorporateCardRequest request, UUID previousCostCenterId) {
         if (request.cardType() == CorporateCardType.INDIVIDUAL || request.costCenterId() == null) {
             return null;

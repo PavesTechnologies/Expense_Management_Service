@@ -14,7 +14,6 @@ import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
 import com.expense_management_service.entity.EmployeeCache;
-import com.expense_management_service.enums.CardNetwork;
 import com.expense_management_service.enums.CorporateCardStatus;
 import com.expense_management_service.enums.CorporateCardType;
 import com.expense_management_service.enums.EmployeePaymentMethod;
@@ -85,7 +84,7 @@ class CorporateCardServiceImplTest {
                 Clock.fixed(TODAY.atStartOfDay(ZoneId.of("Asia/Kolkata")).toInstant(), ZoneId.of("Asia/Kolkata")));
 
         card = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Travel Pool 1").lastFour("4321")
-                .network(CardNetwork.VISA).issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL)
+                .network("VISA").issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL)
                 .status(CorporateCardStatus.ACTIVE).build();
 
         when(currentUserService.getCurrentUser()).thenReturn(new CurrentUser(UUID.randomUUID(), 1L, "9000001",
@@ -99,7 +98,7 @@ class CorporateCardServiceImplTest {
     }
 
     private CorporateCardRequest request(String nickname) {
-        return new CorporateCardRequest(nickname, "4321", CardNetwork.VISA, "HDFC Bank", CorporateCardType.SHARED_POOL,
+        return new CorporateCardRequest(nickname, "4321", "VISA", "HDFC Bank", CorporateCardType.SHARED_POOL,
                 null, null, null);
     }
 
@@ -119,7 +118,7 @@ class CorporateCardServiceImplTest {
 
     @Test
     void create_refusesSamePhysicalCardTwice() {
-        when(cardRepository.findByIssuingBankIgnoreCaseAndNetworkAndLastFourAndStatusNot("HDFC Bank", CardNetwork.VISA, "4321",
+        when(cardRepository.findByIssuingBankIgnoreCaseAndNetworkAndLastFourAndStatusNot("HDFC Bank", "VISA", "4321",
                 CorporateCardStatus.CLOSED)).thenReturn(List.of(card));
         assertThatThrownBy(() -> service.create(request("Another name")))
                 .isInstanceOf(DuplicateResourceException.class)
@@ -259,7 +258,7 @@ class CorporateCardServiceImplTest {
     @Test
     void line_companyCard_refusedWhenSeveralCardsHeldAndNoneChosen() {
         CorporateCard other = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Mine").lastFour("1111")
-                .network(CardNetwork.RUPAY).issuingBank("SBI").cardType(CorporateCardType.INDIVIDUAL).status(CorporateCardStatus.ACTIVE).build();
+                .network("RUPAY").issuingBank("SBI").cardType(CorporateCardType.INDIVIDUAL).status(CorporateCardStatus.ACTIVE).build();
         CorporateCardAssignment second = held(TODAY.minusDays(30), null);
         second.setCard(other);
         when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(TODAY.minusDays(5), null), second));
@@ -702,7 +701,7 @@ class CorporateCardServiceImplTest {
     void assign_namedCard_refusedWhenEmployeeAlreadyHoldsANamedCard() {
         makeNamed();
         CorporateCard other = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Ravi Named").lastFour("1111")
-                .network(CardNetwork.RUPAY).issuingBank("SBI").cardType(CorporateCardType.INDIVIDUAL).status(CorporateCardStatus.ACTIVE).build();
+                .network("RUPAY").issuingBank("SBI").cardType(CorporateCardType.INDIVIDUAL).status(CorporateCardStatus.ACTIVE).build();
         CorporateCardAssignment existing = held(TODAY.minusDays(30), null);
         existing.setCard(other);
         when(assignmentRepository.findByEmployeeIdInAndAssignedToIsNull(List.of(EMP))).thenReturn(List.of(existing));
@@ -716,7 +715,7 @@ class CorporateCardServiceImplTest {
     void assign_namedCard_allowedWhenEmployeeHoldsOnlyAPooledCard() {
         makeNamed();
         CorporateCard pooled = CorporateCard.builder().cardId(UUID.randomUUID()).nickname("Pool 9").lastFour("2222")
-                .network(CardNetwork.VISA).issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL).status(CorporateCardStatus.ACTIVE).build();
+                .network("VISA").issuingBank("HDFC Bank").cardType(CorporateCardType.SHARED_POOL).status(CorporateCardStatus.ACTIVE).build();
         CorporateCardAssignment existing = held(TODAY.minusDays(3), null);
         existing.setCard(pooled);
         when(assignmentRepository.findByEmployeeIdInAndAssignedToIsNull(List.of(EMP))).thenReturn(List.of(existing));
@@ -758,7 +757,7 @@ class CorporateCardServiceImplTest {
     void update_refusesTypeChangeWhileHeld() {
         when(assignmentRepository.findFirstByCard_CardIdAndAssignedToIsNull(card.getCardId()))
                 .thenReturn(Optional.of(held(TODAY.minusDays(3), null)));
-        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", CardNetwork.VISA, "HDFC Bank", CorporateCardType.INDIVIDUAL,
+        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", "VISA", "HDFC Bank", CorporateCardType.INDIVIDUAL,
                 null, null, null);
         assertThatThrownBy(() -> service.update(card.getCardId(), toNamed))
                 .isInstanceOf(BusinessRuleViolationException.class)
@@ -768,7 +767,7 @@ class CorporateCardServiceImplTest {
 
     @Test
     void update_allowsTypeChangeWhileWithFinance() {
-        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", CardNetwork.VISA, "HDFC Bank", CorporateCardType.INDIVIDUAL,
+        var toNamed = new CorporateCardRequest("Travel Pool 1", "4321", "VISA", "HDFC Bank", CorporateCardType.INDIVIDUAL,
                 null, null, null);
         service.update(card.getCardId(), toNamed);
         assertThat(card.getCardType()).isEqualTo(CorporateCardType.INDIVIDUAL);
@@ -989,12 +988,12 @@ class CorporateCardServiceImplTest {
         CostCenter marketing = costCenter("MKT-01", "ACTIVE");
         when(repo.findById(marketing.getCostCenterId())).thenReturn(Optional.of(marketing));
 
-        var pooled = service.create(new CorporateCardRequest("Marketing Events", "1111", CardNetwork.VISA, "HDFC Bank",
+        var pooled = service.create(new CorporateCardRequest("Marketing Events", "1111", "VISA", "HDFC Bank",
                 CorporateCardType.SHARED_POOL, null, null, null, marketing.getCostCenterId()));
         assertThat(pooled.costCenter().costCenterId()).isEqualTo(marketing.getCostCenterId());
         assertThat(pooled.costCenter().source()).isEqualTo("CARD");
 
-        var named = service.create(new CorporateCardRequest("Ravi's card", "2222", CardNetwork.VISA, "HDFC Bank",
+        var named = service.create(new CorporateCardRequest("Ravi's card", "2222", "VISA", "HDFC Bank",
                 CorporateCardType.INDIVIDUAL, null, null, null, marketing.getCostCenterId()));
         assertThat(named.costCenter().costCenterId()).isNull();
         assertThat(named.costCenter().source()).isEqualTo("HOME");
@@ -1006,7 +1005,7 @@ class CorporateCardServiceImplTest {
         CostCenter closed = costCenter("OLD-01", "INACTIVE");
         when(repo.findById(closed.getCostCenterId())).thenReturn(Optional.of(closed));
 
-        assertThatThrownBy(() -> service.create(new CorporateCardRequest("Old pool", "3333", CardNetwork.VISA, "HDFC Bank",
+        assertThatThrownBy(() -> service.create(new CorporateCardRequest("Old pool", "3333", "VISA", "HDFC Bank",
                 CorporateCardType.SHARED_POOL, null, null, null, closed.getCostCenterId())))
                 .isInstanceOf(BusinessRuleViolationException.class)
                 .hasMessageContaining("OLD-01");

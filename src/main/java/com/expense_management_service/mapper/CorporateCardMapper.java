@@ -57,7 +57,7 @@ public class CorporateCardMapper {
                 card.getNickname(),
                 card.getLastFour(),
                 card.maskedNumber(),
-                card.getNetwork() != null ? card.getNetwork().name() : null,
+                card.getNetwork(),
                 card.getIssuingBank(),
                 card.getCardType() != null ? card.getCardType().name() : null,
                 currency != null ? currency.getCurrencyId() : null,
@@ -75,7 +75,9 @@ public class CorporateCardMapper {
                 card.getCreatedAt(),
                 card.getUpdatedAt(),
                 spend,
-                cardCostCenter(card));
+                cardCostCenter(card),
+                card.getProfile() == null ? null : new CorporateCardResponse.ProfileRef(
+                        card.getProfile().getProfileId(), card.getProfile().getName()));
     }
 
     /**
@@ -175,7 +177,7 @@ public class CorporateCardMapper {
                 a.getAssignmentId(),
                 card.getNickname(),
                 card.maskedNumber(),
-                card.getNetwork() != null ? card.getNetwork().name() : null,
+                card.getNetwork(),
                 card.getIssuingBank(),
                 card.getCardType() != null ? card.getCardType().name() : null,
                 card.getStatus() != null ? card.getStatus().name() : null,

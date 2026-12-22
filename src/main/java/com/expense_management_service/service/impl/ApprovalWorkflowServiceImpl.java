@@ -7,6 +7,7 @@ import com.expense_management_service.dto.request.RejectReportRequest;
 import com.expense_management_service.dto.response.ApprovalQueueItemResponse;
 import com.expense_management_service.dto.response.BudgetEncumbranceOutcome;
 import com.expense_management_service.dto.response.BudgetWarning;
+import com.expense_management_service.dto.response.CardOverBudget;
 import com.expense_management_service.dto.response.ApprovalLevelProgressResponse;
 import com.expense_management_service.dto.response.ApprovalStatusResponse;
 import com.expense_management_service.dto.response.CorrectionRequestResponse;
@@ -188,12 +189,13 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     // ---------------------------------------------------------------------
 
     @Override
-    public ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason) {
+    public ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason, String overBudgetReason) {
         ExpenseReport report = findReport(reportId);
+        String budgetReason = cardOverBudgetReason(report, overBudgetReason);
 
         if (report.getReportStatus() == ReportStatus.AWAITING_CORRECTION) {
             assertOverLimitReason(report, overLimitReason);
-            return resubmitCorrection(report);
+            return resubmitCorrection(report, budgetReason);
         }
 
         assertDraft(report);
@@ -214,7 +216,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         ApprovalFlow flow = approvalFlowResolutionService.resolveMatchingFlow(report);
         int cycle = nextSubmissionCycle(reportId);
 
-        logBudgetWarnings(budgetEncumbranceService.validateAndEncumber(report, cycle));
+        logBudgetWarnings(encumber(report, cycle, budgetReason));
         materializeChain(report, flow, cycle);
         chainCorrectnessService.applyCorrectnessPasses(report, cycle);
 
@@ -275,6 +277,67 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
             report.setLateSubmissionReason(reason);
             recordLateSubmission(report, deadline, reason);
         }
+    }
+
+    /** Audit action holding the employee's reason for company card spend over a cost center's budget. */
+    static final String CARD_OVER_BUDGET_REASON_ACTION = "CARD_OVER_BUDGET_REASON";
+
+    /**
+     * The reason to submit with when company card spend takes a cost center over its budget: the one given now, else
+     * the latest one given on an earlier submit of this report; null when there is none (then the budget check stays
+     * strict and asks for one if it is needed). A reason given now must be at least
+     * {@link #MIN_OVER_LIMIT_REASON_LENGTH} characters.
+     */
+    private String cardOverBudgetReason(ExpenseReport report, String overBudgetReason) {
+        String reason = overBudgetReason == null ? "" : overBudgetReason.trim();
+        if (!reason.isEmpty()) {
+            if (reason.length() < MIN_OVER_LIMIT_REASON_LENGTH) {
+                throw new BusinessRuleViolationException("Give a reason for the company card spend over budget of at least "
+                        + MIN_OVER_LIMIT_REASON_LENGTH + " characters.");
+            }
+            return reason;
+        }
+        if (auditLogRepository == null) {
+            return null;
+        }
+        return auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc("ExpenseReport",
+                        CARD_OVER_BUDGET_REASON_ACTION, List.of(report.getReportId())).stream()
+                .map(AuditLog::getReason).filter(r -> r != null && !r.isBlank()).findFirst().orElse(null);
+    }
+
+    /** Reserves the report's budget; with a reason, company card spend may take a cost center over its budget. */
+    private BudgetEncumbranceOutcome encumber(ExpenseReport report, int cycle, String budgetReason) {
+        if (budgetReason == null) {
+            return budgetEncumbranceService.validateAndEncumber(report, cycle);
+        }
+        BudgetEncumbranceOutcome outcome = budgetEncumbranceService.validateAndEncumber(report, cycle, true);
+        recordCardOverBudget(report, budgetReason, outcome == null ? List.of() : outcome.cardOverBudget());
+        return outcome;
+    }
+
+    /** Audit trail (and approvers' view) of company card spend that went over a cost center's budget, with the reason. */
+    private void recordCardOverBudget(ExpenseReport report, String reason, List<CardOverBudget> overBudget) {
+        if (overBudget == null || overBudget.isEmpty()) {
+            return;
+        }
+        String detail = overBudget.stream()
+                .map(o -> o.costCenterCode() + " over by " + o.overBy().setScale(2, java.math.RoundingMode.HALF_UP).toPlainString())
+                .collect(java.util.stream.Collectors.joining("; "));
+        log.warn("Report {}: company card spend over budget accepted with reason ({})", report.getReportId(), detail);
+        approvalEventPublisher.publish("CARD_SPEND_OVER_BUDGET", report.getReportId(), detail);
+        if (auditLogRepository == null) {
+            return;
+        }
+        auditLogRepository.save(AuditLog.builder()
+                .entityName("ExpenseReport")
+                .entityId(report.getReportId())
+                .action(CARD_OVER_BUDGET_REASON_ACTION)
+                .oldValue(detail)
+                .newValue(reason)
+                .performedBy(report.getEmployeeId())
+                .performedAt(LocalDateTime.now())
+                .reason(reason.length() > 500 ? reason.substring(0, 500) : reason)
+                .build());
     }
 
     /** Shortest reason accepted for going over a company card's spending limit, same as a late-submission reason. */
@@ -388,7 +451,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
      * full restart back at Manager, since a client-billable flip (for one example) is never a
      * flow-matching criterion at all but must still force re-approval.
      */
-    private ExpenseReportResponse resubmitCorrection(ExpenseReport report) {
+    private ExpenseReportResponse resubmitCorrection(ExpenseReport report, String budgetReason) {
         taxSnapshotService.freezeForSubmission(report);
         PolicyDecision decision = policyEvaluationGateway.evaluate(report);
         if (!decision.allowed()) {
@@ -417,10 +480,10 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
             restart = !sameFlow;
         }
 
-        return restart ? fullRestart(report, rematchedFlow) : resumeInPlace(report, currentCycle);
+        return restart ? fullRestart(report, rematchedFlow, budgetReason) : resumeInPlace(report, currentCycle, budgetReason);
     }
 
-    private ExpenseReportResponse resumeInPlace(ExpenseReport report, int cycle) {
+    private ExpenseReportResponse resumeInPlace(ExpenseReport report, int cycle, String budgetReason) {
         var activeInstance = approvalLevelInstanceRepository
                 .findByReport_ReportIdAndSubmissionCycleAndStatus(report.getReportId(), cycle, LevelInstanceStatus.ACTIVE)
                 .orElseThrow(() -> new IllegalStateException(
@@ -432,7 +495,11 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         // says nothing about whether the underlying splits changed. Must run BEFORE the existing
         // NEEDS_CORRECTION-only reset below, so a review reset here for a material change is not
         // then skipped by that narrower check.
-        budgetEncumbranceService.reconcileForCycle(report, cycle);
+        if (budgetReason == null) {
+            budgetEncumbranceService.reconcileForCycle(report, cycle);
+        } else {
+            recordCardOverBudget(report, budgetReason, budgetEncumbranceService.reconcileForCycle(report, cycle, true));
+        }
         if (activeInstance.getLevelType() == LevelType.APPROVAL) {
             reconcileSplitOwnerApprovals(report, activeInstance);
         }
@@ -462,12 +529,12 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         return toResponse(findReport(report.getReportId()));
     }
 
-    private ExpenseReportResponse fullRestart(ExpenseReport report, ApprovalFlow newFlow) {
+    private ExpenseReportResponse fullRestart(ExpenseReport report, ApprovalFlow newFlow, String budgetReason) {
         int oldCycle = currentSubmissionCycle(report.getReportId());
         cancelAllOpenInstances(report, oldCycle);
 
         int newCycle = oldCycle + 1;
-        logBudgetWarnings(budgetEncumbranceService.validateAndEncumber(report, newCycle));
+        logBudgetWarnings(encumber(report, newCycle, budgetReason));
         materializeChain(report, newFlow, newCycle);
         chainCorrectnessService.applyCorrectnessPasses(report, newCycle);
 

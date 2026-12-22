@@ -1006,20 +1006,20 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     /**
      * What spend on {@code card} defaults to (null when nothing can be worked out):
      * <ul>
-     *   <li>Named card: the holder's home cost center, i.e. an active cost center of their department.</li>
-     *   <li>Pooled card with its own (active) cost center: that one.</li>
+     *   <li>Any card with its own (active) cost center: that one (for a named card, the department it belongs to).</li>
+     *   <li>Named card without one: the holder's home cost center, i.e. an active cost center of their department.</li>
      *   <li>Pooled card without one: the cost center of the trip it is checked out for ({@code holding}'s trip report
      *       or cash advance), else the cost center of {@code report}, the trip's expense report.</li>
      * </ul>
      */
     private DefaultCostCenter defaultCostCenter(CorporateCard card, CorporateCardAssignment holding, String holderId,
                                                 ExpenseReport report) {
+        if (isActiveCostCenter(card.getCostCenter())) {
+            return new DefaultCostCenter(card.getCostCenter(), CardCostCenterResponse.CARD);
+        }
         if (card.getCardType() == CorporateCardType.INDIVIDUAL) {
             CostCenter home = homeCostCenter(holderId, report);
             return home == null ? null : new DefaultCostCenter(home, CardCostCenterResponse.HOME);
-        }
-        if (isActiveCostCenter(card.getCostCenter())) {
-            return new DefaultCostCenter(card.getCostCenter(), CardCostCenterResponse.CARD);
         }
         CostCenter trip = tripCostCenter(holding, report);
         return trip == null ? null : new DefaultCostCenter(trip, CardCostCenterResponse.TRIP);
@@ -1132,7 +1132,7 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     }
 
     private CostCenter findCardCostCenter(CorporateCardRequest request, UUID previousCostCenterId) {
-        if (request.cardType() == CorporateCardType.INDIVIDUAL || request.costCenterId() == null) {
+        if (request.costCenterId() == null) {
             return null;
         }
         if (costCenterRepository == null) {

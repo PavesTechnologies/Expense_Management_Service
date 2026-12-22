@@ -1,6 +1,8 @@
 package com.expense_management_service.service.impl;
 
+import com.expense_management_service.common.exception.BusinessRuleViolationException;
 import com.expense_management_service.common.exception.ResourceNotFoundException;
+import com.expense_management_service.dto.response.CardOverBudget;
 import com.expense_management_service.dto.response.BudgetEncumbranceOutcome;
 import com.expense_management_service.dto.response.BudgetWarning;
 import com.expense_management_service.entity.BudgetEncumbrance;
@@ -51,6 +53,11 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
 
     @Override
     public BudgetEncumbranceOutcome validateAndEncumber(ExpenseReport report, int submissionCycle) {
+        return validateAndEncumber(report, submissionCycle, false);
+    }
+
+    @Override
+    public BudgetEncumbranceOutcome validateAndEncumber(ExpenseReport report, int submissionCycle, boolean allowCardOverBudget) {
         // A report linked to a cash advance is not reserved against the Cost Center again: the approved
         // advance already holds its money in the budget (CashAdvanceBudgetAllocator), so reserving the
         // report's total here would charge the same money twice. Its spend is tracked against the advance
@@ -78,6 +85,8 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
         List<UUID> sortedCostCenterIds = neededByCostCenter.keySet().stream().sorted().toList();
         Map<UUID, CostCenterBudget> lockedBudgets = new LinkedHashMap<>();
         List<BudgetWarning> warnings = new ArrayList<>();
+        Map<UUID, BigDecimal> cardByCostCenter = cardSpendByCostCenter(report);
+        List<CardOverBudget> overBudget = new ArrayList<>();
 
         for (UUID costCenterId : sortedCostCenterIds) {
             CostCenter costCenter = costCenterById.get(costCenterId);
@@ -99,8 +108,8 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
             CostCenterBudget budget = budgetOpt.get();
             BigDecimal effectiveAvailable = effectiveAvailable(budget);
             if (needed.compareTo(effectiveAvailable) > 0) {
-                throw new IllegalArgumentException(insufficientBudgetMessage(costCenter.getCostCenterCode(), "this submission needs",
-                        needed, budget.getAvailableBudget(), effectiveAvailable));
+                cardOverBudgetOrThrow(costCenter, needed, cardByCostCenter.getOrDefault(costCenterId, BigDecimal.ZERO),
+                        budget, effectiveAvailable, allowCardOverBudget, "this submission needs", overBudget);
             }
 
             BigDecimal effectiveAvailableAfter = effectiveAvailable.subtract(needed);
@@ -132,7 +141,7 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
 
         List<BudgetEncumbrance> saved = budgetEncumbranceRepository.saveAll(toCreate);
         log.info("Created {} ACTIVE budget encumbrance(s) for report {} cycle {}", saved.size(), report.getReportId(), submissionCycle);
-        return new BudgetEncumbranceOutcome(saved.stream().map(budgetEncumbranceMapper::toResponse).toList(), warnings);
+        return new BudgetEncumbranceOutcome(saved.stream().map(budgetEncumbranceMapper::toResponse).toList(), warnings, overBudget);
     }
 
     /**
@@ -221,6 +230,56 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
     }
 
     /**
+     * The cost center can't cover {@code needed}. Company card spend has already been paid by the bank, so when the
+     * shortfall is covered by the card spend charged to this cost center (the rest of the report still fits), it may
+     * go over the budget - but only with the employee's reason ({@code allow}); without one this asks for it. Any
+     * other shortfall is refused as before.
+     */
+    private static void cardOverBudgetOrThrow(CostCenter costCenter, BigDecimal needed, BigDecimal cardNeeded, CostCenterBudget budget,
+                                              BigDecimal effectiveAvailable, boolean allow, String needsPhrase,
+                                              List<CardOverBudget> overBudget) {
+        BigDecimal shortfall = needed.subtract(effectiveAvailable.max(BigDecimal.ZERO));
+        boolean coveredByCard = cardNeeded.signum() > 0 && cardNeeded.min(needed).compareTo(shortfall) >= 0;
+        if (!coveredByCard) {
+            throw new IllegalArgumentException(insufficientBudgetMessage(costCenter.getCostCenterCode(), needsPhrase,
+                    needed, budget.getAvailableBudget(), effectiveAvailable));
+        }
+        if (!allow) {
+            throw new BusinessRuleViolationException(BudgetEncumbranceService.CARD_OVER_BUDGET_MESSAGE_PREFIX + " "
+                    + costCenter.getCostCenterCode() + " over its budget by " + money(shortfall) + " (only "
+                    + money(effectiveAvailable.max(BigDecimal.ZERO)) + " is available). The card has already been charged,"
+                    + " so you can still submit: give a reason for going over the budget (at least 10 characters).");
+        }
+        overBudget.add(new CardOverBudget(costCenter.getCostCenterId(), costCenter.getCostCenterCode(), shortfall));
+    }
+
+    /** Company card spend on the report per cost center it is charged to (split shares, else the line's or report's). */
+    private static Map<UUID, BigDecimal> cardSpendByCostCenter(ExpenseReport report) {
+        Map<UUID, BigDecimal> result = new HashMap<>();
+        List<ExpenseLineItem> lineItems = report.getExpenseLineItems() != null ? report.getExpenseLineItems() : List.of();
+        for (ExpenseLineItem line : lineItems) {
+            if (line.getCorporateCard() == null) {
+                continue;
+            }
+            List<ExpenseSplit> splits = line.getExpenseSplits() == null ? List.of()
+                    : line.getExpenseSplits().stream().filter(s -> s.getRemovedAt() == null).toList();
+            if (!splits.isEmpty()) {
+                for (ExpenseSplit split : splits) {
+                    if (split.getCostCenter() != null && split.getAllocatedAmount() != null) {
+                        result.merge(split.getCostCenter().getCostCenterId(), split.getAllocatedAmount(), BigDecimal::add);
+                    }
+                }
+            } else {
+                CostCenter cc = line.getCostCenter() != null ? line.getCostCenter() : report.getCostCenter();
+                if (cc != null && line.getBaseAmount() != null) {
+                    result.merge(cc.getCostCenterId(), line.getBaseAmount(), BigDecimal::add);
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
      * Spells out why: the budget page's "Available" is budget less payments made, while a submission
      * is checked against that less what other submitted-but-unpaid reports have reserved.
      */
@@ -285,6 +344,11 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
      */
     @Override
     public void reconcileForCycle(ExpenseReport report, int submissionCycle) {
+        reconcileForCycle(report, submissionCycle, false);
+    }
+
+    @Override
+    public List<CardOverBudget> reconcileForCycle(ExpenseReport report, int submissionCycle, boolean allowCardOverBudget) {
         List<BudgetEncumbrance> active = budgetEncumbranceRepository
                 .findByReport_ReportIdAndSubmissionCycleAndStatus(report.getReportId(), submissionCycle, BudgetEncumbranceStatus.ACTIVE);
         List<Target> currentTargets = resolveTargets(report);
@@ -292,7 +356,7 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
         if (matchesExactly(active, currentTargets, report)) {
             log.info("Report {} cycle {}: encumbrance reconciliation found no budget-impacting change - leaving {} ACTIVE encumbrance(s) untouched",
                     report.getReportId(), submissionCycle, active.size());
-            return;
+            return List.of();
         }
 
         log.info("Report {} cycle {}: budget-impacting change detected during correction - reconciling encumbrances in place",
@@ -376,6 +440,8 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
 
         Map<UUID, CostCenterBudget> lockedBudgets = new LinkedHashMap<>();
         List<BudgetWarning> warnings = new ArrayList<>();
+        Map<UUID, BigDecimal> cardByCostCenter = cardSpendByCostCenter(report);
+        List<CardOverBudget> overBudget = new ArrayList<>();
         for (UUID costCenterId : costCenterIdsToCheck) {
             BigDecimal newAmount = newAmountByCostCenter.getOrDefault(costCenterId, BigDecimal.ZERO);
             BigDecimal oldAmount = oldAmountByCostCenter.getOrDefault(costCenterId, BigDecimal.ZERO);
@@ -398,8 +464,8 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
             CostCenterBudget budget = budgetOpt.get();
             BigDecimal effectiveAvailable = effectiveAvailable(budget);
             if (incremental.compareTo(effectiveAvailable) > 0) {
-                throw new IllegalArgumentException(insufficientBudgetMessage(costCenter.getCostCenterCode(), "this correction needs an additional",
-                        incremental, budget.getAvailableBudget(), effectiveAvailable));
+                cardOverBudgetOrThrow(costCenter, incremental, cardByCostCenter.getOrDefault(costCenterId, BigDecimal.ZERO),
+                        budget, effectiveAvailable, allowCardOverBudget, "this correction needs an additional", overBudget);
             }
 
             BigDecimal effectiveAvailableAfter = effectiveAvailable.subtract(incremental);
@@ -455,6 +521,7 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
 
         log.info("Report {} cycle {}: reconciled encumbrances - {} updated in place, {} released, {} newly created",
                 report.getReportId(), submissionCycle, toUpdate.size(), toRelease.size(), toCreate.size());
+        return overBudget;
     }
 
     /**

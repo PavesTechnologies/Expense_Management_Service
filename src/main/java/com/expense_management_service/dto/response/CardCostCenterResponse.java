@@ -5,7 +5,7 @@ import java.util.UUID;
 /**
  * The cost center a corporate card's spend is charged to, and where it came from ({@code source}):
  * <ul>
- *   <li>{@link #HOME}: a named card, so the holder's home cost center (their department's).</li>
+ *   <li>{@link #HOME}: a named card without its own cost center, so the holder's home cost center (their department's).</li>
  *   <li>{@link #CARD}: a pooled card with its own dedicated cost center.</li>
  *   <li>{@link #TRIP}: a pooled card without one, so the cost center of the trip it is checked out for.</li>
  * </ul>

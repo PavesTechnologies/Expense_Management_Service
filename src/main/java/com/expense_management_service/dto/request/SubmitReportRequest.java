@@ -9,9 +9,15 @@ import jakarta.validation.constraints.Size;
 public record SubmitReportRequest(
         @Size(max = 2000) String lateSubmissionReason,
         /** Needed only when the report's company card spend is over the trip's spending limit: why it went over. */
-        @Size(max = 2000) String overLimitReason
+        @Size(max = 2000) String overLimitReason,
+        /** Needed only when the report's company card spend takes a cost center over its budget: why it went over. */
+        @Size(max = 2000) String overBudgetReason
 ) {
     public SubmitReportRequest(String lateSubmissionReason) {
-        this(lateSubmissionReason, null);
+        this(lateSubmissionReason, null, null);
+    }
+
+    public SubmitReportRequest(String lateSubmissionReason, String overLimitReason) {
+        this(lateSubmissionReason, overLimitReason, null);
     }
 }

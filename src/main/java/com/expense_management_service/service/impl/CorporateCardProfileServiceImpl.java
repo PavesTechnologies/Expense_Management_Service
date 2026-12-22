@@ -122,8 +122,9 @@ public class CorporateCardProfileServiceImpl implements CorporateCardProfileServ
                 ? bankService.requireActiveBank(request.issuingBank(), profile.getIssuingBank())
                 : request.issuingBank().trim());
         profile.setCurrency(findCurrency(request.currencyId(), previousCurrency));
-        profile.setCostCenter(request.cardType() == CorporateCardType.INDIVIDUAL
-                ? null : findCostCenter(request.costCenterId(), previousCostCenter));
+        // Both kinds may carry a cost center: a named card's tells which department it belongs to
+        // (empty = the cardholder's own department).
+        profile.setCostCenter(findCostCenter(request.costCenterId(), previousCostCenter));
         profile.setDefaultCreditLimit(request.defaultCreditLimit());
         profile.setNotes(request.notes() == null || request.notes().isBlank() ? null : request.notes().trim());
     }

@@ -49,7 +49,8 @@ public class ApprovalWorkflowController {
             @RequestBody(required = false) @jakarta.validation.Valid com.expense_management_service.dto.request.SubmitReportRequest body) {
         String lateReason = body != null ? body.lateSubmissionReason() : null;
         String overLimitReason = body != null ? body.overLimitReason() : null;
-        return ApiResponse.success("Report submitted for approval", approvalWorkflowService.submit(reportId, lateReason, overLimitReason));
+        String overBudgetReason = body != null ? body.overBudgetReason() : null;
+        return ApiResponse.success("Report submitted for approval", approvalWorkflowService.submit(reportId, lateReason, overLimitReason, overBudgetReason));
     }
 
     /** Owner-only (checked in the service): change the reason for going over the company card's trip limit. */

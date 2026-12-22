@@ -99,6 +99,76 @@ class BudgetEncumbranceServiceImplTest {
     }
 
     // ---------------------------------------------------------------------
+    // Company card spend over budget: allowed with a reason, only for the card-covered shortfall
+    // ---------------------------------------------------------------------
+
+    private ExpenseLineItem cardLineItem(BigDecimal amount) {
+        ExpenseLineItem line = normalLineItem(amount);
+        line.setCorporateCard(com.expense_management_service.entity.CorporateCard.builder().cardId(UUID.randomUUID()).build());
+        return line;
+    }
+
+    private CostCenterBudget headerBudget(String available) {
+        CostCenterBudget budget = budgetWith(headerCostCenter, new BigDecimal(available), null);
+        when(costCenterBudgetRepository.findWithLockByCostCenter_CostCenterIdAndFiscalYearIgnoreCase(headerCostCenter.getCostCenterId(), "FY2026"))
+                .thenReturn(Optional.of(budget));
+        when(budgetEncumbranceRepository.findForUpdateByBudget_BudgetIdAndStatus(budget.getBudgetId(), BudgetEncumbranceStatus.ACTIVE))
+                .thenReturn(List.of());
+        return budget;
+    }
+
+    @Test
+    void cardSpendOverBudget_withoutReason_asksForOne() {
+        report.setExpenseLineItems(List.of(normalLineItem(BigDecimal.valueOf(3000)), cardLineItem(BigDecimal.valueOf(8000))));
+        headerBudget("5000");
+
+        assertThatThrownBy(() -> service.validateAndEncumber(report, 1))
+                .isInstanceOf(com.expense_management_service.common.exception.BusinessRuleViolationException.class)
+                .hasMessageStartingWith(com.expense_management_service.service.BudgetEncumbranceService.CARD_OVER_BUDGET_MESSAGE_PREFIX)
+                .hasMessageContaining("CC-HEADER").hasMessageContaining("6,000.00");
+        verify(budgetEncumbranceRepository, never()).saveAll(anyList());
+    }
+
+    @Test
+    void cardSpendOverBudget_withReason_isReservedAndReported() {
+        report.setExpenseLineItems(List.of(normalLineItem(BigDecimal.valueOf(3000)), cardLineItem(BigDecimal.valueOf(8000))));
+        headerBudget("5000");
+        when(budgetEncumbranceRepository.saveAll(anyList())).thenAnswer(inv -> inv.getArgument(0));
+
+        BudgetEncumbranceOutcome outcome = service.validateAndEncumber(report, 1, true);
+
+        assertThat(outcome.encumbrances()).hasSize(1);
+        assertThat(outcome.encumbrances().get(0).amount()).isEqualByComparingTo("11000");
+        assertThat(outcome.cardOverBudget()).singleElement().satisfies(o -> {
+            assertThat(o.costCenterCode()).isEqualTo("CC-HEADER");
+            assertThat(o.overBy()).isEqualByComparingTo("6000");
+        });
+    }
+
+    @Test
+    void nonCardSpendOverBudget_isStillRefused_evenWithReason() {
+        // 7000 of own (non-card) spend alone doesn't fit 5000: a card reason can't cover that.
+        report.setExpenseLineItems(List.of(normalLineItem(BigDecimal.valueOf(7000)), cardLineItem(BigDecimal.valueOf(1000))));
+        headerBudget("5000");
+
+        assertThatThrownBy(() -> service.validateAndEncumber(report, 1, true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Insufficient budget");
+        verify(budgetEncumbranceRepository, never()).saveAll(anyList());
+    }
+
+    @Test
+    void withinBudget_cardSpendNeedsNoReason() {
+        report.setExpenseLineItems(List.of(cardLineItem(BigDecimal.valueOf(4000))));
+        headerBudget("5000");
+        when(budgetEncumbranceRepository.saveAll(anyList())).thenAnswer(inv -> inv.getArgument(0));
+
+        BudgetEncumbranceOutcome outcome = service.validateAndEncumber(report, 1);
+
+        assertThat(outcome.cardOverBudget()).isEmpty();
+    }
+
+    // ---------------------------------------------------------------------
     // Normal (non-split) expense - one report-level encumbrance against report.getCostCenter()
     // ---------------------------------------------------------------------
 

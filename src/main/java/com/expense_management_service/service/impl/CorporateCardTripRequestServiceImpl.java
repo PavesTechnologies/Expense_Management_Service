@@ -12,6 +12,7 @@ import com.expense_management_service.dto.response.CorporateCardTripResponse;
 import com.expense_management_service.entity.AuditLog;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.entity.CostCenter;
 import com.expense_management_service.entity.EmployeeCache;
 import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.enums.AuditSource;
@@ -21,6 +22,7 @@ import com.expense_management_service.enums.NotificationCategory;
 import com.expense_management_service.repository.AuditLogRepository;
 import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.repository.CorporateCardAssignmentRepository;
+import com.expense_management_service.repository.CostCenterRepository;
 import com.expense_management_service.repository.EmployeeCacheRepository;
 import com.expense_management_service.repository.ExpenseReportRepository;
 import com.expense_management_service.security.CurrentUserService;
@@ -117,12 +119,16 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
     @Autowired
     private Clock clock = Clock.systemDefaultZone();
 
+    /** Cost centers, for the requester's home cost center on upcoming-trip requests. Optional so tests built by hand work. */
+    @Autowired(required = false)
+    private CostCenterRepository costCenterRepository;
+
     /** The trip being asked about, already checked to belong to the caller. */
     private record Trip(CorporateCardTripResponse view, ExpenseReport report, boolean closed, String ownerId) {
     }
 
     /** A cash advance or report a request was made for, whoever owns it. */
-    private record TripRef(CorporateCardTripResponse view, String ownerId, boolean closed) {
+    private record TripRef(CorporateCardTripResponse view, String ownerId, boolean closed, CostCenter costCenter) {
     }
 
     /**
@@ -807,7 +813,8 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                     d.employeeId(), employeeName(d.employeeId()), d.purpose(), d.startDate(), d.endDate(), row.getReason(),
                     row.getPerformedAt(), d.amountNeeded(), d.neededByDate(), d.settlementDueDate(),
                     given != null ? CorporateCardRequestStage.CARD_ASSIGNED : approval.stage(),
-                    given != null ? given.getCard().displayLabel() : null);
+                    given != null ? given.getCard().displayLabel() : null)
+                    .withCostCenter(homeCostCenter(d.employeeId()));
         }
         UUID id = row.getEntityId();
         TripRef trip = tripRef(id);
@@ -827,7 +834,8 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                 CorporateCardServiceImpl.tripLabel(view), view.startDate(), view.endDate(), row.getReason(),
                 row.getPerformedAt(), latestAmount(rows), null, null,
                 given != null ? CorporateCardRequestStage.CARD_ASSIGNED : approval.stage(),
-                given != null ? given.getCard().displayLabel() : null);
+                given != null ? given.getCard().displayLabel() : null)
+                .withCostCenter(trip.costCenter());
     }
 
     /**
@@ -876,7 +884,8 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         }
         return new CorporateCardPendingRequest(CorporateCardPendingRequest.UPCOMING_TRIP, r.requestId(), null,
                 r.employeeId(), r.employeeName(), r.purpose(), r.startDate(), r.endDate(), r.note(), r.requestedAt(),
-                r.amountNeeded(), r.neededByDate(), r.settlementDueDate());
+                r.amountNeeded(), r.neededByDate(), r.settlementDueDate())
+                .withCostCenter(homeCostCenter(r.employeeId()));
     }
 
     private CorporateCardPendingRequest pendingTrip(AuditLog row, LocalDate today) {
@@ -900,7 +909,8 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         }
         return new CorporateCardPendingRequest(view.type(), id, id, owner, employeeName(owner),
                 CorporateCardServiceImpl.tripLabel(view), view.startDate(), view.endDate(), row.getReason(), requestedAt,
-                amountOf(row));
+                amountOf(row))
+                .withCostCenter(trip.costCenter());
     }
 
     /**
@@ -1034,14 +1044,39 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         CashAdvance advance = cashAdvanceRepository.findById(id).orElse(null);
         if (advance != null) {
             return new TripRef(CorporateCardServiceImpl.toTrip(advance), advance.getEmployeeId(),
-                    CorporateCardServiceImpl.isClosedAdvance(advance));
+                    CorporateCardServiceImpl.isClosedAdvance(advance), advance.getCostCenter());
         }
         ExpenseReport report = expenseReportRepository.findById(id).orElse(null);
         if (report == null) {
             return null;
         }
         return new TripRef(CorporateCardServiceImpl.toTrip(report), report.getEmployeeId(),
-                report.getReportStatus() != null && CorporateCardServiceImpl.CLOSED_TRIP_REPORTS.contains(report.getReportStatus()));
+                report.getReportStatus() != null && CorporateCardServiceImpl.CLOSED_TRIP_REPORTS.contains(report.getReportStatus()),
+                report.getCostCenter());
+    }
+
+    /**
+     * The employee's home cost center: the first active cost center (by code) of their department, the same rule the
+     * card's default cost center uses. Null when the department or its cost center is not known.
+     */
+    private CostCenter homeCostCenter(String employeeId) {
+        if (costCenterRepository == null || employeeId == null) {
+            return null;
+        }
+        String department = employeeCacheRepository.findByEmployeeId(employeeId).map(EmployeeCache::getDepartmentUuid).orElse(null);
+        if (department == null || department.isBlank()) {
+            return null;
+        }
+        UUID departmentUuid;
+        try {
+            departmentUuid = UUID.fromString(department.trim());
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        return costCenterRepository.findByDepartmentUuidOrderByCostCenterCodeAsc(departmentUuid).stream()
+                .filter(cc -> "ACTIVE".equalsIgnoreCase(cc.getStatus()))
+                .findFirst()
+                .orElse(null);
     }
 
     /** Finance Executive, Finance (manager) and Admin inboxes. */

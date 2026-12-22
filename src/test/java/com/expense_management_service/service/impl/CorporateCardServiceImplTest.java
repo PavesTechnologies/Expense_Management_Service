@@ -983,7 +983,7 @@ class CorporateCardServiceImplTest {
     }
 
     @Test
-    void costCenter_isKeptOnlyOnPooledCards() {
+    void costCenter_isKeptOnPooledAndNamedCards() {
         CostCenterRepository repo = costCenters();
         CostCenter marketing = costCenter("MKT-01", "ACTIVE");
         when(repo.findById(marketing.getCostCenterId())).thenReturn(Optional.of(marketing));
@@ -995,8 +995,13 @@ class CorporateCardServiceImplTest {
 
         var named = service.create(new CorporateCardRequest("Ravi's card", "2222", "VISA", "HDFC Bank",
                 CorporateCardType.INDIVIDUAL, null, null, null, marketing.getCostCenterId()));
-        assertThat(named.costCenter().costCenterId()).isNull();
-        assertThat(named.costCenter().source()).isEqualTo("HOME");
+        assertThat(named.costCenter().costCenterId()).isEqualTo(marketing.getCostCenterId());
+        assertThat(named.costCenter().source()).isEqualTo("CARD");
+
+        var namedNoDept = service.create(new CorporateCardRequest("Priya's card", "4444", "VISA", "HDFC Bank",
+                CorporateCardType.INDIVIDUAL, null, null, null, null));
+        assertThat(namedNoDept.costCenter().costCenterId()).isNull();
+        assertThat(namedNoDept.costCenter().source()).isEqualTo("HOME");
     }
 
     @Test

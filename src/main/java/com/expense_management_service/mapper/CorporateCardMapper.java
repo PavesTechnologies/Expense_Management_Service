@@ -81,15 +81,16 @@ public class CorporateCardMapper {
     }
 
     /**
-     * Where the card itself says its spend goes: HOME for a named card (the holder's home cost center, so no id here),
-     * CARD for a pooled card with its own cost center, TRIP for a pooled card without one.
+     * Where the card itself says its spend goes: CARD for any card with its own cost center (for a named card, the
+     * department it belongs to), HOME for a named card without one (the holder's home cost center, so no id here),
+     * TRIP for a pooled card without one.
      */
     public static CardCostCenterResponse cardCostCenter(CorporateCard card) {
-        if (card.getCardType() == com.expense_management_service.enums.CorporateCardType.INDIVIDUAL) {
-            return new CardCostCenterResponse(null, null, null, CardCostCenterResponse.HOME);
-        }
         if (card.getCostCenter() != null) {
             return costCenter(card.getCostCenter(), CardCostCenterResponse.CARD);
+        }
+        if (card.getCardType() == com.expense_management_service.enums.CorporateCardType.INDIVIDUAL) {
+            return new CardCostCenterResponse(null, null, null, CardCostCenterResponse.HOME);
         }
         return new CardCostCenterResponse(null, null, null, CardCostCenterResponse.TRIP);
     }

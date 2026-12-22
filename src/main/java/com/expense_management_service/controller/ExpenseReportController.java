@@ -84,6 +84,7 @@ public class ExpenseReportController {
             @RequestBody(required = false) @jakarta.validation.Valid com.expense_management_service.dto.request.SubmitReportRequest body) {
         String lateReason = body != null ? body.lateSubmissionReason() : null;
         String overLimitReason = body != null ? body.overLimitReason() : null;
-        return ApiResponse.success("Expense report submitted for approval", approvalWorkflowService.submit(reportId, lateReason, overLimitReason));
+        String overBudgetReason = body != null ? body.overBudgetReason() : null;
+        return ApiResponse.success("Expense report submitted for approval", approvalWorkflowService.submit(reportId, lateReason, overLimitReason, overBudgetReason));
     }
 }

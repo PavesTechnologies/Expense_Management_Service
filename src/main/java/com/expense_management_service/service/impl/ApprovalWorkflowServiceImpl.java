@@ -247,7 +247,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         ExpenseReportServiceImpl.assertReportingPeriod(report.getReportingPeriodStart(), report.getReportingPeriodEnd(),
                 LocalDate.now(clock));
         CashAdvance advance = report.getCashAdvance();
-        boolean linked = advance != null;
+        boolean linked = CorporateCardServiceImpl.hasCashAdvance(report);
         if (!linked && report.getTripEndDate() == null) {
             throw new BusinessRuleViolationException("Enter the estimated trip end date before submitting this report.");
         }
@@ -309,6 +309,51 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
                 .performedAt(LocalDateTime.now())
                 .reason(reason.length() > 500 ? reason.substring(0, 500) : reason)
                 .build());
+    }
+
+    /** Report statuses in which the owner may still change their over-limit reason: nothing has been decided yet. */
+    static final java.util.Set<ReportStatus> OVER_LIMIT_REASON_EDITABLE = java.util.EnumSet.of(ReportStatus.DRAFT,
+            ReportStatus.PENDING_APPROVAL, ReportStatus.AWAITING_CORRECTION, ReportStatus.QUERY_RAISED, ReportStatus.POLICY_REJECTED);
+
+    @Override
+    public String updateOverLimitReason(UUID reportId, String actingEmployeeId, String overLimitReason) {
+        ExpenseReport report = findReport(reportId);
+        if (!Objects.equals(report.getEmployeeId(), actingEmployeeId)) {
+            throw new AccessDeniedException("Only the report's owner may change the reason for the extra card spend");
+        }
+        if (!OVER_LIMIT_REASON_EDITABLE.contains(report.getReportStatus())) {
+            throw new BusinessRuleViolationException("This report is " + report.getReportStatus()
+                    + ", so the reason for the extra card spend can no longer be changed.");
+        }
+        if (corporateCardService == null || !corporateCardService.isOverCardLimit(reportId)) {
+            throw new BusinessRuleViolationException("Company card spend on this report is within its limit, so no reason is needed.");
+        }
+        String reason = overLimitReason == null ? "" : overLimitReason.trim();
+        if (reason.length() < MIN_OVER_LIMIT_REASON_LENGTH) {
+            throw new BusinessRuleViolationException("Give a reason for the extra spend of at least "
+                    + MIN_OVER_LIMIT_REASON_LENGTH + " characters.");
+        }
+        if (auditLogRepository == null) {
+            throw new IllegalStateException("Audit log is not available");
+        }
+        String previous = auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc("ExpenseReport",
+                        com.expense_management_service.service.CorporateCardService.OVER_LIMIT_REASON_ACTION, List.of(reportId))
+                .stream().map(AuditLog::getNewValue).filter(Objects::nonNull).findFirst().orElse(null);
+        if (reason.equals(previous)) {
+            return reason;
+        }
+        auditLogRepository.save(AuditLog.builder()
+                .entityName("ExpenseReport")
+                .entityId(reportId)
+                .action(com.expense_management_service.service.CorporateCardService.OVER_LIMIT_REASON_ACTION)
+                .oldValue(previous)
+                .newValue(reason)
+                .performedBy(actingEmployeeId)
+                .performedAt(LocalDateTime.now())
+                .reason(reason.length() > 500 ? reason.substring(0, 500) : reason)
+                .build());
+        log.info("Over-limit reason of report {} changed by {}", reportId, actingEmployeeId);
+        return reason;
     }
 
     private boolean hasOverLimitReason(ExpenseReport report) {
@@ -1682,7 +1727,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         // a cash advance: there they count against the advance like cash (see ReimbursementCalculator.grossForReport).
         BigDecimal reimbursableGross = expenseReportRepository.sumReimbursableBaseAmount(report.getReportId(),
                 com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
-        BigDecimal gross = ReimbursementCalculator.grossForReport(report.getCashAdvance() != null,
+        BigDecimal gross = ReimbursementCalculator.grossForReport(CorporateCardServiceImpl.hasCashAdvance(report),
                 report.getTotalAmount(), reimbursableGross);
         List<CashAdvanceAdjustment> adjustments = cashAdvanceAdjustmentRepository == null ? List.of()
                 : cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId()).stream().filter(CashAdvanceAdjustment::countsForReport)

@@ -1,5 +1,6 @@
 package com.expense_management_service.service.impl;
 
+import com.expense_management_service.common.exception.BusinessRuleViolationException;
 import com.expense_management_service.common.exception.ResourceNotFoundException;
 import com.expense_management_service.dto.request.ExpenseSplitReplaceRequest;
 import com.expense_management_service.dto.request.ExpenseSplitRequest;
@@ -108,6 +109,12 @@ public class ExpenseSplitServiceImpl implements ExpenseSplitService {
             throw new IllegalArgumentException(
                     "A split allocation must contain at least 2 splits - a single split is not a valid allocation. "
                             + "Remove the split entirely to keep this line item as a normal, unsplit expense.");
+        }
+
+        // A company-card expense is billed to the card's cost center as a whole: it cannot be split.
+        if (!incoming.isEmpty() && lineItem.getCorporateCard() != null) {
+            throw new BusinessRuleViolationException(
+                    "A company-card expense is billed to the card's cost center and cannot be split across cost centers.");
         }
 
         List<ExpenseSplit> existing = expenseSplitRepository.findByLineItem_LineItemIdAndRemovedAtIsNullOrderBySplitOrderAsc(lineItemId);

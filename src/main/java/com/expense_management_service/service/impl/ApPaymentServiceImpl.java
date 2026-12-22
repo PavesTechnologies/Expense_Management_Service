@@ -105,7 +105,7 @@ public class ApPaymentServiceImpl implements ApPaymentService {
     private ApPaymentQueueItemResponse toQueueItem(ExpenseReport report) {
         BigDecimal owed = amountOwed(report);
         ReimbursementCalculator.PaymentBreakdown why = ReimbursementCalculator.breakdown(report.getTotalAmount(),
-                report.getExpenseLineItems(), report.getCashAdvanceAdjustments(), owed, report.getCashAdvance() != null);
+                report.getExpenseLineItems(), report.getCashAdvanceAdjustments(), owed, CorporateCardServiceImpl.hasCashAdvance(report));
         return new ApPaymentQueueItemResponse(
                 report.getReportId(), report.getReportNumber(), report.getEmployeeId(), report.getTitle(),
                 report.getTotalAmount(), baseCurrencyCode,
@@ -456,7 +456,7 @@ public class ApPaymentServiceImpl implements ApPaymentService {
      * budget is still never consumed twice. Both direct paths follow the report's splits.
      */
     private void consumeBudgetAtPayment(ExpenseReport report) {
-        if (report.getCashAdvance() != null) {
+        if (CorporateCardServiceImpl.hasCashAdvance(report)) {
             // Linked to a cash advance: offsets already moved their share of the advance into utilization.
             // Charge only what AP pays now, and release the reservation made for the full total.
             int linkedCycle = approvalWorkflowService.getCurrentSubmissionCycle(report.getReportId());

@@ -25,6 +25,10 @@ import java.util.stream.Collectors;
  *   outstanding = amount - carriedOut - sum(ACTIVE adjustments) - sum(repayments)
  * </pre>
  *
+ * A company card request (type CORPORATE_CARD) pays no cash: what it owes is the card spend above the accepted limit
+ * ({@link CardAdvanceSpend}), less what was recovered by salary deduction, repaid, or bypassed by Finance (all stored as
+ * repayments). Unused limit is never owed.
+ *
  * Every financial decision (repayment limits, overdue checks, payroll deduction ceilings, recovery, carry-forward
  * capacity, dashboards, notifications, reconciliation) reads the balance through this class.
  *
@@ -41,10 +45,29 @@ public class CashAdvanceBalanceCalculator {
     private final CashAdvanceAdjustmentRepository adjustmentRepository;
     private final CashAdvanceRepaymentRepository repaymentRepository;
 
-    /** Outstanding balance of one advance. Throws if the records imply a negative balance (never clamps). */
+    /** Optional so tests that build the calculator directly still work; without it a card request owes nothing. */
+    private CardAdvanceSpend cardSpend;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCardSpend(CardAdvanceSpend cardSpend) {
+        this.cardSpend = cardSpend;
+    }
+
+    /**
+     * Outstanding balance of one advance. Throws if the records imply a negative balance (never clamps), except on a card
+     * request: its spend can drop after a recovery (a card line removed), and less spend never means Finance owes money.
+     */
     public BigDecimal outstanding(CashAdvance advance) {
         int decimals = decimals(advance);
+        if (CorporateCardServiceImpl.isCardAdvance(advance)) {
+            return CashAdvanceBalanceRules.roundToCurrency(rawOutstanding(advance).max(BigDecimal.ZERO), decimals);
+        }
         return CashAdvanceBalanceRules.requireNonNegative(rawOutstanding(advance), decimals);
+    }
+
+    /** The card figures of a company card request (accepted, spent, excess); zeros for any other advance. */
+    public CardAdvanceSpend.Figures cardFigures(CashAdvance advance) {
+        return cardSpend == null ? CardAdvanceSpend.Figures.NONE : cardSpend.figures(advance);
     }
 
     /**
@@ -55,6 +78,9 @@ public class CashAdvanceBalanceCalculator {
         UUID id = advance.getAdvanceId();
         BigDecimal offsets = activeOffsets(adjustmentRepository.findByCashAdvance_AdvanceId(id));
         BigDecimal repaid = repaymentTotal(repaymentRepository.findByCashAdvance_AdvanceId(id));
+        if (CorporateCardServiceImpl.isCardAdvance(advance)) {
+            return cardFigures(advance).excess().subtract(repaid);
+        }
         return CashAdvanceBalanceRules.ledgerBalance(advance, offsets, repaid);
     }
 
@@ -86,10 +112,16 @@ public class CashAdvanceBalanceCalculator {
                 .collect(Collectors.groupingBy(a -> a.getCashAdvance().getAdvanceId()));
         Map<UUID, List<CashAdvanceRepayment>> repayments = repaymentRepository.findByCashAdvance_AdvanceIdIn(ids).stream()
                 .collect(Collectors.groupingBy(r -> r.getCashAdvance().getAdvanceId()));
+        Map<UUID, CardAdvanceSpend.Figures> cards = cardSpend == null ? Map.of() : cardSpend.figuresFor(advances);
         for (CashAdvance advance : advances) {
             UUID id = advance.getAdvanceId();
             BigDecimal offsets = activeOffsets(adjustments.getOrDefault(id, List.of()));
             BigDecimal repaid = repaymentTotal(repayments.getOrDefault(id, List.of()));
+            if (CorporateCardServiceImpl.isCardAdvance(advance)) {
+                CardAdvanceSpend.Figures card = cards.getOrDefault(id, CardAdvanceSpend.Figures.NONE);
+                result.put(id, new Parts(card.spent(), repaid, BigDecimal.ZERO, card.excess().subtract(repaid)));
+                continue;
+            }
             result.put(id, new Parts(offsets, repaid, CashAdvanceBalanceRules.carriedOut(advance),
                     CashAdvanceBalanceRules.ledgerBalance(advance, offsets, repaid)));
         }

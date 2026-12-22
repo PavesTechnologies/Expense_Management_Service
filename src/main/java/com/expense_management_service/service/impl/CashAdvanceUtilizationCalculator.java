@@ -61,6 +61,17 @@ public class CashAdvanceUtilizationCalculator {
     private final CashAdvanceAdjustmentRepository cashAdvanceAdjustmentRepository;
     private final CashAdvanceRepaymentRepository cashAdvanceRepaymentRepository;
 
+    /** Optional so tests that build the calculator directly still work; without it a card request owes nothing. */
+    private CardAdvanceSpend cardSpend;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCardSpend(CardAdvanceSpend cardSpend) {
+        this.cardSpend = cardSpend;
+    }
+
+    /** Payment method of a repayment that records Finance bypassing a company card salary deduction. */
+    public static final String BYPASS_METHOD = "BYPASSED";
+
     public CashAdvanceUtilizationResponse calculate(CashAdvance advance) {
         UUID advanceId = advance.getAdvanceId();
 
@@ -128,14 +139,23 @@ public class CashAdvanceUtilizationCalculator {
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
 
         BigDecimal advanceAmount = nz(advance.getAmount());
-        // The outstanding figure comes from the records. The stored balance is only compared with it.
-        BigDecimal outstanding = CashAdvanceBalanceRules.ledgerBalance(advance, approvedUtilization, totalRepaid);
+        boolean isCard = CorporateCardServiceImpl.isCardAdvance(advance);
+        CardAdvanceSpend.Figures cardFigures = isCard && cardSpend != null ? cardSpend.figures(advance) : CardAdvanceSpend.Figures.NONE;
+        // The outstanding figure comes from the records. The stored balance is only compared with it. A card request owes
+        // only its spend above the accepted limit (see CardAdvanceSpend), never the unused limit.
+        BigDecimal outstanding = isCard
+                ? cardFigures.excess().subtract(totalRepaid).max(BigDecimal.ZERO)
+                : CashAdvanceBalanceRules.ledgerBalance(advance, approvedUtilization, totalRepaid);
         boolean balanceConsistent = outstanding.compareTo(nz(advance.getOutstandingBalance())) == 0;
 
         boolean closed = CLOSED.equalsIgnoreCase(advance.getStatus());
         // Expenses in approval will be set against the advance when approved, so that part of the balance is held for
-        // them. Only the rest can be settled now.
-        BigDecimal settleable = closed ? BigDecimal.ZERO : outstanding.subtract(inApproval).max(BigDecimal.ZERO);
+        // them. Only the rest can be settled now. On a card request the spend in approval can still be rejected, so
+        // nothing is settled until the trip's reports are final.
+        BigDecimal settleable = closed ? BigDecimal.ZERO
+                : isCard ? (inApproval.signum() > 0 ? BigDecimal.ZERO : outstanding)
+                : outstanding.subtract(inApproval).max(BigDecimal.ZERO);
+        CashAdvanceUtilizationResponse.CardSettlement card = isCard ? cardSettlement(cardFigures, repayments) : null;
 
         return new CashAdvanceUtilizationResponse(
                 advanceId,
@@ -158,7 +178,27 @@ public class CashAdvanceUtilizationCalculator {
                 linkedReports,
                 categories.values().stream().map(CategoryAccumulator::toResponse).toList(),
                 inApproval,
-                settleable);
+                settleable,
+                card);
+    }
+
+    /** The card part of a card request's settlement: limit, spend, excess, and how the excess was cleared. */
+    private static CashAdvanceUtilizationResponse.CardSettlement cardSettlement(CardAdvanceSpend.Figures f,
+                                                                              List<CashAdvanceRepayment> repayments) {
+        List<CashAdvanceUtilizationResponse.CardBypass> bypasses = repayments.stream()
+                .filter(CashAdvanceUtilizationCalculator::isBypass)
+                .map(r -> new CashAdvanceUtilizationResponse.CardBypass(r.getRepaymentId(), r.getAmount(), r.getNotes(),
+                        r.getRepaidBy(), r.getRepaidAt()))
+                .toList();
+        BigDecimal bypassed = sum(bypasses.stream().map(CashAdvanceUtilizationResponse.CardBypass::amount));
+        BigDecimal recovered = sum(repayments.stream().filter(r -> !isBypass(r)).map(CashAdvanceRepayment::getAmount));
+        return new CashAdvanceUtilizationResponse.CardSettlement(f.accepted(), f.spent(), f.excess(), recovered, bypassed,
+                f.cardGiven(), f.cardReturned(), bypasses);
+    }
+
+    /** True for a repayment that records Finance bypassing the salary deduction of a card request. */
+    public static boolean isBypass(CashAdvanceRepayment r) {
+        return BYPASS_METHOD.equalsIgnoreCase(r.getPaymentMethod());
     }
 
     // ------------------------------------------------------------ helpers

@@ -189,6 +189,10 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     @org.springframework.context.annotation.Lazy
     private com.expense_management_service.service.CorporateCardTripRequestService tripRequestService;
 
+    /** Works out what a card request owes back once its card is returned (spend above the limit). */
+    @Autowired(required = false)
+    private CashAdvanceBalanceCalculator balanceCalculator;
+
     private static final String COST_CENTER_ACTIVE = "ACTIVE";
 
     static final String EVENT_LIMIT_CHANGED = "CORPORATE_CARD_LIMIT_CHANGED";
@@ -1304,6 +1308,15 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         return a != null && CARD_ADVANCE_TYPE.equalsIgnoreCase(a.getRequestType());
     }
 
+    /**
+     * True when the report settles cash paid to the employee: it is linked to an advance that is not a company card
+     * request. A report on a card request is linked only so the trip's card can be charged on it; no cash was paid, so
+     * for money, budget and deadlines it is treated like a report without an advance.
+     */
+    public static boolean hasCashAdvance(ExpenseReport report) {
+        return report != null && report.getCashAdvance() != null && !isCardAdvance(report.getCashAdvance());
+    }
+
     /** A card was issued (or linked) for this card advance: it moves from requested to issued. Other advances: no-op. */
     private void markCardIssued(UUID advanceId) {
         if (advanceId == null) {
@@ -1327,7 +1340,18 @@ public class CorporateCardServiceImpl implements CorporateCardService {
                 .filter(CorporateCardServiceImpl::isCardAdvance)
                 .filter(a -> CARD_ISSUED.equalsIgnoreCase(a.getStatus()) || CARD_REQUESTED.equalsIgnoreCase(a.getStatus()))
                 .ifPresent(a -> {
-                    a.setStatus("CLOSED");
+                    boolean stillHeld = assignmentRepository.findByTripCashAdvanceIdOrderByAssignedFromDescAssignedAtDesc(advanceId)
+                            .stream().anyMatch(x -> x.getAssignedTo() == null);
+                    if (stillHeld) {
+                        return; // another card given for the same trip is still out: settling waits for it
+                    }
+                    // Settled like a cash advance: spend above the card limit is owed back, so the request waits for
+                    // settlement (salary deduction, or Finance's bypass). Within the limit, it is done.
+                    BigDecimal owed = balanceCalculator != null ? balanceCalculator.outstanding(a) : BigDecimal.ZERO;
+                    String status = owed.signum() > 0 ? CashAdvanceBalanceRules.STATUS_SETTLEMENT_PENDING : "CLOSED";
+                    a.setOutstandingBalance(owed);
+                    a.setStatus(status);
+                    CashAdvanceBalanceRules.stampSettlement(a, status, currentUserService.getActorId());
                     cashAdvanceRepository.save(a);
                 });
     }

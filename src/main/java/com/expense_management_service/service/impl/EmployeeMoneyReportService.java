@@ -392,7 +392,7 @@ public class EmployeeMoneyReportService {
                     BigDecimal owed = r.getReimbursableAmount() == null ? gross
                             : r.getReimbursableAmount().min(gross).max(BigDecimal.ZERO);
                     BigDecimal notPayable = gross.subtract(owed);
-                    if (r.getCashAdvance() != null) covered = covered.add(notPayable); else noPayment = noPayment.add(notPayable);
+                    if (CorporateCardServiceImpl.hasCashAdvance(r)) covered = covered.add(notPayable); else noPayment = noPayment.add(notPayable);
                     boolean completed = s == ReportStatus.REIMBURSED || r.getPaymentRoutingStatus() == PaymentRoutingStatus.PAYMENT_COMPLETED;
                     BigDecimal paidPart = completed ? owed
                             : (r.getPaidAmount() == null ? BigDecimal.ZERO : r.getPaidAmount().min(owed).max(BigDecimal.ZERO));

@@ -335,11 +335,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     @Transactional(readOnly = true)
     public List<CashAdvanceResponse> getAll() {
 
-        return cashAdvanceRepository
-                .findAll()
-                .stream()
-                .map(cashAdvanceMapper::toResponse)
-                .toList();
+        return cashAdvanceMapper.toResponses(cashAdvanceRepository.findAll());
     }
 
 
@@ -372,7 +368,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
                     .findByEmployeeId(empId, pageable);
         }
 
-        return page.map(cashAdvanceMapper::toResponse);
+        return new PageImpl<>(cashAdvanceMapper.toResponses(page.getContent()), pageable, page.getTotalElements());
     }
 
 
@@ -469,11 +465,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         int start = (int) pageable.getOffset();
         int end = Math.min((start + pageable.getPageSize()), allAdvances.size());
-        List<CashAdvanceResponse> pageContent = allAdvances
-                .subList(start, end)
-                .stream()
-                .map(cashAdvanceMapper::toResponse)
-                .toList();
+        List<CashAdvanceResponse> pageContent = cashAdvanceMapper.toResponses(allAdvances.subList(start, end));
 
         return new PageImpl<>(pageContent, pageable, allAdvances.size());
     }
@@ -627,9 +619,8 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         if (status != null && !status.isBlank()) {
 
-            return cashAdvanceRepository
-                    .findByStatus(status.toUpperCase(), pageable)
-                    .map(cashAdvanceMapper::toResponse);
+            Page<CashAdvance> byStatus = cashAdvanceRepository.findByStatus(status.toUpperCase(), pageable);
+            return new PageImpl<>(cashAdvanceMapper.toResponses(byStatus.getContent()), pageable, byStatus.getTotalElements());
         }
 
         List<CashAdvanceResponse> allResponses = getAll();
@@ -648,6 +639,13 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         CashAdvance entity =
                 findEntity(advanceId);
+
+        // A company card request never enters the cash approval (no cash is paid on it). A rejected one is asked again
+        // with a new card request.
+        if (CorporateCardServiceImpl.isCardAdvance(entity)) {
+            throw new BusinessRuleViolationException(
+                    "This is a company card request, not a cash advance. Send a new card request to ask again.");
+        }
 
         if ("SUBMITTED".equalsIgnoreCase(entity.getStatus())
                 || "PENDING_APPROVAL".equalsIgnoreCase(entity.getStatus())
@@ -1708,6 +1706,13 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
                         ? entity.getStatus().toUpperCase()
                         : "";
 
+        // A company card request can be withdrawn only while it waits; once the card is issued, Finance takes it back.
+        if (CorporateCardServiceImpl.isCardAdvance(entity) && !CorporateCardServiceImpl.CARD_REQUESTED.equals(st)) {
+            throw new BusinessRuleViolationException(CorporateCardServiceImpl.CARD_ISSUED.equals(st)
+                    ? "The company card was already issued for this request. Return the card to Finance instead."
+                    : "This company card request is already closed.");
+        }
+
         if (List.of(
                 "DISBURSED",
                 "IN_PROGRESS",
@@ -1736,9 +1741,13 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     @Override
     public void delete(UUID advanceId) {
 
-        cashAdvanceRepository.delete(
-                findEntity(advanceId)
-        );
+        CashAdvance entity = findEntity(advanceId);
+        // A company card request is a record of the request and of the card issued on it: cancel it, never delete it.
+        if (CorporateCardServiceImpl.isCardAdvance(entity)) {
+            throw new BusinessRuleViolationException(
+                    "A company card request cannot be deleted. Cancel it while it is waiting instead.");
+        }
+        cashAdvanceRepository.delete(entity);
     }
 
 

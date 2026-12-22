@@ -114,6 +114,7 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
     private final AuditLogRepository auditLogRepository;
     private final CurrentUserService currentUserService;
     private final NotificationService notificationService;
+    private final com.expense_management_service.repository.CurrencyRepository currencyRepository;
 
     /** The business clock. Tests replace it. */
     @Autowired
@@ -128,7 +129,24 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
     }
 
     /** A cash advance or report a request was made for, whoever owns it. */
-    private record TripRef(CorporateCardTripResponse view, String ownerId, boolean closed, CostCenter costCenter) {
+    private record TripRef(CorporateCardTripResponse view, String ownerId, boolean closed, LocalDate neededByDate,
+                           LocalDate settlementDueDate, boolean cardAdvance) {
+        TripRef(CorporateCardTripResponse view, String ownerId, boolean closed) {
+            this(view, ownerId, closed, null, null, false);
+        }
+    }
+
+    /**
+     * True when this holding is the card given for the request on {@code tripId}. A card linked to the trip always is.
+     * An unlinked card kept through the trip's dates also is, except for a card request stored as a card advance: that
+     * one is served only by the card Finance issued on it (linked to it), never by a card the employee got for another
+     * request or holds anyway.
+     */
+    private static boolean serves(CorporateCardAssignment a, UUID tripId, CorporateCardTripResponse view, boolean cardAdvance) {
+        if (tripId.equals(a.getTripCashAdvanceId()) || tripId.equals(a.getTripReportId())) {
+            return true;
+        }
+        return !cardAdvance && !a.hasTrip() && covers(a, view.startDate(), view.endDate());
     }
 
     /**
@@ -168,6 +186,7 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         LocalDate today = LocalDate.now(clock);
         return cashAdvanceRepository.findByEmployeeId(me).stream()
                 .filter(a -> !CorporateCardServiceImpl.isClosedAdvance(a))
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a)) // already a card request in itself
                 .map(CorporateCardServiceImpl::toTrip)
                 .filter(t -> t.endDate() == null || !t.endDate().isBefore(today))
                 .sorted(Comparator.comparing(CorporateCardTripResponse::startDate, Comparator.nullsLast(Comparator.reverseOrder())))
@@ -291,27 +310,65 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
 
         // A card the employee already holds does not stop the request: they may need another one for this trip.
 
-        LocalDateTime now = LocalDateTime.now(clock);
-        CorporateCardPlannedTripResponse recent = myPlanned(me, now.minus(REMINDER_AFTER)).stream()
-                .filter(r -> start.equals(r.startDate()) && end.equals(r.endDate()))
-                .filter(r -> !isRejected(r.stage())) // rejected or declined: may ask again
+        // The same trip asked for again while that request is still open: refuse instead of making a second advance.
+        CashAdvance open = cashAdvanceRepository.findByEmployeeId(me).stream()
+                .filter(CorporateCardServiceImpl::isCardAdvance)
+                .filter(a -> !CorporateCardServiceImpl.isClosedAdvance(a))
+                .filter(a -> start.equals(a.getExpectedTripStartDate()) && end.equals(a.getExpectedTripEndDate()))
                 .findFirst()
                 .orElse(null);
-        if (recent != null) {
-            throw new BusinessRuleViolationException(waitMessage(recent.requestedAt(),
-                    new Approval(recent.stage(), recent.stageNote(), null)));
+        if (open != null) {
+            throw new BusinessRuleViolationException("You already asked for a company card for " + dateRange(start, end)
+                    + " (" + open.getAdvanceNumber() + "). Follow it on My Advances; you can ask again only if it is rejected.");
         }
 
+        LocalDateTime now = LocalDateTime.now(clock);
         String purpose = request.purpose().trim();
         String note = trimToNull(request.note());
         String employeeName = employeeName(me);
-        UUID requestId = UUID.randomUUID();
+        BigDecimal amount = request.amountNeeded();
+
+        // One record: the card request is a cash advance of type Corporate Card. No cash is paid on it (nothing
+        // outstanding), it is not sent through the cash approval, and the card Finance issues is linked to it.
+        CashAdvance advance = cashAdvanceRepository.save(CashAdvance.builder()
+                .advanceNumber(com.expense_management_service.mapper.CashAdvanceMapper.newAdvanceNumber(LocalDate.now(clock)))
+                .employeeId(me)
+                .managerId(managerOf(me))
+                .amount(amount != null ? amount : BigDecimal.ZERO)
+                .requestedAmount(amount)
+                .baseAmount(amount)
+                .currency(currencyRepository.findByCurrencyCodeIgnoreCase(baseCurrencyCode).orElseThrow(() ->
+                        new BusinessRuleViolationException("The company currency " + baseCurrencyCode + " is not set up.")))
+                .title(purpose)
+                .purpose(note != null ? note : purpose)
+                .notes(note)
+                .neededByDate(neededBy)
+                .settlementDueDate(settlementDue)
+                .expectedTripStartDate(start)
+                .expectedTripEndDate(end)
+                .outstandingBalance(BigDecimal.ZERO)
+                .requestType(CorporateCardServiceImpl.CARD_ADVANCE_TYPE)
+                .status(CorporateCardServiceImpl.CARD_REQUESTED)
+                .build());
+        auditLogRepository.save(AuditLog.builder()
+                .entityName("CashAdvance")
+                .entityId(advance.getAdvanceId())
+                .action("CASH_ADVANCE_CREATED")
+                .newValue(CorporateCardServiceImpl.CARD_REQUESTED)
+                .performedBy(currentUserService.getActorId())
+                .performedAt(now)
+                .source(AuditSource.EMPLOYEE)
+                .build());
+
+        // The card request on that advance: manager first, then Finance issues a card linked to the advance.
+        CorporateCardTripResponse view = CorporateCardServiceImpl.toTrip(advance);
+        String label = CorporateCardServiceImpl.tripLabel(view);
         AuditLog row = AuditLog.builder()
                 .entityName(ENTITY)
-                .entityId(requestId)
-                .action(ACTION_PLANNED)
-                .newValue(toJson(new PlannedDetails(me, start, end, purpose, request.amountNeeded(), neededBy,
-                        settlementDue)))
+                .entityId(advance.getAdvanceId())
+                .action(ACTION)
+                .newValue(employeeName + " (" + me + ") asked for a company card for trip " + label
+                        + (amount != null ? ". " + AMOUNT_PHRASE + baseCurrencyCode + " " + amount.toPlainString() : ""))
                 .reason(note)
                 .performedBy(currentUserService.getActorId())
                 .performedAt(now)
@@ -320,12 +377,12 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         auditLogRepository.save(row);
 
         Approval approval = sendToManager(row, me, employeeName,
-                purpose + " (" + dateRange(start, end) + ")" + amountText(request.amountNeeded())
+                "trip " + label + " (" + dateRange(start, end) + ")" + amountText(amount)
                         + datesText(neededBy, settlementDue), note, false);
 
-        log.info("Employee {} requested a corporate card for an upcoming trip {} to {}", me, start, end);
-        return new CorporateCardPlannedTripResponse(requestId, me, employeeName, start, end, purpose, note, now, null,
-                approval.stage(), approval.note(), request.amountNeeded(), null, neededBy, settlementDue);
+        log.info("Employee {} requested a corporate card on card advance {} for {} to {}", me, advance.getAdvanceId(), start, end);
+        return new CorporateCardPlannedTripResponse(advance.getAdvanceId(), me, employeeName, start, end, label, note, now,
+                null, approval.stage(), approval.note(), amount, CorporateCardTripResponse.CASH_ADVANCE, neededBy, settlementDue);
     }
 
     @Override
@@ -355,6 +412,7 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         List<CorporateCardPlannedTripResponse> out = new ArrayList<>();
         for (AuditLog row : latest.values()) {
             UUID id = row.getEntityId();
+            boolean cardAdvance = cashAdvanceRepository.findById(id).filter(CorporateCardServiceImpl::isCardAdvance).isPresent();
             CorporateCardTripResponse view = cashAdvanceRepository.findById(id)
                     .filter(a -> me.equals(a.getEmployeeId()))
                     .map(CorporateCardServiceImpl::toTrip)
@@ -368,8 +426,7 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
             LocalDateTime at = row.getPerformedAt();
             String card = assignments.stream()
                     .filter(a -> a.getAssignedAt() == null || at == null || !a.getAssignedAt().isBefore(at))
-                    .filter(a -> id.equals(a.getTripCashAdvanceId()) || id.equals(a.getTripReportId())
-                            || (!a.hasTrip() && covers(a, view.startDate(), view.endDate())))
+                    .filter(a -> serves(a, id, view, cardAdvance))
                     .map(a -> a.getCard().displayLabel())
                     .findFirst()
                     .orElse(null);
@@ -623,6 +680,7 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                     .link("/expense-management/corporate-cards")
                     .build());
         } else {
+            rejectCardAdvance(requestId, "Rejected by your reporting manager " + managerName + ": " + reason);
             notificationService.notifyEmployee(pending.employeeId(), NotificationDraft.builder()
                     .category(NotificationCategory.FAILED)
                     .eventType(ACTION_MANAGER_REJECTED)
@@ -702,6 +760,8 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                 .performedAt(LocalDateTime.now(clock))
                 .source(AuditSource.EMPLOYEE)
                 .build());
+
+        rejectCardAdvance(requestId, "Declined by Finance (" + financeName + "): " + reason);
 
         String dates = dateRange(pending.startDate(), pending.endDate());
         String what = pending.title() + (dates != null ? " (" + dates + ")" : "");
@@ -829,10 +889,10 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                 .filter(Objects::nonNull)
                 .min(Comparator.naturalOrder())
                 .orElse(row.getPerformedAt());
-        CorporateCardAssignment given = servedTrip(id, trip.ownerId(), view, firstAsked);
+        CorporateCardAssignment given = servedTrip(id, trip.ownerId(), view, firstAsked, trip.cardAdvance());
         return new CorporateCardPendingRequest(view.type(), id, id, trip.ownerId(), employeeName(trip.ownerId()),
                 CorporateCardServiceImpl.tripLabel(view), view.startDate(), view.endDate(), row.getReason(),
-                row.getPerformedAt(), latestAmount(rows), null, null,
+                row.getPerformedAt(), latestAmount(rows), trip.neededByDate(), trip.settlementDueDate(),
                 given != null ? CorporateCardRequestStage.CARD_ASSIGNED : approval.stage(),
                 given != null ? given.getCard().displayLabel() : null)
                 .withCostCenter(trip.costCenter());
@@ -843,14 +903,14 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
      * assigned since the request and kept through the trip's dates; null if none.
      */
     private CorporateCardAssignment servedTrip(UUID tripId, String owner, CorporateCardTripResponse view,
-                                               LocalDateTime requestedAt) {
+                                               LocalDateTime requestedAt, boolean cardAdvance) {
         List<CorporateCardAssignment> all = assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(owner).stream()
                 .filter(a -> a.getCard() != null)
                 .toList();
         return all.stream()
                 .filter(a -> tripId.equals(a.getTripCashAdvanceId()) || tripId.equals(a.getTripReportId()))
                 .min(Comparator.comparing((CorporateCardAssignment a) -> !a.isCurrent()))
-                .orElseGet(() -> all.stream()
+                .orElseGet(() -> cardAdvance ? null : all.stream()
                         .filter(a -> !a.hasTrip())
                         .filter(a -> a.getAssignedAt() == null || requestedAt == null || !a.getAssignedAt().isBefore(requestedAt))
                         .filter(a -> covers(a, view.startDate(), view.endDate()))
@@ -902,15 +962,13 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
         LocalDateTime requestedAt = row.getPerformedAt();
         boolean served = assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(owner).stream()
                 .filter(a -> a.getAssignedAt() == null || requestedAt == null || !a.getAssignedAt().isBefore(requestedAt))
-                .anyMatch(a -> id.equals(a.getTripCashAdvanceId()) || id.equals(a.getTripReportId())
-                        || (!a.hasTrip() && covers(a, view.startDate(), view.endDate())));
+                .anyMatch(a -> serves(a, id, view, trip.cardAdvance()));
         if (served) {
             return null;
         }
         return new CorporateCardPendingRequest(view.type(), id, id, owner, employeeName(owner),
                 CorporateCardServiceImpl.tripLabel(view), view.startDate(), view.endDate(), row.getReason(), requestedAt,
-                amountOf(row))
-                .withCostCenter(trip.costCenter());
+                amountOf(row), trip.neededByDate(), trip.settlementDueDate());
     }
 
     /**
@@ -1039,12 +1097,30 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                 .build();
     }
 
+    /**
+     * A card request that is a card-type cash advance ends with it: the advance is marked rejected with the reason, so
+     * My Advances shows it and no card can be issued on it. Other advances and reports are left alone.
+     */
+    private void rejectCardAdvance(UUID id, String reason) {
+        cashAdvanceRepository.findById(id)
+                .filter(CorporateCardServiceImpl::isCardAdvance)
+                .filter(a -> CorporateCardServiceImpl.CARD_REQUESTED.equalsIgnoreCase(a.getStatus()))
+                .ifPresent(a -> {
+                    a.setStatus("REJECTED");
+                    a.setRejectionReason(reason);
+                    cashAdvanceRepository.save(a);
+                });
+    }
+
     /** The cash advance or report with this id, whoever owns it; null when it was deleted. */
     private TripRef tripRef(UUID id) {
         CashAdvance advance = cashAdvanceRepository.findById(id).orElse(null);
         if (advance != null) {
+            // A card request stored as a card advance carries its needed-by and settlement dates, as the form had them.
+            boolean card = CorporateCardServiceImpl.isCardAdvance(advance);
             return new TripRef(CorporateCardServiceImpl.toTrip(advance), advance.getEmployeeId(),
-                    CorporateCardServiceImpl.isClosedAdvance(advance), advance.getCostCenter());
+                    CorporateCardServiceImpl.isClosedAdvance(advance),
+                    card ? advance.getNeededByDate() : null, card ? advance.getSettlementDueDate() : null, card);
         }
         ExpenseReport report = expenseReportRepository.findById(id).orElse(null);
         if (report == null) {
@@ -1294,14 +1370,6 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
                 .map(a -> a.getCard().displayLabel())
                 .findFirst()
                 .orElse(null);
-    }
-
-    private static String toJson(PlannedDetails details) {
-        try {
-            return JSON.writeValueAsString(details);
-        } catch (JsonProcessingException ex) {
-            throw new IllegalStateException("Could not record the card request", ex);
-        }
     }
 
     private static String waitMessage(LocalDateTime since, Approval approval) {

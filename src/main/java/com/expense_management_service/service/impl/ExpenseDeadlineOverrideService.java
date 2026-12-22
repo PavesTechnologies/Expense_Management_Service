@@ -107,7 +107,7 @@ public class ExpenseDeadlineOverrideService {
         if (report.isExpenseDeadlineReopened()) {
             return null;
         }
-        boolean linked = report.getCashAdvance() != null;
+        boolean linked = CorporateCardServiceImpl.hasCashAdvance(report);
         LocalDate disbursedOn = linked && report.getCashAdvance().getDisbursedAt() != null
                 ? report.getCashAdvance().getDisbursedAt().toLocalDate()
                 : null;

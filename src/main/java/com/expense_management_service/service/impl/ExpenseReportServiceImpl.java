@@ -128,6 +128,16 @@ public class ExpenseReportServiceImpl implements ExpenseReportService {
         }
 
         String status = advance.getStatus() != null ? advance.getStatus().toUpperCase() : "";
+        // A company card request takes its trip's expenses once the card is issued: no cash is paid on it, and the
+        // report is what the issued card is charged on.
+        if (CorporateCardServiceImpl.isCardAdvance(advance)) {
+            if (!CorporateCardServiceImpl.CARD_ISSUED.equals(status)) {
+                throw new BusinessRuleViolationException(
+                        "Expenses can be added to a company card request once Finance has issued the card. Current status: "
+                                + advance.getStatus());
+            }
+            return advance;
+        }
         if (!LINKABLE_ADVANCE_STATUSES.contains(status)) {
             throw new BusinessRuleViolationException(
                     "Expenses can be linked only to a disbursed advance awaiting settlement. Current status: "

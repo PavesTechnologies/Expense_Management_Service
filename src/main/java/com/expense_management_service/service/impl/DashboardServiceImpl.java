@@ -147,6 +147,7 @@ public class DashboardServiceImpl implements DashboardService {
         List<com.expense_management_service.entity.CashAdvance> allAdvances = cashAdvanceRepository.findByEmployeeId(me);
         List<com.expense_management_service.entity.CashAdvance> myAdvances = allAdvances.stream()
                 .filter(a -> a.getStatus() != null && !List.of("DRAFT", "REJECTED", "CANCELLED").contains(a.getStatus().toUpperCase()))
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a)) // a card request asks for no cash
                 .toList();
         BigDecimal caRequested = BigDecimal.ZERO;
         BigDecimal caApproved = BigDecimal.ZERO;
@@ -254,7 +255,7 @@ public class DashboardServiceImpl implements DashboardService {
                     ? gross.subtract(r.getReimbursableAmount()).max(BigDecimal.ZERO) : BigDecimal.ZERO;
             // Only a report linked to a cash advance has money paid from one. Without an advance, an approved amount that
             // is not payable (a write-off under the threshold) is "no payment due", never "from advance".
-            boolean linked = r.getCashAdvance() != null;
+            boolean linked = CorporateCardServiceImpl.hasCashAdvance(r);
             BigDecimal offset = linked ? notPayable : BigDecimal.ZERO;
             if (!linked) erNoPaymentDue = erNoPaymentDue.add(notPayable);
             int f = linked ? ADVANCE : DIRECT;
@@ -864,7 +865,7 @@ public class DashboardServiceImpl implements DashboardService {
                 if (routing == PaymentRoutingStatus.APPROVED_FOR_PAYMENT) return "ap";
                 if (remainingPayable(owedOf(r, gross), r.getPaidAmount()).signum() > 0) return "ap";
                 // Nothing to pay: "settled" only when an advance covered it; otherwise nothing was owed at all.
-                return r.getCashAdvance() != null ? "settled" : "noPayment";
+                return CorporateCardServiceImpl.hasCashAdvance(r) ? "settled" : "noPayment";
             }
             default:
                 return null;

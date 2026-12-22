@@ -316,12 +316,16 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         }
         entity.setCorporateCard(corporateCardService.resolveCardForLine(report, report.getEmployeeId(),
                 request.employeePaymentMethod(), request.corporateCardId(), request.expenseDate(), previousCardId));
-        // No cost center chosen on a card line (a split line has its own): take the card's. A named card bills the
-        // holder's home cost center; a pooled card its own one, else the trip's.
-        if (entity.getCorporateCard() != null && request.costCenterId() == null
+        // A card line is always billed to the card's cost center, whatever the request sent: a named card bills the
+        // holder's home cost center; a pooled card its own one, else the trip's. Only when none can be worked out does
+        // the chosen cost center stand. (A split line keeps its splits until they are removed.)
+        if (entity.getCorporateCard() != null
                 && (entity.getExpenseSplits() == null || entity.getExpenseSplits().isEmpty())) {
-            entity.setCostCenter(corporateCardService.defaultCostCenterForLine(entity.getCorporateCard(), report,
-                    report.getEmployeeId(), request.expenseDate()));
+            CostCenter cardCostCenter = corporateCardService.defaultCostCenterForLine(entity.getCorporateCard(), report,
+                    report.getEmployeeId(), request.expenseDate());
+            if (cardCostCenter != null) {
+                entity.setCostCenter(cardCostCenter);
+            }
         }
     }
 
@@ -608,7 +612,7 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         BigDecimal reimbursableGross = expenseReportRepository.sumReimbursableBaseAmount(report.getReportId(),
                 com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
         // On a report linked to a cash advance, company-card lines count against the advance like cash.
-        reimbursableGross = ReimbursementCalculator.grossForReport(report.getCashAdvance() != null, total, reimbursableGross);
+        reimbursableGross = ReimbursementCalculator.grossForReport(CorporateCardServiceImpl.hasCashAdvance(report), total, reimbursableGross);
         // Gross less cash advance adjustments (BR-TAX-013). Policy-based non-reimbursable portions
         // (e.g. personal-use exclusions) are a later Policy Management concern.
         report.setReimbursableAmount(ReimbursementCalculator.reimbursable(reimbursableGross, report.getCashAdvanceAdjustments()));

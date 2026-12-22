@@ -39,7 +39,7 @@ public class CorporateCardController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE')")
     public ApiResponse<CorporateCardResponse> create(@Valid @RequestBody CorporateCardRequest request) {
         return ApiResponse.success("Corporate card added", corporateCardService.create(request));
     }
@@ -102,8 +102,8 @@ public class CorporateCardController {
                                                        @RequestBody(required = false) CorporateCardTripLinkRequest request) {
         boolean unlink = request == null || (request.tripReportId() == null && request.tripCashAdvanceId() == null);
         CorporateCardResponse card = unlink
-                ? corporateCardService.linkTrip(cardId, null, null)
-                : corporateCardService.linkTrip(cardId, request.tripReportId(), request.tripCashAdvanceId());
+                ? corporateCardService.linkTrip(cardId, null, null, request == null ? null : request.expectedReturnDate())
+                : corporateCardService.linkTrip(cardId, request.tripReportId(), request.tripCashAdvanceId(), request.expectedReturnDate());
         return ApiResponse.success(unlink ? "Trip link removed" : "Card linked to the trip", card);
     }
 

@@ -119,6 +119,7 @@ public class EmployeeMoneyReportService {
         // ---- cash advances (every live one), with their adjustments, repayments and balance
         List<CashAdvance> liveAdvances = cashAdvanceRepository.findAll().stream()
                 .filter(a -> !"DRAFT".equalsIgnoreCase(a.getStatus()))
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a)) // a card request asks for no cash
                 .toList();
         List<CashAdvance> advances = liveAdvances.stream()
                 .filter(a -> inRange(a.getCreatedAt(), start, end))
@@ -391,7 +392,7 @@ public class EmployeeMoneyReportService {
                     BigDecimal owed = r.getReimbursableAmount() == null ? gross
                             : r.getReimbursableAmount().min(gross).max(BigDecimal.ZERO);
                     BigDecimal notPayable = gross.subtract(owed);
-                    if (r.getCashAdvance() != null) covered = covered.add(notPayable); else noPayment = noPayment.add(notPayable);
+                    if (CorporateCardServiceImpl.hasCashAdvance(r)) covered = covered.add(notPayable); else noPayment = noPayment.add(notPayable);
                     boolean completed = s == ReportStatus.REIMBURSED || r.getPaymentRoutingStatus() == PaymentRoutingStatus.PAYMENT_COMPLETED;
                     BigDecimal paidPart = completed ? owed
                             : (r.getPaidAmount() == null ? BigDecimal.ZERO : r.getPaidAmount().min(owed).max(BigDecimal.ZERO));

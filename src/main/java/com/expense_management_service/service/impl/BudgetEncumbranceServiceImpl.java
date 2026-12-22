@@ -62,7 +62,7 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
         // advance already holds its money in the budget (CashAdvanceBudgetAllocator), so reserving the
         // report's total here would charge the same money twice. Its spend is tracked against the advance
         // through the utilization summary instead.
-        if (report.getCashAdvance() != null) {
+        if (CorporateCardServiceImpl.hasCashAdvance(report)) {
             return new BudgetEncumbranceOutcome(List.of(), List.of());
         }
 

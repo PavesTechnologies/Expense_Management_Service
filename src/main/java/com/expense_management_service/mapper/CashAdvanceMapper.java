@@ -1,16 +1,35 @@
 package com.expense_management_service.mapper;
 
 import com.expense_management_service.dto.request.CashAdvanceRequest;
+import com.expense_management_service.dto.response.AdvanceCompanyCardResponse;
 import com.expense_management_service.dto.response.CashAdvanceResponse;
 import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.CorporateCard;
+import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.repository.CorporateCardAssignmentRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDate;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
 @Component
 public class CashAdvanceMapper {
+
+    /** Optional so the mapper still works without Spring (unit tests): then no advance shows a company card. */
+    private CorporateCardAssignmentRepository cardAssignments;
+
+    @Autowired(required = false)
+    public void setCardAssignments(CorporateCardAssignmentRepository cardAssignments) {
+        this.cardAssignments = cardAssignments;
+    }
 
     /** The expected trip dates are optional, but when both are given the end cannot be before the start. */
     static void assertExpectedTripDates(CashAdvanceRequest request) {
@@ -90,6 +109,50 @@ public class CashAdvanceMapper {
     }
 
     public CashAdvanceResponse toResponse(CashAdvance entity) {
+        List<CorporateCardAssignment> cards = cardAssignments == null || entity.getAdvanceId() == null
+                ? List.of()
+                : cardAssignments.findByTripCashAdvanceIdOrderByAssignedFromDescAssignedAtDesc(entity.getAdvanceId());
+        return toResponse(entity, companyCardOf(cards));
+    }
+
+    /** A list of advances, with the company cards of all of them read in one query. */
+    public List<CashAdvanceResponse> toResponses(Collection<CashAdvance> entities) {
+        Map<UUID, List<CorporateCardAssignment>> cardsByAdvance = new HashMap<>();
+        List<UUID> ids = entities.stream().map(CashAdvance::getAdvanceId).filter(Objects::nonNull).toList();
+        if (cardAssignments != null && !ids.isEmpty()) {
+            for (CorporateCardAssignment a : cardAssignments.findByTripCashAdvanceIdIn(ids)) {
+                cardsByAdvance.computeIfAbsent(a.getTripCashAdvanceId(), k -> new java.util.ArrayList<>()).add(a);
+            }
+        }
+        return entities.stream()
+                .map(e -> toResponse(e, companyCardOf(cardsByAdvance.getOrDefault(e.getAdvanceId(), List.of()))))
+                .toList();
+    }
+
+    /** The card given for the advance: the one still held wins, else the latest given. Null when none was given. */
+    static AdvanceCompanyCardResponse companyCardOf(List<CorporateCardAssignment> assignments) {
+        CorporateCardAssignment pick = assignments.stream()
+                .max(Comparator.<CorporateCardAssignment, Boolean>comparing(a -> a.getAssignedTo() == null)
+                        .thenComparing(CorporateCardAssignment::getAssignedFrom, Comparator.nullsFirst(Comparator.naturalOrder()))
+                        .thenComparing(CorporateCardAssignment::getAssignedAt, Comparator.nullsFirst(Comparator.naturalOrder())))
+                .orElse(null);
+        if (pick == null) {
+            return null;
+        }
+        CorporateCard card = pick.getCard();
+        return new AdvanceCompanyCardResponse(
+                pick.getAssignmentId(),
+                card != null ? card.getCardId() : null,
+                card != null ? card.displayLabel() : null,
+                card != null ? card.maskedNumber() : null,
+                pick.getSpendLimit(),
+                card != null && card.getCurrency() != null ? card.getCurrency().getCurrencyCode() : null,
+                pick.getAssignedFrom(),
+                pick.getAssignedTo(),
+                pick.getAssignedTo() == null);
+    }
+
+    private CashAdvanceResponse toResponse(CashAdvance entity, AdvanceCompanyCardResponse companyCard) {
         // Rows created before neededByDate was stored have it null; fall back to the due date for them.
         LocalDate neededBy = entity.getNeededByDate() != null
                 ? entity.getNeededByDate()
@@ -131,7 +194,8 @@ public class CashAdvanceMapper {
                 entity.getRequestedAmount() != null ? entity.getRequestedAmount() : entity.getAmount(),
                 entity.getRecommendedTreatment(),
                 entity.getCarryForwardReadyAmount(),
-                entity.getRecommendedSetOffAmount()
+                entity.getRecommendedSetOffAmount(),
+                companyCard
         );
     }
 

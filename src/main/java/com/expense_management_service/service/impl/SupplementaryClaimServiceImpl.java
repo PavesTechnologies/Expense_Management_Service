@@ -170,10 +170,10 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
         if (report.getReportStatus() == null || !SETTLED_REPORT_STATUSES.contains(report.getReportStatus())) {
             return new Eligibility(false,
                     "The report must be approved and paid before a supplementary claim can be raised.",
-                    SettlementAmounts.amountOwed(report), report.getCashAdvance() != null);
+                    SettlementAmounts.amountOwed(report), CorporateCardServiceImpl.hasCashAdvance(report));
         }
         BigDecimal owed = SettlementAmounts.amountOwed(report);
-        boolean hasAdvance = report.getCashAdvance() != null;
+        boolean hasAdvance = CorporateCardServiceImpl.hasCashAdvance(report);
         String routing = report.getPaymentRoutingStatus() == null ? null : report.getPaymentRoutingStatus().name();
         boolean apSettled = SupplementaryEligibility.apSettled(routing, report.getPaymentCompletedAt() != null,
                 report.getPaidAmount(), owed);

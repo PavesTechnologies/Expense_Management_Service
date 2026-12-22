@@ -2,7 +2,10 @@ package com.expense_management_service.service.impl;
 
 import com.expense_management_service.common.exception.BusinessRuleViolationException;
 import com.expense_management_service.common.exception.ResourceNotFoundException;
+import com.expense_management_service.dto.response.CardDeductionBypassResponse;
 import com.expense_management_service.dto.response.PayrollMonthOption;
+import com.expense_management_service.entity.CashAdvanceRepayment;
+import com.expense_management_service.repository.CashAdvanceRepaymentRepository;
 import com.expense_management_service.dto.response.SalaryDeductionResponse;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CashAdvanceRecoveryCase;
@@ -60,7 +63,9 @@ public class SalaryDeductionService {
     static final Set<String> RECOVERABLE_STATUSES = Set.of(
             "DISBURSED", "IN_PROGRESS", "RECONCILIATION_PENDING", "SUBMITTED_FOR_REVIEW", "UNDER_REVIEW",
             "SETTLEMENT_PENDING", "EXPENSE_SUBMITTED", "EXPENSE_VERIFIED", "ADJUSTED", "PARTIALLY_SETTLED",
-            "PARTIALLY_ADJUSTED", "OVERDUE");
+            "PARTIALLY_ADJUSTED", "OVERDUE",
+            // A company card request owes back its spend above the card limit; it is settled like a cash advance.
+            CorporateCardServiceImpl.CARD_ISSUED);
 
     private static final List<String> OPEN_RECOVERY_STATUSES =
             List.of(CashAdvanceRecoveryCase.NOTICE_SENT, CashAdvanceRecoveryCase.SENT_TO_PAYROLL);
@@ -81,6 +86,10 @@ public class SalaryDeductionService {
     /** Optional so unit tests that build this service directly still work; without it the report check is skipped. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private CashAdvanceSettlementReadiness settlementReadiness;
+
+    /** Records Finance's bypass of a card request's deduction. Optional for the same reason as settlementReadiness. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private CashAdvanceRepaymentRepository repaymentRepository;
 
     /** Keeps installment plans in step with their requests. Optional for the same reason as settlementReadiness. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -388,6 +397,88 @@ public class SalaryDeductionService {
             planTracker.onCancelled(request, advance, actor);
         }
         return toResponse(request, advance);
+    }
+
+    // ------------------------------------------------------------------ bypass (company card requests only)
+
+    /** Shortest reason accepted for a bypass: it is the audit record of why the employee was not charged. */
+    static final int MIN_BYPASS_REASON_LENGTH = 10;
+
+    /**
+     * Finance decides not to deduct (part of) a company card request's excess spend from salary. The bypass is recorded as
+     * a settlement entry ({@link CashAdvanceUtilizationCalculator#BYPASS_METHOD}) with the reason, so it clears that much
+     * of the balance like a deduction would, and the request closes when nothing is owed. Only for card requests: a cash
+     * advance's balance is cash the employee holds and is always recovered.
+     */
+    @Transactional
+    public CardDeductionBypassResponse bypassCardDeduction(UUID advanceId, BigDecimal amount, String reason) {
+        String actor = requireFinance();
+        CashAdvance advance = cashAdvanceRepository.findByIdForUpdate(advanceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Cash advance not found: " + advanceId));
+        if (!CorporateCardServiceImpl.isCardAdvance(advance)) {
+            throw new BusinessRuleViolationException("A salary deduction can be bypassed only on a company card request. "
+                    + "A cash advance balance is recovered from the employee.");
+        }
+        String cleanReason = blank(reason);
+        if (cleanReason == null || cleanReason.length() < MIN_BYPASS_REASON_LENGTH) {
+            throw new BusinessRuleViolationException("Enter the reason for bypassing the salary deduction (at least "
+                    + MIN_BYPASS_REASON_LENGTH + " characters).");
+        }
+        if (cleanReason.length() > 500) {
+            throw new BusinessRuleViolationException("The bypass reason must be 500 characters or fewer.");
+        }
+        if (repaymentRepository == null) {
+            throw new IllegalStateException("Bypass is not available: no repayment repository.");
+        }
+        BigDecimal balance = payrollPosting.currentBalance(advance);
+        if (balance.signum() <= 0) {
+            throw new BusinessRuleViolationException("Nothing is owed on this company card request: its spend is within the card limit.");
+        }
+        var utilization = settlementReadiness != null ? settlementReadiness.utilization(advance) : null;
+        if (settlementReadiness != null) {
+            settlementReadiness.assertCardReturned(advance, "bypassing the deduction");
+        }
+        BigDecimal settleNow = utilization != null ? balance.min(settlementReadiness.settleable(advance)) : balance;
+        BigDecimal bypass = amount != null ? amount : settleNow;
+        int decimals = CashAdvancePayrollPosting.decimals(advance);
+        requireAmount(bypass, balance, decimals, false);
+        if (utilization != null) {
+            settlementReadiness.assertWithinSettleable(utilization, bypass, "bypassed");
+        }
+        for (SalaryDeductionRequest existing : requestRepository.findByAdvance_AdvanceIdOrderByRequestedAtDesc(advanceId)) {
+            if (existing.isOpen()) {
+                throw new BusinessRuleViolationException("Salary deduction " + existing.getPayrollRequestId()
+                        + " is still open for this card request. Cancel it, or record Payroll's result, before bypassing.");
+            }
+        }
+        if (planTracker != null && planTracker.hasActivePlan(advanceId)) {
+            throw new BusinessRuleViolationException("An installment plan is recovering this card request. Cancel the plan first.");
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        CashAdvanceRepayment saved = repaymentRepository.save(CashAdvanceRepayment.builder()
+                .cashAdvance(advance)
+                .amount(bypass)
+                .paymentMethod(CashAdvanceUtilizationCalculator.BYPASS_METHOD)
+                .paymentMode(CashAdvanceUtilizationCalculator.BYPASS_METHOD)
+                .repaidBy(actor)
+                .repaidAt(now)
+                .notes(cleanReason)
+                .confirmationNote(cleanReason)
+                .build());
+
+        BigDecimal newBalance = CashAdvanceBalanceRules.requireNonNegative(balance.subtract(bypass), decimals);
+        String oldStatus = advance.getStatus();
+        String newStatus = balanceLedger.statusFor(advance, newBalance, decimals);
+        advance.setOutstandingBalance(newBalance);
+        advance.setStatus(newStatus);
+        CashAdvanceBalanceRules.stampSettlement(advance, newStatus, actor);
+        cashAdvanceRepository.save(advance);
+        balanceLedger.recordChange("CashAdvance", advance.getAdvanceId(), "CARD_DEDUCTION_BYPASSED",
+                "Balance: " + balance + ", Status: " + oldStatus, "Balance: " + newBalance + ", Status: " + newStatus,
+                actor, "Salary deduction of " + bypass.toPlainString() + " bypassed: " + cleanReason);
+        return new CardDeductionBypassResponse(advance.getAdvanceId(), saved.getRepaymentId(), bypass, cleanReason, actor, now,
+                newBalance, newStatus);
     }
 
     // ------------------------------------------------------------------ Payroll result

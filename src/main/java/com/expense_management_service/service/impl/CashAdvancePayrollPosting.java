@@ -68,7 +68,10 @@ public class CashAdvancePayrollPosting {
         String newStatus = balanceLedger.statusFor(advance, newBalance, decimals);
         advance.setStatus(newStatus);
         CashAdvanceBalanceRules.stampSettlement(advance, newStatus, actor);
-        budgetMovements.releaseAllocation(advance, actual);
+        // A company card request holds no cash allocation: its recovery is card spend, not budget coming back.
+        if (!CorporateCardServiceImpl.isCardAdvance(advance)) {
+            budgetMovements.releaseAllocation(advance, actual);
+        }
         cashAdvanceRepository.save(advance);
 
         repaymentRepository.save(CashAdvanceRepayment.builder()

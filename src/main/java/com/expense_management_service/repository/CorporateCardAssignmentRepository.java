@@ -1,6 +1,7 @@
 package com.expense_management_service.repository;
 
 import com.expense_management_service.entity.CorporateCardAssignment;
+import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 import java.util.Collection;
@@ -26,4 +27,12 @@ public interface CorporateCardAssignmentRepository extends JpaRepository<Corpora
     List<CorporateCardAssignment> findByEmployeeIdInAndAssignedToIsNull(Collection<String> employeeIds);
 
     boolean existsByCard_CardId(UUID cardId);
+
+    /** Every card given for this cash advance's trip, newest first. */
+    @EntityGraph(attributePaths = {"card", "card.currency"})
+    List<CorporateCardAssignment> findByTripCashAdvanceIdOrderByAssignedFromDescAssignedAtDesc(UUID tripCashAdvanceId);
+
+    /** Every card given for any of these cash advances' trips (one query for a whole list of advances). */
+    @EntityGraph(attributePaths = {"card", "card.currency"})
+    List<CorporateCardAssignment> findByTripCashAdvanceIdIn(Collection<UUID> tripCashAdvanceIds);
 }

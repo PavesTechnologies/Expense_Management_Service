@@ -40,6 +40,13 @@ public interface ApprovalWorkflowService {
      */
     ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason);
 
+    /**
+     * The report's owner changes their reason for going over a company card's trip spending limit, while the report is
+     * not yet decided (Draft, waiting for approval, or sent back). The new reason is what approvers and Finance see;
+     * earlier ones stay in the audit trail. Returns the saved reason.
+     */
+    String updateOverLimitReason(UUID reportId, String actingEmployeeId, String overLimitReason);
+
     /** Employee-initiated: PENDING_APPROVAL/AWAITING_CORRECTION -> DRAFT. Blocked once any level has approved (§6). */
     ExpenseReportResponse recall(UUID reportId, String actingEmployeeId);
 

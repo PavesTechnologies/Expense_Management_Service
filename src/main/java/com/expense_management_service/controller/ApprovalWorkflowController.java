@@ -53,6 +53,14 @@ public class ApprovalWorkflowController {
         return ApiResponse.success("Report submitted for approval", approvalWorkflowService.submit(reportId, lateReason, overLimitReason));
     }
 
+    /** Owner-only (checked in the service): change the reason for going over the company card's trip limit. */
+    @PutMapping("/{reportId}/over-limit-reason")
+    public ApiResponse<String> updateOverLimitReason(@PathVariable UUID reportId,
+            @RequestBody @jakarta.validation.Valid com.expense_management_service.dto.request.OverLimitReasonRequest body) {
+        return ApiResponse.success("Reason updated",
+                approvalWorkflowService.updateOverLimitReason(reportId, currentUserService.getEmployeeId(), body.overLimitReason()));
+    }
+
     @PostMapping("/{reportId}/recall")
     public ApiResponse<ExpenseReportResponse> recall(@PathVariable UUID reportId) {
         return ApiResponse.success("Report recalled to Draft", approvalWorkflowService.recall(reportId, currentUserService.getEmployeeId()));

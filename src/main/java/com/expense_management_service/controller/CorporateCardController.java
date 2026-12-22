@@ -39,7 +39,7 @@ public class CorporateCardController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    @PreAuthorize("hasAnyRole('ADMIN','FINANCE','FINANCE_EXECUTIVE')")
+    @PreAuthorize("hasAnyRole('ADMIN','FINANCE')")
     public ApiResponse<CorporateCardResponse> create(@Valid @RequestBody CorporateCardRequest request) {
         return ApiResponse.success("Corporate card added", corporateCardService.create(request));
     }

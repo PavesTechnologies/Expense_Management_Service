@@ -55,7 +55,12 @@ public record CashAdvanceResponse(
          */
         BigDecimal carryForwardReadyAmount,
         /** SET_OFF: the earlier balance the manager set off (after Finance's approval, what actually moved in). */
-        BigDecimal recommendedSetOffAmount
+        BigDecimal recommendedSetOffAmount,
+        /**
+         * The company card Finance gave for this advance's trip (the one still held, else the latest). Giving the card
+         * disburses the advance by card. Null when no card was given for it.
+         */
+        AdvanceCompanyCardResponse companyCard
 ) {
     public CashAdvanceResponse(
             UUID advanceId,
@@ -75,7 +80,7 @@ public record CashAdvanceResponse(
     ) {
         this(advanceId, employeeId, managerId, null, null, amount, currencyId, currencyCode, baseAmount,
                 purpose, status, settlementDueDate, neededByDate, outstandingBalance, createdAt, updatedAt,
-                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
     }
 
     public CashAdvanceResponse(
@@ -95,7 +100,7 @@ public record CashAdvanceResponse(
     ) {
         this(advanceId, employeeId, managerId, null, null, amount, currencyId, currencyCode, baseAmount,
             purpose, status, settlementDueDate, settlementDueDate, outstandingBalance, createdAt, updatedAt,
-            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
     }
 
     public CashAdvanceResponse(
@@ -114,7 +119,7 @@ public record CashAdvanceResponse(
     ) {
         this(advanceId, employeeId, null, null, null, amount, currencyId, currencyCode, baseAmount,
             purpose, status, settlementDueDate, settlementDueDate, outstandingBalance, createdAt, updatedAt,
-            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
     }
 
     public CashAdvanceResponse(
@@ -131,6 +136,6 @@ public record CashAdvanceResponse(
     ) {
         this(advanceId, employeeId, null, null, null, amount, currencyId, currencyCode, baseAmount,
             purpose, status, settlementDueDate, settlementDueDate, outstandingBalance, null, null,
-            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
     }
 }

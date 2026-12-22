@@ -335,11 +335,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     @Transactional(readOnly = true)
     public List<CashAdvanceResponse> getAll() {
 
-        return cashAdvanceRepository
-                .findAll()
-                .stream()
-                .map(cashAdvanceMapper::toResponse)
-                .toList();
+        return cashAdvanceMapper.toResponses(cashAdvanceRepository.findAll());
     }
 
 
@@ -372,7 +368,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
                     .findByEmployeeId(empId, pageable);
         }
 
-        return page.map(cashAdvanceMapper::toResponse);
+        return new PageImpl<>(cashAdvanceMapper.toResponses(page.getContent()), pageable, page.getTotalElements());
     }
 
 
@@ -469,11 +465,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         int start = (int) pageable.getOffset();
         int end = Math.min((start + pageable.getPageSize()), allAdvances.size());
-        List<CashAdvanceResponse> pageContent = allAdvances
-                .subList(start, end)
-                .stream()
-                .map(cashAdvanceMapper::toResponse)
-                .toList();
+        List<CashAdvanceResponse> pageContent = cashAdvanceMapper.toResponses(allAdvances.subList(start, end));
 
         return new PageImpl<>(pageContent, pageable, allAdvances.size());
     }
@@ -627,9 +619,8 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         if (status != null && !status.isBlank()) {
 
-            return cashAdvanceRepository
-                    .findByStatus(status.toUpperCase(), pageable)
-                    .map(cashAdvanceMapper::toResponse);
+            Page<CashAdvance> byStatus = cashAdvanceRepository.findByStatus(status.toUpperCase(), pageable);
+            return new PageImpl<>(cashAdvanceMapper.toResponses(byStatus.getContent()), pageable, byStatus.getTotalElements());
         }
 
         List<CashAdvanceResponse> allResponses = getAll();

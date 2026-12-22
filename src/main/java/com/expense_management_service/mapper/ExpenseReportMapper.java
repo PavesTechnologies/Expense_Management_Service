@@ -122,7 +122,7 @@ public class ExpenseReportMapper {
      */
     private LocalDate displayedDeadline(ExpenseReport entity) {
         CashAdvance advance = entity.getCashAdvance();
-        boolean linked = advance != null;
+        boolean linked = com.expense_management_service.service.impl.CorporateCardServiceImpl.hasCashAdvance(entity);
         if (entity.isExpenseDeadlineReopened()) {
             return null;
         }

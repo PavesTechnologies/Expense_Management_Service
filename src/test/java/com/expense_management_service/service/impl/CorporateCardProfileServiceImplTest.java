@@ -77,9 +77,9 @@ class CorporateCardProfileServiceImplTest {
     }
 
     @Test
-    void create_namedCardDropsCostCenter() {
+    void create_namedCardKeepsItsDepartmentCostCenter() {
         var r = service.create(request("HDFC Named", CorporateCardType.INDIVIDUAL, marketing.getCostCenterId()));
-        assertThat(r.costCenterId()).isNull();
+        assertThat(r.costCenterId()).isEqualTo(marketing.getCostCenterId());
     }
 
     @Test

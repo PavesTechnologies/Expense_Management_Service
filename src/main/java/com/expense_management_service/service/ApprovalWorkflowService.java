@@ -38,7 +38,17 @@ public interface ApprovalWorkflowService {
      * company card spend is over the trip's spending limit. Required then (unless one was already given for this
      * report), ignored otherwise. Over the limit never blocks the report: the reason is shown to every approver.
      */
-    ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason);
+    default ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason) {
+        return submit(reportId, lateSubmissionReason, overLimitReason, null);
+    }
+
+    /**
+     * Same as {@link #submit(UUID, String, String)}; {@code overBudgetReason} is the employee's explanation when the
+     * report's company card spend takes a cost center over its budget. The card was already charged, so such spend is
+     * accepted with a reason (recorded in the audit log); without one the submit is refused and asks for it. Other
+     * spend over budget is still refused.
+     */
+    ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason, String overBudgetReason);
 
     /**
      * The report's owner changes their reason for going over a company card's trip spending limit, while the report is

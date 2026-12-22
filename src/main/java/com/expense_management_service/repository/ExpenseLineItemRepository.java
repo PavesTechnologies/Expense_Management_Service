@@ -184,4 +184,9 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
             + "and l.expenseDate >= :from and l.expenseDate <= :to order by l.expenseDate asc, l.createdAt asc")
     List<ExpenseLineItem> findCardLines(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
                                         @Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    /** Line items of a fiscal year's reports, except reports in {@code excluded} statuses (with the report loaded). */
+    @Query("select l from ExpenseLineItem l join fetch l.report r where r.fiscalYear = :fiscalYear and r.reportStatus not in :excluded")
+    List<ExpenseLineItem> findForBudgetUsage(@Param("fiscalYear") String fiscalYear,
+                                             @Param("excluded") java.util.Collection<ReportStatus> excluded);
 }

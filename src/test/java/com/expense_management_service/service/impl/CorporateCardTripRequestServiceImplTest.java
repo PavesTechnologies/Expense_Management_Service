@@ -9,6 +9,7 @@ import com.expense_management_service.entity.AuditLog;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardAssignment;
+import com.expense_management_service.entity.CostCenter;
 import com.expense_management_service.entity.EmployeeCache;
 import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.enums.CorporateCardRequestStage;
@@ -18,6 +19,7 @@ import com.expense_management_service.enums.ReportStatus;
 import com.expense_management_service.repository.AuditLogRepository;
 import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.repository.CorporateCardAssignmentRepository;
+import com.expense_management_service.repository.CostCenterRepository;
 import com.expense_management_service.repository.EmployeeCacheRepository;
 import com.expense_management_service.repository.ExpenseReportRepository;
 import com.expense_management_service.security.CurrentUserService;
@@ -772,5 +774,70 @@ class CorporateCardTripRequestServiceImplTest {
         ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
         verify(auditLogRepository, times(3)).save(audit.capture());
         assertThat(CorporateCardTripRequestServiceImpl.amountOf(audit.getAllValues().get(1))).isEqualByComparingTo("30000");
+    }
+
+    // ---------------------------------------------------------------- cost center for Finance's card shortlist
+
+    private static CostCenter costCenter(String code, String status) {
+        CostCenter cc = new CostCenter();
+        cc.setCostCenterId(UUID.randomUUID());
+        cc.setCostCenterCode(code);
+        cc.setStatus(status);
+        return cc;
+    }
+
+    @Test
+    void pending_carriesTheCostCenterOfTheAdvanceOrReport() {
+        CostCenter eng = costCenter("ENG", "ACTIVE");
+        CostCenter hr = costCenter("HR", "ACTIVE");
+        AuditLog advanceRequest = AuditLog.builder().entityId(UUID.randomUUID()).action(CorporateCardTripRequestServiceImpl.ACTION)
+                .performedAt(NOW.minusHours(2)).build();
+        CashAdvance advance = new CashAdvance();
+        advance.setAdvanceId(advanceRequest.getEntityId());
+        advance.setAdvanceNumber("CA-12");
+        advance.setEmployeeId(EMP);
+        advance.setStatus("APPROVED");
+        advance.setExpectedTripEndDate(LocalDate.of(2026, 12, 20));
+        advance.setCostCenter(eng);
+        when(cashAdvanceRepository.findById(advance.getAdvanceId())).thenReturn(Optional.of(advance));
+        report.setCostCenter(hr);
+        report.setTripEndDate(LocalDate.of(2026, 12, 20));
+        AuditLog reportRequest = AuditLog.builder().entityId(report.getReportId()).action(CorporateCardTripRequestServiceImpl.ACTION)
+                .performedAt(NOW.minusHours(1)).build();
+        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new PageImpl<>(List.of(approved(reportRequest), reportRequest, approved(advanceRequest), advanceRequest)));
+
+        var pending = service.pendingRequests();
+        assertThat(pending).extracting(r -> r.kind() + ":" + r.costCenterCode())
+                .containsExactlyInAnyOrder("CASH_ADVANCE:ENG", "EXPENSE_REPORT:HR");
+        assertThat(pending).filteredOn(r -> "CASH_ADVANCE".equals(r.kind())).first()
+                .extracting(r -> r.costCenterId()).isEqualTo(eng.getCostCenterId());
+        assertThat(service.financeRequestHistory()).extracting(r -> r.costCenterCode()).containsExactlyInAnyOrder("ENG", "HR");
+    }
+
+    @Test
+    void pending_upcomingTripUsesTheRequestersHomeCostCenter_activeOnly() {
+        CostCenterRepository costCenters = org.mockito.Mockito.mock(CostCenterRepository.class);
+        ReflectionTestUtils.setField(service, "costCenterRepository", costCenters);
+        UUID dept = UUID.randomUUID();
+        when(employeeCacheRepository.findByEmployeeId(EMP)).thenReturn(Optional.of(EmployeeCache.builder().employeeId(EMP)
+                .firstName("Ravi").lastName("Kumar").employmentStatus("Active").departmentUuid(dept.toString()).build()));
+        when(costCenters.findByDepartmentUuidOrderByCostCenterCodeAsc(dept))
+                .thenReturn(List.of(costCenter("AAA", "INACTIVE"), costCenter("ENG", "ACTIVE")));
+        AuditLog waiting = plannedRow("2026-12-10", "2026-12-12", NOW.minusHours(2));
+        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new PageImpl<>(List.of(approved(waiting), waiting)));
+
+        assertThat(service.pendingRequests()).extracting(r -> r.costCenterCode()).containsExactly("ENG");
+    }
+
+    @Test
+    void pending_leavesTheCostCenterEmptyWhenItCannotBeWorkedOut() {
+        AuditLog waiting = plannedRow("2026-12-10", "2026-12-12", NOW.minusHours(2)); // no repository, no department
+        when(auditLogRepository.search(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(new PageImpl<>(List.of(approved(waiting), waiting)));
+
+        assertThat(service.pendingRequests()).singleElement()
+                .satisfies(r -> assertThat(r.costCenterId()).isNull());
     }
 }

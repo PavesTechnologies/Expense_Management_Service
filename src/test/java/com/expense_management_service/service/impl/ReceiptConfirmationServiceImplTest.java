@@ -415,6 +415,45 @@ class ReceiptConfirmationServiceImplTest {
     private final com.expense_management_service.entity.TaxCode igst18 = code("IGST18", "18", com.expense_management_service.enums.TaxType.IGST);
     private final LocalDate billDate = LocalDate.of(2026, 12, 13);
 
+    private ReceiptConfirmRequest scanRequest(UUID categoryId, String tax, UUID taxCodeId) {
+        return new ReceiptConfirmRequest(null, categoryId, billDate, "PAVES", null, new BigDecimal("1250"), null,
+                tax == null ? null : new BigDecimal(tax), null, null, false, taxCodeId, null, null);
+    }
+
+    private void categoryCalculates(UUID categoryId, String tax) {
+        com.expense_management_service.service.TaxCalculationService.Result result =
+                org.mockito.Mockito.mock(com.expense_management_service.service.TaxCalculationService.Result.class);
+        when(result.taxAmount()).thenReturn(new BigDecimal(tax));
+        when(taxCalculationService.calculate(org.mockito.ArgumentMatchers.argThat(in ->
+                categoryId.equals(in.categoryId()) && in.taxCodeId() == null && in.enteredTax() == null))).thenReturn(result);
+    }
+
+    @Test
+    void scannedTax_savedBeforeTheCodeSettled_theCategorysCalculationIsNotTakenAsTheBillsTax() {
+        UUID categoryId = UUID.randomUUID();
+        categoryCalculates(categoryId, "133.93"); // GST12 on 1250, what the form's preview showed
+
+        // no code chosen yet, and the figure is the category's rate (component rounding: 133.92)
+        assertThat(confirmationService.isCategoryRateAssumed(scanRequest(categoryId, "133.92", null), new BigDecimal("1250"), billDate)).isTrue();
+        // Exempt chosen but the preview was still the category's
+        when(taxCalculationService.resolveTaxCode(null, exempt.getTaxCodeId(), billDate)).thenReturn(Optional.of(exempt));
+        assertThat(confirmationService.isCategoryRateAssumed(scanRequest(categoryId, "133.92", exempt.getTaxCodeId()), new BigDecimal("1250"), billDate)).isTrue();
+    }
+
+    @Test
+    void scannedTax_aTaxTheEmployeeEntered_orAChosenRate_isKept() {
+        UUID categoryId = UUID.randomUUID();
+        lenient().when(taxCalculationService.resolveTaxCode(null, gst12.getTaxCodeId(), billDate)).thenReturn(Optional.of(gst12));
+        // a rate the employee picked
+        assertThat(confirmationService.isCategoryRateAssumed(scanRequest(categoryId, "133.92", gst12.getTaxCodeId()), new BigDecimal("1250"), billDate)).isFalse();
+        // no figure, or 0
+        assertThat(confirmationService.isCategoryRateAssumed(scanRequest(categoryId, null, null), new BigDecimal("1250"), billDate)).isFalse();
+        assertThat(confirmationService.isCategoryRateAssumed(scanRequest(categoryId, "0", null), new BigDecimal("1250"), billDate)).isFalse();
+        // a different figure: typed from the bill
+        categoryCalculates(categoryId, "133.93");
+        assertThat(confirmationService.isCategoryRateAssumed(scanRequest(categoryId, "60.00", null), new BigDecimal("1250"), billDate)).isFalse();
+    }
+
     @Test
     void scannedTax_billWithNoTax_isZeroRated_notTheCategoryDefault() {
         when(taxCalculationService.applicableCodes(billDate)).thenReturn(List.of(exempt, gst5, gst12));

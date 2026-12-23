@@ -12,6 +12,7 @@ import com.expense_management_service.entity.ExpenseLineItem;
 import com.expense_management_service.entity.Receipt;
 import com.expense_management_service.entity.ReceiptOcr;
 import com.expense_management_service.entity.TaxCode;
+import com.expense_management_service.enums.TaxTreatment;
 import com.expense_management_service.enums.TaxType;
 import com.expense_management_service.enums.OcrStatus;
 import com.expense_management_service.repository.AuditLogRepository;
@@ -68,6 +69,8 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
 
     /** OCR's tax and a code's inclusive tax on the same amount within this are the same rate (rounding on the bill). */
     private static final BigDecimal RATE_MATCH_TOLERANCE = new BigDecimal("1.00");
+    /** The form's preview and the server's calculation can differ by a component's rounding. */
+    private static final BigDecimal ASSUMED_TAX_TOLERANCE = new BigDecimal("0.02");
 
     @Override
     public ReceiptConfirmResponse confirm(UUID receiptId, ReceiptConfirmRequest request) {
@@ -102,7 +105,13 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
             throw new IllegalArgumentException("expenseDate is required — OCR did not extract one and none was supplied");
         }
         String merchantName = firstNonNull(request.merchantName(), latestOcr.map(ReceiptOcr::getMerchantName).orElse(null));
-        BigDecimal taxAmount = firstNonNull(request.taxAmount(), latestOcr.map(ReceiptOcr::getTaxAmount).orElse(null));
+        BigDecimal ocrTax = latestOcr.map(ReceiptOcr::getTaxAmount).orElse(null);
+        BigDecimal taxAmount = firstNonNull(request.taxAmount(), ocrTax);
+        // The bill showed no tax, yet the form sent the category's own calculation (saved before its tax code
+        // was settled): that is an assumed rate, not the bill's tax. Drop it, so the bill decides (no tax -> 0%).
+        if (latestOcr.isPresent() && ocrTax == null && isCategoryRateAssumed(request, amount, expenseDate)) {
+            taxAmount = null;
+        }
         UUID currencyId = resolveCurrencyId(request.currencyId(), latestOcr.map(ReceiptOcr::getCurrencyCode).orElse(null));
 
         BigDecimal extractedAmount = latestOcr.map(ReceiptOcr::getAmount).orElse(null);
@@ -198,6 +207,25 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
                         .thenComparing(code -> inclusiveTax(amount, code.getRatePercent()).subtract(billTax).abs()))
                 .map(TaxCode::getTaxCodeId)
                 .orElse(null);
+    }
+
+    /** The request's tax is just the category default's calculation, with no code, or a 0% code, chosen. */
+    boolean isCategoryRateAssumed(ReceiptConfirmRequest request, BigDecimal amount, LocalDate date) {
+        BigDecimal sent = request.taxAmount();
+        if (sent == null || sent.signum() <= 0 || request.categoryId() == null) {
+            return false;
+        }
+        if (request.taxCodeId() != null) {
+            boolean zeroRated = taxCalculationService.resolveTaxCode(null, request.taxCodeId(), date)
+                    .map(code -> code.getRatePercent() == null || code.getRatePercent().signum() == 0)
+                    .orElse(false);
+            if (!zeroRated) {
+                return false;
+            }
+        }
+        BigDecimal categoryTax = taxCalculationService.calculate(new TaxCalculationService.Input(
+                amount, 2, date, request.categoryId(), null, null, TaxTreatment.INCLUSIVE)).taxAmount();
+        return categoryTax != null && categoryTax.subtract(sent).abs().compareTo(ASSUMED_TAX_TOLERANCE) <= 0;
     }
 
     private static BigDecimal inclusiveTax(BigDecimal amount, BigDecimal ratePercent) {

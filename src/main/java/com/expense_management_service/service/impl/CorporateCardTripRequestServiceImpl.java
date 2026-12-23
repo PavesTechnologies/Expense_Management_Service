@@ -130,9 +130,20 @@ public class CorporateCardTripRequestServiceImpl implements CorporateCardTripReq
 
     /** A cash advance or report a request was made for, whoever owns it. */
     private record TripRef(CorporateCardTripResponse view, String ownerId, boolean closed, LocalDate neededByDate,
-                           LocalDate settlementDueDate, boolean cardAdvance) {
+                           LocalDate settlementDueDate, boolean cardAdvance, CostCenter costCenter) {
         TripRef(CorporateCardTripResponse view, String ownerId, boolean closed) {
-            this(view, ownerId, closed, null, null, false);
+            this(view, ownerId, closed, null, null, false, null);
+        }
+
+        /** A report: it carries the cost center the spend is billed to. */
+        TripRef(CorporateCardTripResponse view, String ownerId, boolean closed, CostCenter costCenter) {
+            this(view, ownerId, closed, null, null, false, costCenter);
+        }
+
+        /** A cash advance: no cost center of its own. */
+        TripRef(CorporateCardTripResponse view, String ownerId, boolean closed, LocalDate neededByDate,
+                LocalDate settlementDueDate, boolean cardAdvance) {
+            this(view, ownerId, closed, neededByDate, settlementDueDate, cardAdvance, null);
         }
     }
 

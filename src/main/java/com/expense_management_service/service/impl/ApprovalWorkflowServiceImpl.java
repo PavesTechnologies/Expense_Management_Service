@@ -1292,9 +1292,16 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         }
 
         if (approvalAssignmentRepository.findByLevelInstance_InstanceId(savedInstance.getInstanceId()).isEmpty()) {
-            throw new IllegalStateException("Level " + levelOrder + " of flow " + flow.getFlowId()
-                    + " resolved zero approvers - check its approver-source configuration (e.g. a DEPARTMENT_OWNER "
-                    + "with no DepartmentApprover mapping, or a COST_CENTER_OWNER with no owner set)");
+            log.error("Level {} of flow {} resolved zero approvers - check its approver-source configuration "
+                    + "(e.g. REPORTING_MANAGER with no manager in EmployeeCache, a DEPARTMENT_OWNER with no "
+                    + "DepartmentApprover mapping, or a COST_CENTER_OWNER with no owner set)",
+                    levelOrder, flow.getFlowId());
+            boolean reportingManagerLevel = entries.stream()
+                    .anyMatch(e -> e.getSourceType() == ApproverSourceType.REPORTING_MANAGER);
+            throw new BusinessRuleViolationException(reportingManagerLevel
+                    ? "Your reporting manager is not set up, so this report cannot be sent for approval. "
+                      + "Ask HR to add your reporting manager, then submit again."
+                    : "No approver could be found for this report. Please contact the admin to check the approval flow setup.");
         }
     }
 

@@ -64,6 +64,8 @@ class ReceiptConfirmationServiceImplTest {
     private CurrentUserService currentUserService;
     @Mock
     private AuditLogRepository auditLogRepository;
+    @Mock
+    private com.expense_management_service.service.TaxCalculationService taxCalculationService;
 
     private ReceiptConfirmationServiceImpl confirmationService;
 
@@ -76,7 +78,7 @@ class ReceiptConfirmationServiceImplTest {
     void setUp() {
         confirmationService = new ReceiptConfirmationServiceImpl(receiptRepository, receiptOcrRepository,
                 expenseLineItemRepository, expenseLineItemService, currencyRepository, currentUserService, taxSnapshotService,
-                auditLogRepository);
+                auditLogRepository, taxCalculationService);
 
         reportId = UUID.randomUUID();
         ExpenseReport report = ExpenseReport.builder().reportId(reportId).employeeId(employeeId).build();
@@ -86,7 +88,7 @@ class ReceiptConfirmationServiceImplTest {
         // lenient: the not-found test never reaches assertOwnerOrAdmin/save.
         lenient().when(currentUserService.getCurrentUser())
                 .thenReturn(new CurrentUser(UUID.randomUUID(), null, employeeId, "jordan@example.com", "Jordan", List.of("GENERAL"), List.of()));
-        when(receiptRepository.findById(receiptId)).thenReturn(Optional.of(receipt));
+        lenient().when(receiptRepository.findById(receiptId)).thenReturn(Optional.of(receipt));
         lenient().when(receiptRepository.save(any(Receipt.class))).thenAnswer(inv -> inv.getArgument(0));
     }
 
@@ -354,6 +356,104 @@ class ReceiptConfirmationServiceImplTest {
         ReceiptConfirmResponse response = confirmationService.confirm(receiptId, request);
 
         assertThat(response.amountMismatch()).isFalse();
+    }
+
+    @Test
+    void confirm_newLineItem_rechecksPolicyOnlyAfterTheReceiptIsOnTheLine() {
+        when(receiptOcrRepository.findFirstByReceipt_ReceiptIdOrderByProcessedAtDesc(receiptId))
+                .thenReturn(Optional.of(completedOcr()));
+        when(currencyRepository.findByCurrencyCodeIgnoreCase("USD"))
+                .thenReturn(Optional.of(Currency.builder().currencyId(UUID.randomUUID()).currencyCode("USD").build()));
+        UUID lineItemId = UUID.randomUUID();
+        when(expenseLineItemService.create(eq(reportId), any(ExpenseLineItemRequest.class)))
+                .thenReturn(sampleLineItemResponse(lineItemId));
+        ExpenseLineItem createdEntity = ExpenseLineItem.builder().lineItemId(lineItemId).build();
+        when(expenseLineItemRepository.findById(lineItemId)).thenReturn(Optional.of(createdEntity));
+        // The re-check must see the receipt on the line, else a receipt-required category stays BLOCKED.
+        org.mockito.Mockito.doAnswer(inv -> {
+            assertThat(createdEntity.getReceipts()).containsExactly(receipt);
+            return null;
+        }).when(expenseLineItemService).refreshPolicy(lineItemId);
+
+        confirmationService.confirm(receiptId, requestWithCategoryOnly(UUID.randomUUID()));
+
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(expenseLineItemService);
+        order.verify(expenseLineItemService).create(eq(reportId), any(ExpenseLineItemRequest.class));
+        order.verify(expenseLineItemService).refreshPolicy(lineItemId);
+    }
+
+    @Test
+    void confirm_existingLineItem_rechecksPolicyWithTheReceiptOnTheLine() {
+        UUID lineItemId = UUID.randomUUID();
+        ExpenseLineItem existing = ExpenseLineItem.builder().lineItemId(lineItemId).report(receipt.getReport())
+                .amount(new BigDecimal("123.45")).build();
+        when(expenseLineItemRepository.findById(lineItemId)).thenReturn(Optional.of(existing));
+        when(receiptOcrRepository.findFirstByReceipt_ReceiptIdOrderByProcessedAtDesc(receiptId)).thenReturn(Optional.of(completedOcr()));
+        org.mockito.Mockito.doAnswer(inv -> {
+            assertThat(existing.getReceipts()).containsExactly(receipt);
+            return null;
+        }).when(expenseLineItemService).refreshPolicy(lineItemId);
+
+        confirmationService.confirm(receiptId,
+                new ReceiptConfirmRequest(lineItemId, null, null, null, null, null, null, null, null, null, null));
+
+        verify(expenseLineItemService).refreshPolicy(lineItemId);
+    }
+
+    // ---- Scanned tax: taken from the bill, never assumed ----
+
+    private static com.expense_management_service.entity.TaxCode code(String name, String rate,
+            com.expense_management_service.enums.TaxType type) {
+        return com.expense_management_service.entity.TaxCode.builder().taxCodeId(UUID.randomUUID()).taxCode(name)
+                .ratePercent(new BigDecimal(rate)).taxType(type).build();
+    }
+
+    private final com.expense_management_service.entity.TaxCode exempt = code("EXEMPT", "0", com.expense_management_service.enums.TaxType.EXEMPT);
+    private final com.expense_management_service.entity.TaxCode gst5 = code("GST5", "5", com.expense_management_service.enums.TaxType.CGST_SGST);
+    private final com.expense_management_service.entity.TaxCode gst12 = code("GST12", "12", com.expense_management_service.enums.TaxType.CGST_SGST);
+    private final com.expense_management_service.entity.TaxCode gst18 = code("GST18", "18", com.expense_management_service.enums.TaxType.CGST_SGST);
+    private final com.expense_management_service.entity.TaxCode igst18 = code("IGST18", "18", com.expense_management_service.enums.TaxType.IGST);
+    private final LocalDate billDate = LocalDate.of(2026, 12, 13);
+
+    @Test
+    void scannedTax_billWithNoTax_isZeroRated_notTheCategoryDefault() {
+        when(taxCalculationService.applicableCodes(billDate)).thenReturn(List.of(exempt, gst5, gst12));
+
+        assertThat(confirmationService.scannedTaxCodeId(null, UUID.randomUUID(), new BigDecimal("1250"), null, billDate))
+                .isEqualTo(exempt.getTaxCodeId());
+        assertThat(confirmationService.scannedTaxCodeId(null, UUID.randomUUID(), new BigDecimal("1250"), BigDecimal.ZERO, billDate))
+                .isEqualTo(exempt.getTaxCodeId());
+    }
+
+    @Test
+    void scannedTax_billWithTax_takesTheCodeMatchingTheBill() {
+        UUID categoryId = UUID.randomUUID();
+        when(taxCalculationService.applicableCodes(billDate)).thenReturn(List.of(exempt, gst5, gst12, gst18));
+        when(taxCalculationService.resolveTaxCode(categoryId, null, billDate)).thenReturn(Optional.of(gst12));
+
+        // 357 incl. 17.00 is 5%, whatever the category's own rate is.
+        assertThat(confirmationService.scannedTaxCodeId(null, categoryId, new BigDecimal("357"), new BigDecimal("17.00"), billDate))
+                .isEqualTo(gst5.getTaxCodeId());
+    }
+
+    @Test
+    void scannedTax_prefersTheCategoryCode_whenTwoCodesHaveTheBillsRate() {
+        UUID categoryId = UUID.randomUUID();
+        when(taxCalculationService.applicableCodes(billDate)).thenReturn(List.of(gst18, igst18));
+        when(taxCalculationService.resolveTaxCode(categoryId, null, billDate)).thenReturn(Optional.of(igst18));
+
+        assertThat(confirmationService.scannedTaxCodeId(null, categoryId, new BigDecimal("1180"), new BigDecimal("180"), billDate))
+                .isEqualTo(igst18.getTaxCodeId());
+    }
+
+    @Test
+    void scannedTax_keepsTheEmployeesChoice_andFitsNoCodeToAnOddTax() {
+        UUID chosen = UUID.randomUUID();
+        assertThat(confirmationService.scannedTaxCodeId(chosen, null, new BigDecimal("100"), null, billDate)).isEqualTo(chosen);
+
+        when(taxCalculationService.applicableCodes(billDate)).thenReturn(List.of(exempt, gst5, gst18));
+        // 40 on 100 matches no rate: no code is forced; the bill's tax is kept as entered.
+        assertThat(confirmationService.scannedTaxCodeId(null, null, new BigDecimal("100"), new BigDecimal("40"), billDate)).isNull();
     }
 
     @Test

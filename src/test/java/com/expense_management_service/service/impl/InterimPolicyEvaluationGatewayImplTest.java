@@ -276,4 +276,29 @@ class InterimPolicyEvaluationGatewayImplTest {
         assertThat(decision.allowed()).isTrue();
         assertThat(decision.violations()).hasSize(2);
     }
+
+    @Test
+    void evaluate_clearsAStaleBlockedStatus_whenTheLineNoLongerHasAViolation() {
+        ExpenseLineItem line = paidLine();
+        line.setLineStatus("BLOCKED"); // left over from a missing-receipt check run before the receipt was linked
+        stubNoViolations();
+
+        gateway.evaluate(withLines(line));
+
+        assertThat(line.getLineStatus()).isEqualTo("ACTIVE");
+    }
+
+    @Test
+    void evaluate_marksTheLineBlocked_whileAnUnexplainedBlockViolationRemains() {
+        ExpenseLineItem line = paidLine();
+        line.setLineStatus("ACTIVE");
+        List<PolicyViolation> recomputed = List.of(violation(PolicyEnforcementType.BLOCK, null));
+        when(policyViolationRepository.findByLineItem_LineItemId(any())).thenReturn(List.of());
+        when(policyEvaluator.evaluate(any())).thenReturn(recomputed);
+        when(policyViolationRepository.saveAll(any())).thenReturn(recomputed);
+
+        gateway.evaluate(withLines(line));
+
+        assertThat(line.getLineStatus()).isEqualTo("BLOCKED");
+    }
 }

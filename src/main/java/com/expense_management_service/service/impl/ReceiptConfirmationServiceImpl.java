@@ -66,6 +66,7 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
     private final TaxSnapshotService taxSnapshotService;
     private final AuditLogRepository auditLogRepository;
     private final TaxCalculationService taxCalculationService;
+    private final ReceiptReuseGuard receiptReuseGuard;
 
     /** OCR's tax and a code's inclusive tax on the same amount within this are the same rate (rounding on the bill). */
     private static final BigDecimal RATE_MATCH_TOLERANCE = new BigDecimal("1.00");
@@ -79,6 +80,9 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
         if (Receipt.ATTACHMENT_LATE.equals(receipt.getAttachmentKind())) {
             throw new BusinessRuleViolationException("A late receipt is already attached to its expense and can't be confirmed as a new one.");
         }
+
+        // The same receipt file can't become a second expense: not on this report, another claim, or a supplementary claim.
+        receiptReuseGuard.assertFileNotUsedElsewhere(receipt.getFileHash(), receipt.getReceiptId(), request.lineItemId(), receipt.getReport());
 
         Optional<ReceiptOcr> latestOcr = receiptOcrRepository.findFirstByReceipt_ReceiptIdOrderByProcessedAtDesc(receiptId)
                 .filter(ocr -> ocr.getProcessingStatus() == OcrStatus.OCR_COMPLETED);

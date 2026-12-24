@@ -346,5 +346,14 @@ public class SupplementaryReceiptServiceImpl implements SupplementaryReceiptServ
                     throw new BusinessRuleViolationException("This receipt file is already attached to an expense" + report
                             + ". A supplementary claim is only for bills missing from the report.");
                 });
+        // Nor on another supplementary claim (or this one) that still claims it.
+        receiptRepository.findByFileHash(hash).stream()
+                .filter(r -> r.getSupplementaryClaimItem() != null && r.getSupplementaryClaimItem().getClaim() != null
+                        && ReceiptReuseGuard.LIVE_CLAIM_STATUSES.contains(r.getSupplementaryClaimItem().getClaim().getStatus()))
+                .findFirst()
+                .ifPresent(r -> {
+                    throw new BusinessRuleViolationException("This receipt file is already claimed on supplementary claim "
+                            + r.getSupplementaryClaimItem().getClaim().getClaimNumber() + ". The same receipt can't be claimed twice.");
+                });
     }
 }

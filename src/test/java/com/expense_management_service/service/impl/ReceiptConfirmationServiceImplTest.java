@@ -51,6 +51,9 @@ class ReceiptConfirmationServiceImplTest {
     private com.expense_management_service.service.TaxSnapshotService taxSnapshotService;
 
     @Mock
+    private ReceiptReuseGuard receiptReuseGuard;
+
+    @Mock
     private ReceiptRepository receiptRepository;
     @Mock
     private ReceiptOcrRepository receiptOcrRepository;
@@ -78,7 +81,7 @@ class ReceiptConfirmationServiceImplTest {
     void setUp() {
         confirmationService = new ReceiptConfirmationServiceImpl(receiptRepository, receiptOcrRepository,
                 expenseLineItemRepository, expenseLineItemService, currencyRepository, currentUserService, taxSnapshotService,
-                auditLogRepository, taxCalculationService);
+                auditLogRepository, taxCalculationService, receiptReuseGuard);
 
         reportId = UUID.randomUUID();
         ExpenseReport report = ExpenseReport.builder().reportId(reportId).employeeId(employeeId).build();

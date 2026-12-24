@@ -489,6 +489,22 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
         if (receipt.getSupplementaryClaimItem() != null) {
             throw new BusinessRuleViolationException("This receipt is already attached to an expense.");
         }
+        // The same file scanned twice: only one copy becomes an expense.
+        if (receipt.getFileHash() != null) {
+            receiptRepository.findByFileHash(receipt.getFileHash()).stream()
+                    .filter(other -> !other.getReceiptId().equals(receipt.getReceiptId()))
+                    .filter(other -> other.getLineItem() != null
+                            || (other.getSupplementaryClaimItem() != null && other.getSupplementaryClaimItem().getClaim() != null
+                                && ReceiptReuseGuard.LIVE_CLAIM_STATUSES.contains(other.getSupplementaryClaimItem().getClaim().getStatus())))
+                    .findFirst()
+                    .ifPresent(other -> {
+                        throw new BusinessRuleViolationException(other.getLineItem() != null
+                                ? "This receipt is already attached to an expense on report "
+                                    + (other.getReport() != null ? other.getReport().getReportNumber() : "") + ". The same receipt can't be claimed twice."
+                                : "This receipt is already claimed on supplementary claim "
+                                    + other.getSupplementaryClaimItem().getClaim().getClaimNumber() + ". The same receipt can't be claimed twice.");
+                    });
+        }
         validateReceiptDate(claim.getOriginal(), receiptId);
         addItemTo(claim, claim.getOriginal(), request);
         recalculateTotal(claim);

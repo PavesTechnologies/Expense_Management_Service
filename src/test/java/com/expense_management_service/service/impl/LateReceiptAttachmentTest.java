@@ -89,7 +89,8 @@ class LateReceiptAttachmentTest {
         service = new ReceiptServiceImpl(receiptRepository, expenseReportRepository, expenseLineItemRepository,
                 storageService, currentUserService, new ReceiptMapper(), applicationEventPublisher,
                 approvalAssignmentRepository, delegationService, receiptDuplicateService,
-                receiptOcrRepository, auditLogRepository);
+                receiptOcrRepository, auditLogRepository,
+                new ReceiptReuseGuard(receiptRepository, org.mockito.Mockito.mock(com.expense_management_service.repository.SupplementaryExpenseClaimRepository.class)));
         ReflectionTestUtils.setField(service, "maxFileSizeBytes", 10L * 1024 * 1024);
         ReflectionTestUtils.setField(service, "presignedUrlTtlMinutes", 15L);
 

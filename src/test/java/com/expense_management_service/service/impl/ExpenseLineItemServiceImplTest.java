@@ -70,6 +70,9 @@ import static org.mockito.Mockito.times;
 class ExpenseLineItemServiceImplTest {
 
     @Mock
+    private ReceiptReuseGuard receiptReuseGuard;
+
+    @Mock
     private SubmittedLineItemRemover submittedLineItemRemover;
     @Mock
     private ExpenseLineItemRepository expenseLineItemRepository;
@@ -131,7 +134,7 @@ class ExpenseLineItemServiceImplTest {
                 approvalAssignmentRepository, delegationService, expenseSplitService,
                 new TaxSnapshotServiceImpl(new TaxCalculationServiceImpl(taxCodeRepository, taxMappingService, systemConfigurationRepository),
                         expenseLineItemRepository, taxAuditService, new TaxValidationServiceImpl(systemConfigurationRepository), currencyRepository),
-                submittedLineItemRemover);
+                submittedLineItemRemover, receiptReuseGuard);
         ReflectionTestUtils.setField(expenseLineItemService, "baseCurrencyCode", "INR");
         ReflectionTestUtils.setField(expenseLineItemService, "clock", Clock.system(ZoneId.of("Asia/Kolkata")));
         ReflectionTestUtils.setField(expenseLineItemService, "submissionDeadlineDays", 30);

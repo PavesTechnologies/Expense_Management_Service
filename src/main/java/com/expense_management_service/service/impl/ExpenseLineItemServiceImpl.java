@@ -88,6 +88,7 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
     private final ExpenseSplitService expenseSplitService;
     private final TaxSnapshotService taxSnapshotService;
     private final SubmittedLineItemRemover submittedLineItemRemover;
+    private final ReceiptReuseGuard receiptReuseGuard;
 
     /**
      * The organization's single accounting/base currency (e.g. "INR") — every line item's
@@ -139,6 +140,7 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         entity.setCategory(category);
         entity.setLineStatus(STATUS_ACTIVE);
         applyRelations(entity, request);
+        assertBillNotClaimedOnSupplementary(report, entity);
         applyCorporateCard(entity, report, request, null);
         applyCurrencyConversion(entity);
         applyTaxSnapshot(entity, request, null);
@@ -171,9 +173,13 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         boolean keepFinanceTax = keepsFinanceAdjustedTax(entity, request, category);
         BigDecimal financeTaxAmount = entity.getTaxAmount();
         UUID previousCardId = entity.getCorporateCard() != null ? entity.getCorporateCard().getCardId() : null;
+        List<Object> previousBill = billKey(entity);
         expenseLineItemMapper.updateEntity(entity, request);
         entity.setCategory(category);
         applyRelations(entity, request);
+        if (!previousBill.equals(billKey(entity))) {
+            assertBillNotClaimedOnSupplementary(report, entity);
+        }
         applyCorporateCard(entity, report, request, previousCardId);
         applyCurrencyConversion(entity);
         if (keepFinanceTax) {
@@ -597,6 +603,20 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         int baseScale = baseCurrency.getDecimalPlaces() != null ? baseCurrency.getDecimalPlaces() : 2;
         taxSnapshotService.applySnapshot(entity, request.taxCodeId(), request.taxAmount(), request.taxOverrideReason(),
                 previousTax, baseScale);
+    }
+
+    /** The same bill can't be both an expense on the report and on one of its supplementary claims. */
+    private void assertBillNotClaimedOnSupplementary(ExpenseReport report, ExpenseLineItem line) {
+        receiptReuseGuard.assertBillNotOnASupplementaryClaim(report, line.getExpenseDate(),
+                line.getCategory() != null ? line.getCategory().getCategoryId() : null, line.getAmount(),
+                line.getCurrency() != null ? line.getCurrency().getCurrencyCode() : null, line.getMerchantName());
+    }
+
+    /** What identifies the bill: an edit that leaves these unchanged is not re-checked. */
+    private static List<Object> billKey(ExpenseLineItem line) {
+        return java.util.Arrays.asList(line.getExpenseDate(), line.getCategory() != null ? line.getCategory().getCategoryId() : null,
+                line.getAmount() != null ? line.getAmount().stripTrailingZeros() : null,
+                line.getCurrency() != null ? line.getCurrency().getCurrencyId() : null, line.getMerchantName());
     }
 
     private void assertTaxAmountValid(BigDecimal amount, BigDecimal taxAmount) {

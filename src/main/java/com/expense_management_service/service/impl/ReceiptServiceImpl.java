@@ -115,11 +115,10 @@ public class ReceiptServiceImpl implements ReceiptService {
     private final ReceiptDuplicateService receiptDuplicateService;
     private final ReceiptOcrRepository receiptOcrRepository;
     private final AuditLogRepository auditLogRepository;
+    private final ReceiptReuseGuard receiptReuseGuard;
 
     /** Post-approval states in which a receipt can still be attached to an expense without reopening its claim. */
     private static final Set<ReportStatus> LATE_ATTACHABLE = EnumSet.of(ReportStatus.APPROVED, ReportStatus.REIMBURSED, ReportStatus.CLOSED);
-    /** Report states that are not a claim: a receipt filed there does not count as claimed. */
-    private static final Set<ReportStatus> NOT_CLAIMED = EnumSet.of(ReportStatus.DRAFT, ReportStatus.REJECTED, ReportStatus.CANCELLED);
     private static final int MIN_REASON_LENGTH = 10;
     private static final BigDecimal LATE_AMOUNT_TOLERANCE = new BigDecimal("0.01");
     private static final Set<String> REVIEW_ROLES = Set.of(RoleConstants.FINANCE, RoleConstants.FINANCE_EXECUTIVE, RoleConstants.AP_EXECUTIVE);
@@ -152,6 +151,12 @@ public class ReceiptServiceImpl implements ReceiptService {
         assertOwnerOrAdmin(report);
         assertReportEditable(report);
         byte[] fileBytes = assertFileValid(file);
+        String fileHash = computeFileHash(fileBytes);
+        // A receipt on an expense is tracked by its file: the same bill can't be on two expenses or claims.
+        // (A scan has no line yet; it is checked when it is confirmed onto one.)
+        if (lineItem != null) {
+            receiptReuseGuard.assertFileNotUsedElsewhere(fileHash, null, lineItem.getLineItemId(), report);
+        }
 
         String originalFileName = extractBaseFileName(file.getOriginalFilename());
         String storedFileName = UUID.randomUUID() + "-" + sanitizeForKey(originalFileName);
@@ -172,7 +177,7 @@ public class ReceiptServiceImpl implements ReceiptService {
                 .uploadedBy(currentUserService.getCurrentUser().employeeId())
                 .uploadedAt(LocalDateTime.now())
                 .ocrStatus(OcrStatus.UPLOADED.name())
-                .fileHash(computeFileHash(fileBytes))
+                .fileHash(fileHash)
                 .build();
 
         try {
@@ -272,7 +277,7 @@ public class ReceiptServiceImpl implements ReceiptService {
         String reasonText = requireReason(reason);
         byte[] fileBytes = assertFileValid(file);
         String fileHash = computeFileHash(fileBytes);
-        assertNotAlreadyClaimed(fileHash, lineItemId);
+        receiptReuseGuard.assertFileNotUsedElsewhere(fileHash, null, lineItemId, report);
 
         String originalFileName = extractBaseFileName(file.getOriginalFilename());
         String storedFileName = UUID.randomUUID() + "-" + sanitizeForKey(originalFileName);
@@ -399,23 +404,6 @@ public class ReceiptServiceImpl implements ReceiptService {
         // The managers who approved the report are told, for information only.
         applicationEventPublisher.publishEvent(new LateReceiptRejectedEvent(receipt.getReceiptId(), receipt.getVerifiedBy()));
         return toLateResponse(receipt);
-    }
-
-    /** A file already claimed on this line, or on another report that is still a claim, cannot be attached again. */
-    private void assertNotAlreadyClaimed(String fileHash, UUID lineItemId) {
-        for (Receipt other : receiptRepository.findByFileHash(fileHash)) {
-            ExpenseLineItem otherLine = other.getLineItem();
-            if (otherLine == null) {
-                continue;
-            }
-            if (otherLine.getLineItemId().equals(lineItemId)) {
-                throw new BusinessRuleViolationException("This receipt is already attached to this expense.");
-            }
-            if (!NOT_CLAIMED.contains(other.getReport().getReportStatus())) {
-                throw new BusinessRuleViolationException("This receipt has already been claimed on expense report "
-                        + other.getReport().getReportNumber() + ". The same receipt can't be claimed twice.");
-            }
-        }
     }
 
     /**

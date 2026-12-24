@@ -129,6 +129,9 @@ class ReceiptConfirmationServiceImplTest {
         assertThat(captor.getValue().expenseDate()).isEqualTo(LocalDate.of(2026, 1, 15));
 
         assertThat(createdEntity.getCreatedBy()).isEqualTo("OCR");
+        // Policy was checked inside create(), before the receipt was linked: it is re-checked with the receipt on the line.
+        assertThat(createdEntity.getReceipts()).containsExactly(receipt);
+        verify(expenseLineItemService).refreshPolicy(lineItemId);
     }
 
     @Test
@@ -339,6 +342,8 @@ class ReceiptConfirmationServiceImplTest {
         assertThat(response.enteredAmount()).isEqualByComparingTo("50.00");
         assertThat(response.extractedAmount()).isEqualByComparingTo("123.45");
         assertThat(receipt.getLineItem()).isSameAs(existing);
+        assertThat(existing.getReceipts()).containsExactly(receipt);
+        verify(expenseLineItemService).refreshPolicy(lineItemId);
         verify(expenseLineItemService, never()).create(any(), any());
     }
 

@@ -20,6 +20,9 @@ public interface ExpenseLineItemService {
 
     ExpenseLineItemResponse update(UUID reportId, UUID lineItemId, ExpenseLineItemRequest request);
 
+    /** Re-checks the line against policy, e.g. after a receipt is attached, so a stale "receipt missing" clears. */
+    void refreshPolicy(UUID lineItemId);
+
     ExpenseLineItemResponse getById(UUID reportId, UUID lineItemId);
 
     List<ExpenseLineItemResponse> getAllForReport(UUID reportId);

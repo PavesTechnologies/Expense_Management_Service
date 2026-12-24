@@ -329,7 +329,7 @@ public class DefaultPolicyEvaluator implements PolicyEvaluator {
         if (description != null && !description.isBlank()) {
             return null;
         }
-        return "This expense is missing a description";
+        return "No description added - say briefly what this expense was for";
     }
 
     private String checkDuplicateExpense(ExpenseLineItem lineItem) {
@@ -348,7 +348,7 @@ public class DefaultPolicyEvaluator implements PolicyEvaluator {
                 .stream()
                 .anyMatch(other -> !other.getLineItemId().equals(lineItem.getLineItemId()));
         if (categoryMatch) {
-            return "Another expense with the same category, date, amount, and currency already exists for this employee";
+            return "Possible duplicate - you already claimed an expense in this category on the same date for the same amount";
         }
 
         // Additional signal, same employee: a repeat with the same vendor/date/amount/currency but a
@@ -362,7 +362,7 @@ public class DefaultPolicyEvaluator implements PolicyEvaluator {
                     .stream()
                     .anyMatch(other -> !other.getLineItemId().equals(lineItem.getLineItemId()));
             if (vendorMatch) {
-                return "Another expense with the same vendor, date, amount, and currency already exists for this employee";
+                return "Possible duplicate - you already claimed an expense from this vendor on the same date for the same amount";
             }
         }
 

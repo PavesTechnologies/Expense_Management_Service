@@ -505,6 +505,14 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
      * persisted/merged by the caller), so mutating its status here is enough — Hibernate's dirty
      * checking flushes it at transaction commit without a second explicit save.
      */
+    @Override
+    public void refreshPolicy(UUID lineItemId) {
+        expenseLineItemRepository.findById(lineItemId).ifPresent(lineItem -> {
+            refreshPolicyViolations(lineItem);
+            expenseLineItemRepository.save(lineItem);
+        });
+    }
+
     private void refreshPolicyViolations(ExpenseLineItem lineItem) {
         try {
             List<PolicyViolation> existing = policyViolationRepository.findByLineItem_LineItemId(lineItem.getLineItemId());

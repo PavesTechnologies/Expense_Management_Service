@@ -94,6 +94,11 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
         }
         String merchantName = firstNonNull(request.merchantName(), latestOcr.map(ReceiptOcr::getMerchantName).orElse(null));
         BigDecimal taxAmount = firstNonNull(request.taxAmount(), latestOcr.map(ReceiptOcr::getTaxAmount).orElse(null));
+        // The receipt was read and shows no tax: the line has no tax, rather than the category's default code
+        // being applied to the amount as if tax were included.
+        if (taxAmount == null && latestOcr.isPresent()) {
+            taxAmount = BigDecimal.ZERO;
+        }
         UUID currencyId = resolveCurrencyId(request.currencyId(), latestOcr.map(ReceiptOcr::getCurrencyCode).orElse(null));
 
         BigDecimal extractedAmount = latestOcr.map(ReceiptOcr::getAmount).orElse(null);
@@ -206,6 +211,14 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
             }
         }
         receipt.setLineItem(lineItem);
+        // Keep the line's in-memory receipts in step, so the policy re-check right after sees this receipt.
+        // Only add: the collection has orphanRemoval, so removing an entry would delete that receipt.
+        if (lineItem.getReceipts() != null && lineItem.getReceipts().stream()
+                .noneMatch(r -> r.getReceiptId() != null && r.getReceiptId().equals(receipt.getReceiptId()))) {
+            lineItem.getReceipts().add(receipt);
+        }
+        // The line was policy-checked before this receipt was linked; re-check so "receipt missing" clears.
+        expenseLineItemService.refreshPolicy(lineItemId);
     }
 
     /**

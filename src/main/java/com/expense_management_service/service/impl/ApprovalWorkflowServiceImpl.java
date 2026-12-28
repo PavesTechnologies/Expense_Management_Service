@@ -175,6 +175,10 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     private final ChainCorrectnessService chainCorrectnessService;
     private final BudgetEncumbranceService budgetEncumbranceService;
     private final DelegationService delegationService;
+
+    /** A manager may read their direct reports' submitted reports (see TeamReportAccess). Optional so tests can omit it. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.security.TeamReportAccess teamReportAccess;
     private final PolicyEvaluationGateway policyEvaluationGateway;
     private final ApprovalEventPublisher approvalEventPublisher;
     private final SlaPolicyService slaPolicyService;
@@ -2046,6 +2050,9 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         boolean everAssigned = approvalAssignmentRepository.findByLevelInstance_Report_ReportId(report.getReportId())
                 .stream()
                 .anyMatch(a -> delegationService.canAct(actingEmployeeId, a.getApproverId()));
+        if (!everAssigned && teamReportAccess != null && teamReportAccess.isDirectManager(report, actingEmployeeId)) {
+            return;
+        }
         if (!everAssigned) {
             throw new AccessDeniedException("You may not view this report's approval history");
         }

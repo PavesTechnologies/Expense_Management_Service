@@ -85,6 +85,10 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
     private final PolicyViolationMapper policyViolationMapper;
     private final ApprovalAssignmentRepository approvalAssignmentRepository;
     private final DelegationService delegationService;
+
+    /** A manager may read their direct reports' submitted reports (see TeamReportAccess). Optional so tests can omit it. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.security.TeamReportAccess teamReportAccess;
     private final ExpenseSplitService expenseSplitService;
     private final TaxSnapshotService taxSnapshotService;
     private final SubmittedLineItemRemover submittedLineItemRemover;
@@ -666,6 +670,9 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
             return;
         }
         if (isAssignedApproverOrDelegate(report, caller.employeeId())) {
+            return;
+        }
+        if (teamReportAccess != null && teamReportAccess.isDirectManager(report, caller.employeeId())) {
             return;
         }
         if (!report.getEmployeeId().equals(caller.employeeId())) {

@@ -112,6 +112,10 @@ public class ReceiptServiceImpl implements ReceiptService {
     private final ApplicationEventPublisher applicationEventPublisher;
     private final ApprovalAssignmentRepository approvalAssignmentRepository;
     private final DelegationService delegationService;
+
+    /** A manager may read their direct reports' submitted reports (see TeamReportAccess). Optional so tests can omit it. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.security.TeamReportAccess teamReportAccess;
     private final ReceiptDuplicateService receiptDuplicateService;
     private final ReceiptOcrRepository receiptOcrRepository;
     private final AuditLogRepository auditLogRepository;
@@ -690,6 +694,9 @@ public class ReceiptServiceImpl implements ReceiptService {
             return;
         }
         if (isAssignedApproverOrDelegate(report, caller.employeeId())) {
+            return;
+        }
+        if (teamReportAccess != null && teamReportAccess.isDirectManager(report, caller.employeeId())) {
             return;
         }
         if (!report.getEmployeeId().equals(caller.employeeId())) {

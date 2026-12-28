@@ -55,6 +55,10 @@ public class ExpenseReportServiceImpl implements ExpenseReportService {
     private final CurrencyRepository currencyRepository;
     private final UmsClient umsClient;
     private final CurrentUserService currentUserService;
+
+    /** A manager may read their direct reports' submitted reports (see TeamReportAccess). Optional so tests can omit it. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.security.TeamReportAccess teamReportAccess;
     private final ExpenseReportMapper expenseReportMapper;
     private final PolicyViolationRepository policyViolationRepository;
     private final com.expense_management_service.repository.CashAdvanceRepository cashAdvanceRepository;
@@ -350,6 +354,9 @@ public class ExpenseReportServiceImpl implements ExpenseReportService {
     private void assertViewable(ExpenseReport entity) {
         CurrentUser caller = currentUserService.getCurrentUser();
         if (isPrivilegedReviewer(caller)) {
+            return;
+        }
+        if (teamReportAccess != null && teamReportAccess.isDirectManager(entity, caller.employeeId())) {
             return;
         }
         if (!entity.getEmployeeId().equals(caller.employeeId())) {

@@ -59,7 +59,7 @@ public class ExpenseLineItemController {
     }
 
     @GetMapping("/{lineItemId}")
-    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE')")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE') or (hasRole('REPORTING_MANAGER') and @teamReportAccess.canViewReport(#reportId))")
     public ApiResponse<ExpenseLineItemResponse> getById(@PathVariable UUID reportId, @PathVariable UUID lineItemId) {
         return ApiResponse.success(expenseLineItemService.getById(reportId, lineItemId));
     }
@@ -71,7 +71,7 @@ public class ExpenseLineItemController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE')")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE') or (hasRole('REPORTING_MANAGER') and @teamReportAccess.canViewReport(#reportId))")
     public ApiResponse<List<ExpenseLineItemResponse>> getAll(@PathVariable UUID reportId) {
         return ApiResponse.success(expenseLineItemService.getAllForReport(reportId));
     }

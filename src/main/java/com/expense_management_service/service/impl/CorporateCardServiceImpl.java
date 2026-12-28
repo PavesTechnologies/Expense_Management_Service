@@ -15,10 +15,13 @@ import com.expense_management_service.dto.response.CorporateCardLimitResponse;
 import com.expense_management_service.dto.response.CorporateCardResponse;
 import com.expense_management_service.dto.response.CorporateCardTransactionsResponse;
 import com.expense_management_service.dto.response.CorporateCardTripResponse;
+import com.expense_management_service.dto.response.CorporateCardRecoveryResponse;
 import com.expense_management_service.dto.response.CorporateCardUsageResponse;
 import com.expense_management_service.dto.response.EmployeeCorporateCardResponse;
 import com.expense_management_service.entity.AuditLog;
 import com.expense_management_service.entity.CashAdvance;
+import com.expense_management_service.entity.CashAdvanceRepayment;
+import com.expense_management_service.entity.SalaryDeductionRequest;
 import com.expense_management_service.entity.CorporateCard;
 import com.expense_management_service.entity.CorporateCardProfile;
 import com.expense_management_service.entity.CorporateCardAssignment;
@@ -59,6 +62,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -67,6 +71,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -192,6 +197,14 @@ public class CorporateCardServiceImpl implements CorporateCardService {
     /** Works out what a card request owes back once its card is returned (spend above the limit). */
     @Autowired(required = false)
     private CashAdvanceBalanceCalculator balanceCalculator;
+
+    /** A card request's recoveries (salary deduction, bypass, repayment), shown on the card report. Optional for hand-built tests. */
+    @Autowired(required = false)
+    private com.expense_management_service.repository.CashAdvanceRepaymentRepository repaymentRepository;
+
+    /** Salary deductions still with Payroll, shown on the card report. Optional for hand-built tests. */
+    @Autowired(required = false)
+    private com.expense_management_service.repository.SalaryDeductionRequestRepository salaryDeductionRequestRepository;
 
     private static final String COST_CENTER_ACTIVE = "ACTIVE";
 
@@ -642,13 +655,106 @@ public class CorporateCardServiceImpl implements CorporateCardService {
         // An issue with no linked report/advance shows the upcoming-trip request it was given for, as the card list does.
         Map<UUID, CorporateCardTripResponse> planned = plannedTripsOf(rows);
         LocalDate today = LocalDate.now(clock);
+        Map<UUID, List<CorporateCardUsageResponse>> usages = new HashMap<>();
+        Map<UUID, BigDecimal> spent = new HashMap<>();
+        for (CorporateCardAssignment a : rows) {
+            List<CorporateCardUsageResponse> usage = usageOf(a);
+            usages.put(a.getAssignmentId(), usage);
+            spent.put(a.getAssignmentId(), usage.stream()
+                    .map(u -> u.amount() == null ? BigDecimal.ZERO : u.amount())
+                    .reduce(BigDecimal.ZERO, BigDecimal::add));
+        }
+        Map<UUID, CorporateCardRecoveryResponse> recoveries = recoveriesOf(rows, spent);
         return rows.stream()
                 .map(a -> {
                     CorporateCardTripResponse trip = trips.get(a.getAssignmentId());
                     return mapper.toAssignmentResponse(a, names.get(a.getEmployeeId()),
-                            trip != null ? trip : planned.get(a.getAssignmentId()), today, usageOf(a));
+                            trip != null ? trip : planned.get(a.getAssignmentId()), today,
+                            usages.get(a.getAssignmentId()), recoveries.get(a.getAssignmentId()));
                 })
                 .toList();
+    }
+
+    /**
+     * For each issue given for a company card request: the spend above its limit and how much of it was recovered by
+     * salary deduction, waived (Finance's bypass) or repaid, from the request's repayment records, plus what is with
+     * Payroll now. A request given several cards shares its recoveries between them in proportion to each one's excess.
+     */
+    private Map<UUID, CorporateCardRecoveryResponse> recoveriesOf(List<CorporateCardAssignment> rows,
+                                                                  Map<UUID, BigDecimal> knownSpent) {
+        Map<UUID, CorporateCardRecoveryResponse> out = new HashMap<>();
+        if (repaymentRepository == null) {
+            return out;
+        }
+        List<UUID> advanceIds = rows.stream().map(CorporateCardAssignment::getTripCashAdvanceId)
+                .filter(Objects::nonNull).distinct().toList();
+        if (advanceIds.isEmpty()) {
+            return out;
+        }
+        Set<UUID> cardRequests = cashAdvanceRepository.findAllById(advanceIds).stream()
+                .filter(CorporateCardServiceImpl::isCardAdvance)
+                .map(CashAdvance::getAdvanceId)
+                .collect(Collectors.toSet());
+        if (cardRequests.isEmpty()) {
+            return out;
+        }
+        // Every card given for those requests (other cards too), so the recoveries are shared fairly.
+        Map<UUID, List<CorporateCardAssignment>> byRequest = assignmentRepository.findByTripCashAdvanceIdIn(cardRequests).stream()
+                .collect(Collectors.groupingBy(CorporateCardAssignment::getTripCashAdvanceId));
+        Map<UUID, List<CashAdvanceRepayment>> repayments = repaymentRepository.findByCashAdvance_AdvanceIdIn(cardRequests).stream()
+                .collect(Collectors.groupingBy(r -> r.getCashAdvance().getAdvanceId()));
+        Set<UUID> wanted = rows.stream().map(CorporateCardAssignment::getAssignmentId).collect(Collectors.toSet());
+
+        for (UUID requestId : cardRequests) {
+            List<CorporateCardAssignment> given = byRequest.getOrDefault(requestId, List.of());
+            Map<UUID, BigDecimal> overBy = new HashMap<>();
+            for (CorporateCardAssignment a : given) {
+                BigDecimal s = knownSpent.containsKey(a.getAssignmentId()) ? knownSpent.get(a.getAssignmentId()) : spentDuring(a);
+                overBy.put(a.getAssignmentId(), a.getSpendLimit() == null ? BigDecimal.ZERO
+                        : s.subtract(a.getSpendLimit()).max(BigDecimal.ZERO));
+            }
+            BigDecimal totalOver = overBy.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add);
+
+            BigDecimal salary = BigDecimal.ZERO;
+            BigDecimal waived = BigDecimal.ZERO;
+            BigDecimal repaid = BigDecimal.ZERO;
+            for (CashAdvanceRepayment r : repayments.getOrDefault(requestId, List.of())) {
+                BigDecimal amt = r.getAmount() == null ? BigDecimal.ZERO : r.getAmount();
+                if (CashAdvancePayrollPosting.PAYMENT_MODE.equalsIgnoreCase(r.getPaymentMethod())) {
+                    salary = salary.add(amt);
+                } else if (CashAdvanceUtilizationCalculator.BYPASS_METHOD.equalsIgnoreCase(r.getPaymentMethod())) {
+                    waived = waived.add(amt);
+                } else {
+                    repaid = repaid.add(amt);
+                }
+            }
+            BigDecimal withPayroll = salaryDeductionRequestRepository == null ? BigDecimal.ZERO
+                    : salaryDeductionRequestRepository.findByAdvance_AdvanceIdOrderByRequestedAtDesc(requestId).stream()
+                    .filter(SalaryDeductionRequest::isOpen)
+                    .map(q -> q.getRequestedAmount() == null ? BigDecimal.ZERO : q.getRequestedAmount())
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+            for (CorporateCardAssignment a : given) {
+                if (!wanted.contains(a.getAssignmentId())) {
+                    continue;
+                }
+                BigDecimal over = overBy.get(a.getAssignmentId());
+                // This issue's share of the request's recoveries; all of it when it is the only card over its limit.
+                BigDecimal share = totalOver.signum() == 0 ? (given.size() == 1 ? BigDecimal.ONE : BigDecimal.ZERO)
+                        : over.divide(totalOver, 10, RoundingMode.HALF_UP);
+                BigDecimal s = round2(salary.multiply(share));
+                BigDecimal w = round2(waived.multiply(share));
+                BigDecimal r = round2(repaid.multiply(share));
+                BigDecimal p = round2(withPayroll.multiply(share));
+                BigDecimal owed = over.subtract(s).subtract(w).subtract(r).max(BigDecimal.ZERO);
+                out.put(a.getAssignmentId(), new CorporateCardRecoveryResponse(round2(over), s, w, r, p, round2(owed)));
+            }
+        }
+        return out;
+    }
+
+    private static BigDecimal round2(BigDecimal v) {
+        return v.setScale(2, RoundingMode.HALF_UP);
     }
 
     @Override

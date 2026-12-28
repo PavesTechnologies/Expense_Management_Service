@@ -11,6 +11,8 @@ import com.expense_management_service.entity.Currency;
 import com.expense_management_service.entity.ExpenseLineItem;
 import com.expense_management_service.entity.Receipt;
 import com.expense_management_service.entity.ReceiptOcr;
+import com.expense_management_service.entity.TaxCode;
+import com.expense_management_service.enums.TaxType;
 import com.expense_management_service.enums.OcrStatus;
 import com.expense_management_service.repository.AuditLogRepository;
 import com.expense_management_service.repository.CurrencyRepository;
@@ -21,6 +23,7 @@ import com.expense_management_service.security.CurrentUser;
 import com.expense_management_service.security.CurrentUserService;
 import com.expense_management_service.security.RoleConstants;
 import com.expense_management_service.service.ExpenseLineItemService;
+import com.expense_management_service.service.TaxCalculationService;
 import com.expense_management_service.service.TaxSnapshotService;
 import com.expense_management_service.service.ReceiptConfirmationService;
 import lombok.RequiredArgsConstructor;
@@ -30,6 +33,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.Comparator;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -59,6 +64,10 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
     private final CurrentUserService currentUserService;
     private final TaxSnapshotService taxSnapshotService;
     private final AuditLogRepository auditLogRepository;
+    private final TaxCalculationService taxCalculationService;
+
+    /** OCR's tax and a code's inclusive tax on the same amount within this are the same rate (rounding on the bill). */
+    private static final BigDecimal RATE_MATCH_TOLERANCE = new BigDecimal("1.00");
 
     @Override
     public ReceiptConfirmResponse confirm(UUID receiptId, ReceiptConfirmRequest request) {
@@ -112,12 +121,16 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
         ExpenseLineItemRequest lineItemRequest = new ExpenseLineItemRequest(
                 request.categoryId(), expenseDate, merchantName, request.description(), amount, currencyId,
                 taxAmount, request.costCenterId(), request.projectId(), request.clientBillable(),
-                request.taxCodeId(), request.taxOverrideReason(), request.clientId(), request.allocationReason(),
+                scannedTaxCodeId(request.taxCodeId(), request.categoryId(), amount, taxAmount, expenseDate),
+                request.taxOverrideReason(), request.clientId(), request.allocationReason(),
                 request.employeePaymentMethod(), request.corporateCardId());
 
         ExpenseLineItemResponse created = expenseLineItemService.create(receipt.getReport().getReportId(), lineItemRequest);
         markCreatedByOcr(created.lineItemId(), latestOcr.isPresent());
         linkReceiptToLineItem(receipt, created.lineItemId());
+        // The line was policy-checked inside create(), before this receipt was linked: check it again so a
+        // receipt-required category is not left BLOCKED for a receipt it now has.
+        expenseLineItemService.refreshPolicy(created.lineItemId());
         attachOcrTax(created.lineItemId(), latestOcr);
         if (amountMismatch) {
             auditAmountMismatch(created.lineItemId(), amount, extractedAmount, request.description());
@@ -162,6 +175,41 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
                 .build());
     }
 
+    /**
+     * The tax code for a scanned bill when the employee did not pick one: taken from the bill, never assumed.
+     * No tax on the bill -> the zero-rated (EXEMPT) code, so the category's default rate is not applied.
+     * Tax on the bill -> the code whose rate gives that tax on this amount (the category's own code first);
+     * if none fits, null - the category code with the bill's tax kept as entered.
+     */
+    UUID scannedTaxCodeId(UUID requested, UUID categoryId, BigDecimal amount, BigDecimal billTax, LocalDate date) {
+        if (requested != null) {
+            return requested;
+        }
+        List<TaxCode> codes = taxCalculationService.applicableCodes(date);
+        if (billTax == null || billTax.signum() == 0) {
+            return codes.stream()
+                    .filter(code -> code.getTaxType() == TaxType.EXEMPT)
+                    .findFirst()
+                    .or(() -> codes.stream().filter(code -> code.getRatePercent() != null && code.getRatePercent().signum() == 0).findFirst())
+                    .map(TaxCode::getTaxCodeId)
+                    .orElse(null);
+        }
+        UUID categoryCodeId = categoryId == null ? null
+                : taxCalculationService.resolveTaxCode(categoryId, null, date).map(TaxCode::getTaxCodeId).orElse(null);
+        return codes.stream()
+                .filter(code -> code.getRatePercent() != null && code.getRatePercent().signum() > 0)
+                .filter(code -> inclusiveTax(amount, code.getRatePercent()).subtract(billTax).abs().compareTo(RATE_MATCH_TOLERANCE) <= 0)
+                .min(Comparator.<TaxCode>comparingInt(code -> code.getTaxCodeId().equals(categoryCodeId) ? 0 : 1)
+                        .thenComparing(code -> inclusiveTax(amount, code.getRatePercent()).subtract(billTax).abs()))
+                .map(TaxCode::getTaxCodeId)
+                .orElse(null);
+    }
+
+    private static BigDecimal inclusiveTax(BigDecimal amount, BigDecimal ratePercent) {
+        BigDecimal hundred = BigDecimal.valueOf(100);
+        return amount.multiply(ratePercent).divide(hundred.add(ratePercent), 2, RoundingMode.HALF_UP);
+    }
+
     private static boolean hasText(String value) {
         return value != null && !value.isBlank();
     }
@@ -181,6 +229,7 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
 
         linkReceiptToLineItem(receipt, existing.getLineItemId());
         attachOcrTax(existing.getLineItemId(), latestOcr);
+        expenseLineItemService.refreshPolicy(existing.getLineItemId());
         if (amountMismatch) {
             auditAmountMismatch(existing.getLineItemId(), enteredAmount, extractedAmount, existing.getDescription());
         }
@@ -211,14 +260,12 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
             }
         }
         receipt.setLineItem(lineItem);
-        // Keep the line's in-memory receipts in step, so the policy re-check right after sees this receipt.
+        // Keep the line's in-memory receipts in step, so the policy re-check the caller runs next sees this receipt.
         // Only add: the collection has orphanRemoval, so removing an entry would delete that receipt.
         if (lineItem.getReceipts() != null && lineItem.getReceipts().stream()
                 .noneMatch(r -> r.getReceiptId() != null && r.getReceiptId().equals(receipt.getReceiptId()))) {
             lineItem.getReceipts().add(receipt);
         }
-        // The line was policy-checked before this receipt was linked; re-check so "receipt missing" clears.
-        expenseLineItemService.refreshPolicy(lineItemId);
     }
 
     /**

@@ -35,7 +35,9 @@ public record CorporateCardAssignmentResponse(
         /** Most that may be charged during this period (base currency); null when no limit was set. */
         java.math.BigDecimal spendLimit,
         /** Charged on the card during this period (base currency); null when not computed. */
-        java.math.BigDecimal spent
+        java.math.BigDecimal spent,
+        /** Spend above the limit and how it was recovered (salary deduction, waiver); null when not linked to a card request. */
+        CorporateCardRecoveryResponse recovery
 ) {
     /** The form without spend figures. */
     public CorporateCardAssignmentResponse(UUID assignmentId, UUID cardId, String cardLabel, String employeeId,
@@ -46,6 +48,6 @@ public record CorporateCardAssignmentResponse(
                                            boolean overdue, List<CorporateCardUsageResponse> usage) {
         this(assignmentId, cardId, cardLabel, employeeId, employeeName, assignedFrom, assignedTo, current, assignedBy,
                 assignedAt, notes, unassignedBy, unassignedAt, unassignReason, trip, expectedReturnDate, overdue,
-                usage, null, null);
+                usage, null, null, null);
     }
 }

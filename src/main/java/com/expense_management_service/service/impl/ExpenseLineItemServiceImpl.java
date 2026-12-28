@@ -507,10 +507,10 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
      */
     @Override
     public void refreshPolicy(UUID lineItemId) {
-        expenseLineItemRepository.findById(lineItemId).ifPresent(lineItem -> {
-            refreshPolicyViolations(lineItem);
-            expenseLineItemRepository.save(lineItem);
-        });
+        ExpenseLineItem lineItem = expenseLineItemRepository.findById(lineItemId)
+                .orElseThrow(() -> new ResourceNotFoundException("ExpenseLineItem not found with id: " + lineItemId));
+        refreshPolicyViolations(lineItem);
+        expenseLineItemRepository.save(lineItem);
     }
 
     private void refreshPolicyViolations(ExpenseLineItem lineItem) {

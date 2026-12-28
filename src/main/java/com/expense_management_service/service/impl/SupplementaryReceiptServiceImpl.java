@@ -91,6 +91,7 @@ public class SupplementaryReceiptServiceImpl implements SupplementaryReceiptServ
         if (receiptRepository.existsByFileHashAndSupplementaryClaimItemIsNotNull(hash)) {
             throw new BusinessRuleViolationException("This receipt file is already attached to a supplementary claim.");
         }
+        refuseReceiptAlreadyOnAReport(hash);
 
         String originalName = baseName(file.getOriginalFilename());
         String storedName = UUID.randomUUID() + "-" + originalName.replaceAll("[^A-Za-z0-9._-]", "_");
@@ -129,6 +130,7 @@ public class SupplementaryReceiptServiceImpl implements SupplementaryReceiptServ
         if (receiptRepository.existsByFileHashAndSupplementaryClaimItemIsNotNull(hash)) {
             throw new BusinessRuleViolationException("This receipt file is already attached to a supplementary claim.");
         }
+        refuseReceiptAlreadyOnAReport(hash);
         String originalName = baseName(file.getOriginalFilename());
         String storedName = UUID.randomUUID() + "-" + originalName.replaceAll("[^A-Za-z0-9._-]", "_");
         String objectKey = "receipts/" + claim.getEmployeeId() + "/" + claim.getOriginal().getReportId()
@@ -328,5 +330,21 @@ public class SupplementaryReceiptServiceImpl implements SupplementaryReceiptServ
     private static SupplementaryReceiptResponse toResponse(Receipt r) {
         return new SupplementaryReceiptResponse(r.getReceiptId(), r.getOriginalFileName(), r.getAttachmentKind(),
                 r.getFileSize(), r.getUploadedAt());
+    }
+
+    /**
+     * A supplementary claim is only for bills missing from the report: the same receipt file already attached to an
+     * expense on any report is refused, so one bill can't be claimed on the report and again on a claim.
+     */
+    private void refuseReceiptAlreadyOnAReport(String hash) {
+        receiptRepository.findByFileHash(hash).stream()
+                .filter(r -> r.getLineItem() != null)
+                .findFirst()
+                .ifPresent(r -> {
+                    String report = r.getReport() != null && r.getReport().getReportNumber() != null
+                            ? " on report " + r.getReport().getReportNumber() : " on a report";
+                    throw new BusinessRuleViolationException("This receipt file is already attached to an expense" + report
+                            + ". A supplementary claim is only for bills missing from the report.");
+                });
     }
 }

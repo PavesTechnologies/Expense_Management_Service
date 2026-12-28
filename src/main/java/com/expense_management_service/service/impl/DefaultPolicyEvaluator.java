@@ -8,10 +8,8 @@ import com.expense_management_service.entity.PolicyRule;
 import com.expense_management_service.entity.PolicyRuleLimit;
 import com.expense_management_service.entity.PolicySeverityThreshold;
 import com.expense_management_service.entity.PolicyViolation;
-import com.expense_management_service.enums.PolicyEnforcementType;
 import com.expense_management_service.enums.PolicyOverageTier;
 import com.expense_management_service.enums.PolicyRuleType;
-import com.expense_management_service.enums.PolicySeverity;
 import com.expense_management_service.enums.ReportStatus;
 import com.expense_management_service.repository.ExpenseLineItemRepository;
 import com.expense_management_service.repository.PolicyRuleLimitRepository;
@@ -20,7 +18,6 @@ import com.expense_management_service.repository.PolicySeverityThresholdReposito
 import com.expense_management_service.service.PolicyAssignmentResolver;
 import com.expense_management_service.service.PolicyEvaluator;
 import com.expense_management_service.service.PolicyVersionService;
-import com.expense_management_service.service.ReceiptDuplicateService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
@@ -67,40 +64,16 @@ public class DefaultPolicyEvaluator implements PolicyEvaluator {
     private final PolicyRuleLimitRepository policyRuleLimitRepository;
     private final PolicySeverityThresholdRepository policySeverityThresholdRepository;
     private final PolicyVersionService policyVersionService;
-    private final ReceiptDuplicateService receiptDuplicateService;
-
-    @Override
-    public List<PolicyViolation> evaluate(ExpenseLineItem lineItem) {
-        List<PolicyViolation> violations = evaluateConfiguredRules(lineItem);
-        duplicateReceiptWarning(lineItem).ifPresent(violations::add);
-        return violations;
-    }
 
     /**
-     * Built-in, always on (no admin rule needed): a receipt on this line matches a claimed
-     * receipt by merchant + amount + currency + date. Stored as a rule-less DUPLICATE_EXPENSE
-     * violation so the existing explain-before-submit gate and approver display apply. Stronger
-     * matches (same file/invoice) aren't explainable — the submission gateway blocks those.
+     * The same-employee "possible duplicate" warnings (the built-in receipt match and the
+     * DUPLICATE_EXPENSE rule) were removed: they fired on legitimate separate expenses and
+     * blocked submission until explained. Real duplicates are still stopped outright by the
+     * submission gateway - the same receipt file/invoice, or the same expense on another report.
      */
-    private Optional<PolicyViolation> duplicateReceiptWarning(ExpenseLineItem lineItem) {
-        if (lineItem.getLineItemId() == null) {
-            return Optional.empty();
-        }
-        try {
-            return receiptDuplicateService.findWarningMatchesForLineItem(lineItem.getLineItemId()).stream()
-                    .findFirst()
-                    .map(match -> PolicyViolation.builder()
-                            .lineItem(lineItem)
-                            .ruleType(PolicyRuleType.DUPLICATE_EXPENSE)
-                            .severity(PolicySeverity.WARN)
-                            .enforcementType(PolicyEnforcementType.WARN)
-                            .message("Possible duplicate receipt: " + match.message())
-                            .detectedAt(LocalDateTime.now())
-                            .build());
-        } catch (Exception ex) {
-            log.warn("Duplicate-receipt check failed for line item {} - skipping it", lineItem.getLineItemId(), ex);
-            return Optional.empty();
-        }
+    @Override
+    public List<PolicyViolation> evaluate(ExpenseLineItem lineItem) {
+        return evaluateConfiguredRules(lineItem);
     }
 
     private List<PolicyViolation> evaluateConfiguredRules(ExpenseLineItem lineItem) {
@@ -171,7 +144,7 @@ public class DefaultPolicyEvaluator implements PolicyEvaluator {
             case RECEIPT_REQUIRED -> checkReceiptRequired(lineItem);
             case BACKDATED_DAYS -> checkBackdatedDays(lineItem, rule);
             case MISSING_DESCRIPTION -> checkMissingDescription(lineItem);
-            case DUPLICATE_EXPENSE -> checkDuplicateExpense(lineItem);
+            case DUPLICATE_EXPENSE -> null; // retired - see evaluate(); an existing rule of this type is ignored
             case CROSS_EMPLOYEE_DUPLICATE_EXPENSE -> checkCrossEmployeeDuplicate(lineItem);
             case AMOUNT_LIMIT -> null; // unreachable - handled above, kept only so the switch stays exhaustive
         };
@@ -330,43 +303,6 @@ public class DefaultPolicyEvaluator implements PolicyEvaluator {
             return null;
         }
         return "No description added - say briefly what this expense was for";
-    }
-
-    private String checkDuplicateExpense(ExpenseLineItem lineItem) {
-        if (lineItem.getReport() == null || lineItem.getCategory() == null
-                || lineItem.getExpenseDate() == null || lineItem.getAmount() == null
-                || lineItem.getCurrency() == null) {
-            return null;
-        }
-        String employeeId = lineItem.getReport().getEmployeeId();
-        UUID currencyId = lineItem.getCurrency().getCurrencyId();
-
-        boolean categoryMatch = expenseLineItemRepository
-                .findByReport_EmployeeIdAndCategory_CategoryIdAndExpenseDateAndAmountAndCurrency_CurrencyId(
-                        employeeId, lineItem.getCategory().getCategoryId(),
-                        lineItem.getExpenseDate(), lineItem.getAmount(), currencyId)
-                .stream()
-                .anyMatch(other -> !other.getLineItemId().equals(lineItem.getLineItemId()));
-        if (categoryMatch) {
-            return "Possible duplicate - you already claimed an expense in this category on the same date for the same amount";
-        }
-
-        // Additional signal, same employee: a repeat with the same vendor/date/amount/currency but a
-        // DIFFERENT category is still almost certainly the same expense, just miscategorized - the
-        // category-based check above would miss it entirely.
-        String merchantName = lineItem.getMerchantName();
-        if (merchantName != null && !merchantName.isBlank()) {
-            boolean vendorMatch = expenseLineItemRepository
-                    .findByReport_EmployeeIdAndMerchantNameIgnoreCaseAndExpenseDateAndAmountAndCurrency_CurrencyId(
-                            employeeId, merchantName, lineItem.getExpenseDate(), lineItem.getAmount(), currencyId)
-                    .stream()
-                    .anyMatch(other -> !other.getLineItemId().equals(lineItem.getLineItemId()));
-            if (vendorMatch) {
-                return "Possible duplicate - you already claimed an expense from this vendor on the same date for the same amount";
-            }
-        }
-
-        return null;
     }
 
     /**

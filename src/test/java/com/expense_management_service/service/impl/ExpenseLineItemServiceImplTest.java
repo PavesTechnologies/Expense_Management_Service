@@ -1038,6 +1038,25 @@ class ExpenseLineItemServiceImplTest {
         verify(policyViolationRepository).deleteAll(List.of(staleBlocking));
     }
 
+    @Test
+    void refreshPolicy_clearsAStaleMissingReceiptBlock_onceTheReceiptIsOnTheLine() {
+        UUID lineItemId = UUID.randomUUID();
+        ExpenseLineItem line = ExpenseLineItem.builder().lineItemId(lineItemId).report(draftReport)
+                .category(activeCategory("MEALS")).amount(new BigDecimal("350")).currency(currency).lineStatus("BLOCKED").build();
+        PolicyViolation staleMissingReceipt = PolicyViolation.builder().violationId(UUID.randomUUID())
+                .ruleType(com.expense_management_service.enums.PolicyRuleType.RECEIPT_REQUIRED)
+                .enforcementType(PolicyEnforcementType.BLOCK).message("Category Meals requires a receipt, but none is attached").build();
+        when(expenseLineItemRepository.findById(lineItemId)).thenReturn(Optional.of(line));
+        when(policyViolationRepository.findByLineItem_LineItemId(lineItemId)).thenReturn(List.of(staleMissingReceipt));
+        when(policyEvaluator.evaluate(line)).thenReturn(List.of()); // the receipt is linked now
+
+        expenseLineItemService.refreshPolicy(lineItemId);
+
+        assertThat(line.getLineStatus()).isEqualTo("ACTIVE");
+        verify(policyViolationRepository).deleteAll(List.of(staleMissingReceipt));
+        verify(expenseLineItemRepository).save(line);
+    }
+
     // ---- EP02-S4: VAT/GST ----
 
     @Test

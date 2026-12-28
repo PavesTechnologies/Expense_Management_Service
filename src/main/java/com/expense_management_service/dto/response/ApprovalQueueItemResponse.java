@@ -21,6 +21,17 @@ public record ApprovalQueueItemResponse(
         boolean eligibleForBulkApprove,
         UUID cashAdvanceId,
         /** The report's own title, shown on My Approvals instead of a list of merchants. */
-        String title
+        String title,
+        /** The linked advance's request type (e.g. CORPORATE_CARD for a company card trip), or null. */
+        String cashAdvanceType
 ) {
+    /** Shape before the linked advance's type was exposed. */
+    public ApprovalQueueItemResponse(UUID reportId, String reportNumber, String employeeId, BigDecimal totalAmount,
+                                     String currencyCode, String costCenterName, String reportStatus,
+                                     LocalDateTime submittedAt, Integer levelOrder,
+                                     List<PendingLineItemResponse> pendingLineItems, List<PendingSplitResponse> pendingSplits,
+                                     boolean eligibleForBulkApprove, UUID cashAdvanceId, String title) {
+        this(reportId, reportNumber, employeeId, totalAmount, currencyCode, costCenterName, reportStatus, submittedAt,
+                levelOrder, pendingLineItems, pendingSplits, eligibleForBulkApprove, cashAdvanceId, title, null);
+    }
 }

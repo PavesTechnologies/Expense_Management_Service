@@ -864,7 +864,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
                 report.getSubmittedAt(),
                 instance.getLevelOrder(), pendingLineItems, pendingSplits, eligibleForBulkApprove,
                 report.getCashAdvance() != null ? report.getCashAdvance().getAdvanceId() : null,
-                report.getTitle());
+                report.getTitle(),
+                report.getCashAdvance() != null ? report.getCashAdvance().getRequestType() : null);
     }
 
     // ---------------------------------------------------------------------

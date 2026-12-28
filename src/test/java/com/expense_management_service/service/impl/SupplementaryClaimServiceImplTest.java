@@ -9,6 +9,8 @@ import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CashAdvanceCarryForward;
 import com.expense_management_service.entity.Currency;
 import com.expense_management_service.entity.EmployeeCache;
+import com.expense_management_service.entity.ExpenseCategory;
+import com.expense_management_service.entity.ExpenseLineItem;
 import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.entity.SalaryDeductionRequest;
 import com.expense_management_service.entity.SupplementaryClaimHistory;
@@ -882,5 +884,95 @@ class SupplementaryClaimServiceImplTest {
         when(claimRepository.findById(claim.getClaimId())).thenReturn(Optional.of(claim));
 
         assertEquals("SUP-TEST", service.getForPayment(claim.getClaimId()).claimNumber());
+    }
+
+    // ---------------------------------------------------------------- duplicate bills
+
+    private ExpenseLineItem reportLine(ExpenseReport report, UUID categoryId, String merchant, LocalDate date, String amount) {
+        ExpenseLineItem line = new ExpenseLineItem();
+        line.setReport(report);
+        ExpenseCategory category = new ExpenseCategory();
+        category.setCategoryId(categoryId);
+        line.setCategory(category);
+        line.setMerchantName(merchant);
+        line.setExpenseDate(date);
+        line.setAmount(new BigDecimal(amount));
+        line.setCurrency(report.getCurrency());
+        return line;
+    }
+
+    private SupplementaryClaimItemRequest bill(UUID categoryId, String merchant, LocalDate date, String amount) {
+        return new SupplementaryClaimItemRequest(date, categoryId, merchant, "Lunch", new BigDecimal(amount), null, null);
+    }
+
+    private SupplementaryExpenseClaim draftWithoutItems(ExpenseReport report) {
+        SupplementaryExpenseClaim claim = claim(SupplementaryExpenseClaim.DRAFT, report);
+        claim.getItems().clear();
+        when(claimRepository.findById(claim.getClaimId())).thenReturn(Optional.of(claim));
+        when(claimRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+        when(categoryRepository.existsById(any())).thenReturn(true);
+        return claim;
+    }
+
+    @Test
+    void addItem_refusesABillAlreadyOnTheReport() {
+        ExpenseReport report = settledReport(ReportStatus.REIMBURSED, new BigDecimal("357"));
+        UUID meals = UUID.randomUUID();
+        LocalDate day = LocalDate.now().minusDays(25);
+        report.setExpenseLineItems(new ArrayList<>(List.of(reportLine(report, meals, "THE FOOD COURT", day, "357.0000"))));
+        actAs(EMPLOYEE);
+        SupplementaryExpenseClaim claim = draftWithoutItems(report);
+
+        BusinessRuleViolationException ex = assertThrows(BusinessRuleViolationException.class,
+                () -> service.addItem(claim.getClaimId(), bill(meals, "The Food-Court", day, "357")));
+
+        assertTrue(ex.getMessage().contains("already on report RPT-1"), ex.getMessage());
+        assertTrue(claim.getItems().isEmpty());
+    }
+
+    @Test
+    void addItem_refusesABillAlreadyOnAnotherLiveClaimOfTheReport() {
+        ExpenseReport report = settledReport(ReportStatus.REIMBURSED, new BigDecimal("100"));
+        actAs(EMPLOYEE);
+        SupplementaryExpenseClaim claim = draftWithoutItems(report);
+        SupplementaryExpenseClaim earlier = claim(SupplementaryExpenseClaim.SETTLED, report);
+        earlier.setClaimNumber("SUP-EARLIER");
+        SupplementaryClaimItem paid = earlier.getItems().get(0);
+        when(claimRepository.findByOriginal_ReportIdAndStatusIn(eq(report.getReportId()), anyCollection())).thenReturn(List.of(earlier));
+
+        BusinessRuleViolationException ex = assertThrows(BusinessRuleViolationException.class,
+                () -> service.addItem(claim.getClaimId(), bill(paid.getCategoryId(), null, paid.getExpenseDate(), "50")));
+
+        assertTrue(ex.getMessage().contains("SUP-EARLIER"), ex.getMessage());
+    }
+
+    @Test
+    void addItem_allowsADifferentBillOnTheSameDay() {
+        ExpenseReport report = settledReport(ReportStatus.REIMBURSED, new BigDecimal("357"));
+        UUID meals = UUID.randomUUID();
+        LocalDate day = LocalDate.now().minusDays(25);
+        report.setExpenseLineItems(new ArrayList<>(List.of(reportLine(report, meals, "THE FOOD COURT", day, "357"))));
+        actAs(EMPLOYEE);
+        SupplementaryExpenseClaim claim = draftWithoutItems(report);
+
+        service.addItem(claim.getClaimId(), bill(meals, "Paradise Biryani", day, "357"));
+        service.addItem(claim.getClaimId(), bill(meals, "THE FOOD COURT", day, "120"));
+
+        assertEquals(2, claim.getItems().size());
+    }
+
+    @Test
+    void resubmit_refusesAClaimHoldingABillAlreadyOnTheReport() {
+        ExpenseReport report = settledReport(ReportStatus.REIMBURSED, new BigDecimal("100"));
+        SupplementaryExpenseClaim claim = claim(SupplementaryExpenseClaim.CLARIFICATION_REQUIRED, report);
+        SupplementaryClaimItem saved = claim.getItems().get(0); // saved before the duplicate rule existed
+        report.setExpenseLineItems(new ArrayList<>(List.of(
+                reportLine(report, saved.getCategoryId(), "Shop", saved.getExpenseDate(), "50"))));
+        actAs(EMPLOYEE);
+        when(claimRepository.findByIdForUpdate(claim.getClaimId())).thenReturn(Optional.of(claim));
+        when(receiptRepository.findBySupplementaryClaimItem_ClaimItemId(any())).thenReturn(List.of(new com.expense_management_service.entity.Receipt()));
+
+        assertThrows(BusinessRuleViolationException.class, () -> service.resubmit(claim.getClaimId()));
+        assertEquals(SupplementaryExpenseClaim.CLARIFICATION_REQUIRED, claim.getStatus());
     }
 }

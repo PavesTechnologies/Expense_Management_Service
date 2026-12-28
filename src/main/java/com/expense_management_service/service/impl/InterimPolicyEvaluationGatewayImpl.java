@@ -195,6 +195,8 @@ public class InterimPolicyEvaluationGatewayImpl implements PolicyEvaluationGatew
 
                 policyViolationRepository.deleteAll(existing);
                 all.addAll(policyViolationRepository.saveAll(recomputed));
+                // Keep the line's status in step with what was just recomputed, so a stale BLOCKED cannot outlive its violation.
+                lineItem.setLineStatus(PolicyViolation.blocksLineItem(recomputed) ? "BLOCKED" : "ACTIVE");
             }
             return all;
         } catch (Exception ex) {

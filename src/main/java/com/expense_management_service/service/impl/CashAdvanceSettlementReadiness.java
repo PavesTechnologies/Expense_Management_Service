@@ -60,9 +60,15 @@ public class CashAdvanceSettlementReadiness {
     /**
      * Settling closes the advance once its balance reaches zero, so it needs at least one expense against it: an approved
      * one already set against the advance, or one on a linked report still in approval.
+     * <p>
+     * A company card trip pays no cash, so its approved spend is never set against the advance as an adjustment: the
+     * spend on the card (from its linked reports) is what the balance is reconciled against, and counts here.
      */
     public void assertHasLinkedExpense(CashAdvanceUtilizationResponse u, String action) {
         if (nz(u.approvedUtilization()).signum() > 0 || nz(u.inApprovalAmount()).signum() > 0) {
+            return;
+        }
+        if (u.card() != null && nz(u.card().spentAmount()).signum() > 0) {
             return;
         }
         throw new BusinessRuleViolationException("Link at least one expense to this advance before " + action + ". "

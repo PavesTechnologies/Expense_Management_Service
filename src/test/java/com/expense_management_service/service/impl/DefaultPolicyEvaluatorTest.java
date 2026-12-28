@@ -49,8 +49,6 @@ import static org.mockito.Mockito.when;
 class DefaultPolicyEvaluatorTest {
 
     @Mock
-    private com.expense_management_service.service.ReceiptDuplicateService receiptDuplicateService;
-    @Mock
     private PolicyRuleRepository policyRuleRepository;
     @Mock
     private ExpenseLineItemRepository expenseLineItemRepository;
@@ -74,7 +72,7 @@ class DefaultPolicyEvaluatorTest {
     @BeforeEach
     void setUp() {
         evaluator = new DefaultPolicyEvaluator(policyRuleRepository, expenseLineItemRepository, policyAssignmentResolver,
-                policyRuleLimitRepository, policySeverityThresholdRepository, policyVersionService, receiptDuplicateService);
+                policyRuleLimitRepository, policySeverityThresholdRepository, policyVersionService);
         categoryId = UUID.randomUUID();
         category = ExpenseCategory.builder().categoryId(categoryId).categoryName("Travel").status("ACTIVE").build();
         report = ExpenseReport.builder().reportId(UUID.randomUUID()).employeeId("5100014").build();
@@ -376,75 +374,10 @@ class DefaultPolicyEvaluatorTest {
     }
 
     @Test
-    void duplicateExpense_fires_whenAnotherMatchingLineItemExists() {
-        stubRules(rule(PolicyRuleType.DUPLICATE_EXPENSE, null));
-        ExpenseLineItem item = lineItem().expenseDate(LocalDate.now()).amount(new BigDecimal("100")).build();
-        ExpenseLineItem other = ExpenseLineItem.builder().lineItemId(UUID.randomUUID()).build();
-        when(expenseLineItemRepository.findByReport_EmployeeIdAndCategory_CategoryIdAndExpenseDateAndAmountAndCurrency_CurrencyId(
-                report.getEmployeeId(), categoryId, item.getExpenseDate(), item.getAmount(), currency.getCurrencyId()))
-                .thenReturn(List.of(other));
-
-        List<PolicyViolation> violations = evaluator.evaluate(item);
-
-        assertThat(violations).hasSize(1);
-        assertThat(violations.get(0).getRuleType()).isEqualTo(PolicyRuleType.DUPLICATE_EXPENSE);
-    }
-
-    @Test
-    void duplicateExpense_excludesSelf() {
-        stubRules(rule(PolicyRuleType.DUPLICATE_EXPENSE, null));
-        ExpenseLineItem item = lineItem().expenseDate(LocalDate.now()).amount(new BigDecimal("100")).build();
-        when(expenseLineItemRepository.findByReport_EmployeeIdAndCategory_CategoryIdAndExpenseDateAndAmountAndCurrency_CurrencyId(
-                report.getEmployeeId(), categoryId, item.getExpenseDate(), item.getAmount(), currency.getCurrencyId()))
-                .thenReturn(List.of(item));
-
-        assertThat(evaluator.evaluate(item)).isEmpty();
-    }
-
-    @Test
-    void duplicateExpense_doesNotFire_whenOnlyCurrencyDiffers() {
-        // Correctness fix: a $100 USD and a $100 INR expense on the same day/category must not
-        // be treated as duplicates of each other - the old query never checked currency at all.
-        stubRules(rule(PolicyRuleType.DUPLICATE_EXPENSE, null));
-        ExpenseLineItem item = lineItem().expenseDate(LocalDate.now()).amount(new BigDecimal("100")).build();
-        when(expenseLineItemRepository.findByReport_EmployeeIdAndCategory_CategoryIdAndExpenseDateAndAmountAndCurrency_CurrencyId(
-                report.getEmployeeId(), categoryId, item.getExpenseDate(), item.getAmount(), currency.getCurrencyId()))
-                .thenReturn(List.of());
-        // No stub for the merchant-based path is needed - item has no merchantName set.
-
-        assertThat(evaluator.evaluate(item)).isEmpty();
-    }
-
-    @Test
-    void duplicateExpense_fires_onVendorMatch_evenWhenCategoryDiffers() {
+    void duplicateExpense_ruleIsRetired_andNeverFires() {
         stubRules(rule(PolicyRuleType.DUPLICATE_EXPENSE, null));
         ExpenseLineItem item = lineItem().merchantName("Cafe Coffee Day").expenseDate(LocalDate.now())
                 .amount(new BigDecimal("100")).build();
-        ExpenseLineItem other = ExpenseLineItem.builder().lineItemId(UUID.randomUUID()).build();
-        when(expenseLineItemRepository.findByReport_EmployeeIdAndCategory_CategoryIdAndExpenseDateAndAmountAndCurrency_CurrencyId(
-                report.getEmployeeId(), categoryId, item.getExpenseDate(), item.getAmount(), currency.getCurrencyId()))
-                .thenReturn(List.of());
-        when(expenseLineItemRepository.findByReport_EmployeeIdAndMerchantNameIgnoreCaseAndExpenseDateAndAmountAndCurrency_CurrencyId(
-                report.getEmployeeId(), "Cafe Coffee Day", item.getExpenseDate(), item.getAmount(), currency.getCurrencyId()))
-                .thenReturn(List.of(other));
-
-        List<PolicyViolation> violations = evaluator.evaluate(item);
-
-        assertThat(violations).hasSize(1);
-        assertThat(violations.get(0).getRuleType()).isEqualTo(PolicyRuleType.DUPLICATE_EXPENSE);
-    }
-
-    @Test
-    void duplicateExpense_vendorMatch_excludesSelf() {
-        stubRules(rule(PolicyRuleType.DUPLICATE_EXPENSE, null));
-        ExpenseLineItem item = lineItem().merchantName("Cafe Coffee Day").expenseDate(LocalDate.now())
-                .amount(new BigDecimal("100")).build();
-        when(expenseLineItemRepository.findByReport_EmployeeIdAndCategory_CategoryIdAndExpenseDateAndAmountAndCurrency_CurrencyId(
-                report.getEmployeeId(), categoryId, item.getExpenseDate(), item.getAmount(), currency.getCurrencyId()))
-                .thenReturn(List.of());
-        when(expenseLineItemRepository.findByReport_EmployeeIdAndMerchantNameIgnoreCaseAndExpenseDateAndAmountAndCurrency_CurrencyId(
-                report.getEmployeeId(), "Cafe Coffee Day", item.getExpenseDate(), item.getAmount(), currency.getCurrencyId()))
-                .thenReturn(List.of(item));
 
         assertThat(evaluator.evaluate(item)).isEmpty();
     }

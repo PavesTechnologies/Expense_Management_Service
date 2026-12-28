@@ -16,6 +16,7 @@ import com.expense_management_service.repository.SupplementaryPaymentRepository;
 import com.expense_management_service.repository.CashAdvanceAdjustmentRepository;
 import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.entity.EmployeeCache;
+import com.expense_management_service.entity.ExpenseLineItem;
 import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.entity.SalaryDeductionRequest;
 import com.expense_management_service.entity.SupplementaryClaimHistory;
@@ -551,6 +552,89 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
         item.setNotes(trimmedOrNull(request.notes()));
         itemDetails.applyTax(item, request);
         itemDetails.applyClient(item, request, report.getProjectId());
+        assertNotDuplicate(claim, report, item);
+    }
+
+    // ---------------------------------------------------------------- duplicates
+
+    /** Claims whose expenses still claim money: a cancelled or rejected claim's bills may be claimed again. */
+    private static final Set<String> LIVE_CLAIM_STATUSES = Set.of(
+            SupplementaryExpenseClaim.DRAFT, SupplementaryExpenseClaim.PENDING_MANAGER, SupplementaryExpenseClaim.PENDING_FINANCE,
+            SupplementaryExpenseClaim.CLARIFICATION_REQUIRED, SupplementaryExpenseClaim.APPROVED,
+            SupplementaryExpenseClaim.PAYMENT_PENDING, SupplementaryExpenseClaim.SETTLED);
+
+    /**
+     * A supplementary claim is only for bills missing from the report, so {@code item} is refused when the same bill is
+     * already claimed: on the report itself, on another live claim of the report, or twice on this claim. The same bill
+     * means the same date, category and amount (in the same currency) and the same merchant, or no merchant on one side.
+     */
+    private void assertNotDuplicate(SupplementaryExpenseClaim claim, ExpenseReport report, SupplementaryClaimItem item) {
+        for (ExpenseLineItem line : report.getExpenseLineItems() == null ? List.<ExpenseLineItem>of() : report.getExpenseLineItems()) {
+            String lineCurrency = line.getCurrency() != null ? line.getCurrency().getCurrencyCode() : null;
+            if (sameBill(item, line.getExpenseDate(), line.getCategory() != null ? line.getCategory().getCategoryId() : null,
+                    line.getAmount(), lineCurrency, line.getMerchantName())) {
+                throw new BusinessRuleViolationException("This expense is already on report " + report.getReportNumber() + " ("
+                        + describe(line.getMerchantName(), line.getExpenseDate(), lineCurrency, line.getAmount())
+                        + "). A supplementary claim is only for bills missing from the report.");
+            }
+        }
+        Map<UUID, SupplementaryExpenseClaim> claims = new java.util.LinkedHashMap<>();
+        claims.put(claim.getClaimId(), claim);
+        if (report.getReportId() != null) {
+            claimRepository.findByOriginal_ReportIdAndStatusIn(report.getReportId(), LIVE_CLAIM_STATUSES)
+                    .forEach(c -> claims.putIfAbsent(c.getClaimId(), c));
+        }
+        for (SupplementaryExpenseClaim other : claims.values()) {
+            for (SupplementaryClaimItem otherItem : other.getItems()) {
+                if (otherItem == item || (item.getClaimItemId() != null && item.getClaimItemId().equals(otherItem.getClaimItemId()))) {
+                    continue;
+                }
+                if (sameBill(item, otherItem.getExpenseDate(), otherItem.getCategoryId(), otherItem.getAmount(),
+                        otherItem.getCurrencyCode(), otherItem.getMerchantName())) {
+                    String where = other == claim || Objects.equals(other.getClaimId(), claim.getClaimId())
+                            ? "on this claim" : "on supplementary claim " + other.getClaimNumber();
+                    throw new BusinessRuleViolationException("This expense is already " + where + " ("
+                            + describe(otherItem.getMerchantName(), otherItem.getExpenseDate(), otherItem.getCurrencyCode(),
+                            otherItem.getAmount()) + "). The same bill can't be claimed twice.");
+                }
+            }
+        }
+    }
+
+    /** Every expense on the claim, checked again before it goes for approval (covers expenses saved before this rule). */
+    private void assertNoDuplicateItems(SupplementaryExpenseClaim claim) {
+        for (SupplementaryClaimItem item : claim.getItems()) {
+            assertNotDuplicate(claim, claim.getOriginal(), item);
+        }
+    }
+
+    private static boolean sameBill(SupplementaryClaimItem item, LocalDate date, UUID categoryId, BigDecimal amount,
+                                    String currency, String merchant) {
+        if (item.getExpenseDate() == null || !item.getExpenseDate().equals(date)) {
+            return false;
+        }
+        if (item.getCategoryId() == null || !item.getCategoryId().equals(categoryId)) {
+            return false;
+        }
+        if (item.getAmount() == null || amount == null || item.getAmount().compareTo(amount) != 0) {
+            return false;
+        }
+        if (currency != null && item.getCurrencyCode() != null && !currency.equalsIgnoreCase(item.getCurrencyCode())) {
+            return false;
+        }
+        String a = merchantKey(item.getMerchantName());
+        String b = merchantKey(merchant);
+        return a.isEmpty() || b.isEmpty() || a.equals(b);
+    }
+
+    /** "The Food Court" and "THE FOOD-COURT" are the same merchant. */
+    private static String merchantKey(String merchant) {
+        return merchant == null ? "" : merchant.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+    }
+
+    private static String describe(String merchant, LocalDate date, String currency, BigDecimal amount) {
+        return (merchant != null && !merchant.isBlank() ? merchant.trim() + ", " : "") + date + ", "
+                + (currency != null ? currency + " " : "") + (amount != null ? amount.setScale(2, RoundingMode.HALF_UP).toPlainString() : "");
     }
 
     /**
@@ -644,6 +728,7 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
             throw new BusinessRuleViolationException(eligibility.reason());
         }
         requireReceiptOnEveryItem(claim);
+        assertNoDuplicateItems(claim);
         return moveToManager(claim, "SUBMITTED", null);
     }
 
@@ -651,6 +736,7 @@ public class SupplementaryClaimServiceImpl implements SupplementaryClaimService 
     public SupplementaryClaimResponse resubmit(UUID claimId) {
         SupplementaryExpenseClaim claim = findClaimForSubmission(claimId, SupplementaryExpenseClaim.CLARIFICATION_REQUIRED);
         requireReceiptOnEveryItem(claim);
+        assertNoDuplicateItems(claim);
         // Returns to the stage that asked for clarification, so a Finance query goes back to Finance, not the manager.
         return moveTo(claim, "RESUBMITTED", clarificationReturnStage(claim), null);
     }

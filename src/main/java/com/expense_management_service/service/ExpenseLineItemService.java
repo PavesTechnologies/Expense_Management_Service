@@ -20,9 +20,6 @@ public interface ExpenseLineItemService {
 
     ExpenseLineItemResponse update(UUID reportId, UUID lineItemId, ExpenseLineItemRequest request);
 
-    /** Re-checks the line against policy, e.g. after a receipt is attached, so a stale "receipt missing" clears. */
-    void refreshPolicy(UUID lineItemId);
-
     ExpenseLineItemResponse getById(UUID reportId, UUID lineItemId);
 
     List<ExpenseLineItemResponse> getAllForReport(UUID reportId);
@@ -31,6 +28,12 @@ public interface ExpenseLineItemService {
     ExpenseDateRangeResponse expenseDateRange(UUID reportId);
 
     void delete(UUID reportId, UUID lineItemId);
+
+    /**
+     * Re-runs the policy rules on a saved line and resets its ACTIVE/BLOCKED status. For changes made
+     * outside create/update that a rule depends on, such as a scanned receipt linked after the line was created.
+     */
+    void refreshPolicy(UUID lineItemId);
 
     /**
      * Runs the report owner's policy rules against the line-item form as it currently stands and

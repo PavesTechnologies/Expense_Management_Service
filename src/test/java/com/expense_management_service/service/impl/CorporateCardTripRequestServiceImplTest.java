@@ -69,6 +69,11 @@ class CorporateCardTripRequestServiceImplTest {
     @Mock private CurrentUserService currentUserService;
     @Mock private NotificationService notificationService;
     @Mock private com.expense_management_service.repository.CurrencyRepository currencyRepository;
+    @Mock private com.expense_management_service.repository.CardRequestRepository cardRequestRepository;
+    @Mock private CardRequestService cardRequestService;
+
+    /** Card requests saved in this test, as the database would keep them. */
+    private final java.util.Map<UUID, com.expense_management_service.entity.CardRequest> cardRequests = new java.util.LinkedHashMap<>();
 
     private CorporateCardTripRequestServiceImpl service;
     private ExpenseReport report;
@@ -78,6 +83,18 @@ class CorporateCardTripRequestServiceImplTest {
         service = new CorporateCardTripRequestServiceImpl(expenseReportRepository, cashAdvanceRepository, assignmentRepository,
                 employeeCacheRepository, auditLogRepository, currentUserService, notificationService, currencyRepository);
         ReflectionTestUtils.setField(service, "clock", Clock.fixed(NOW.atZone(IST).toInstant(), IST));
+        ReflectionTestUtils.setField(service, "cardRequestRepository", cardRequestRepository);
+        ReflectionTestUtils.setField(service, "cardRequestService", cardRequestService);
+        when(cardRequestService.nextNumber()).thenReturn("CCR-2026-0001");
+        when(cardRequestRepository.save(any(com.expense_management_service.entity.CardRequest.class))).thenAnswer(inv -> {
+            com.expense_management_service.entity.CardRequest r = inv.getArgument(0);
+            if (r.getRequestId() == null) r.setRequestId(UUID.randomUUID());
+            cardRequests.put(r.getRequestId(), r);
+            return r;
+        });
+        when(cardRequestRepository.findById(any())).thenAnswer(inv -> Optional.ofNullable(cardRequests.get(inv.getArgument(0))));
+        when(cardRequestRepository.findByEmployeeIdOrderByCreatedAtDesc(any())).thenAnswer(inv ->
+                cardRequests.values().stream().filter(r -> inv.getArgument(0).equals(r.getEmployeeId())).toList());
         com.expense_management_service.entity.Currency inr = new com.expense_management_service.entity.Currency();
         inr.setCurrencyCode("INR");
         when(currencyRepository.findByCurrencyCodeIgnoreCase("INR")).thenReturn(Optional.of(inr));
@@ -114,52 +131,39 @@ class CorporateCardTripRequestServiceImplTest {
     // ---------------------------------------------------------------- upcoming trip (no report / advance yet)
 
     @Test
-    void planned_isOneCardAdvance_withItsCardRequest() throws Exception {
-        // Read back what was saved, as the database would.
-        var stored = new java.util.concurrent.atomic.AtomicReference<com.expense_management_service.entity.CashAdvance>();
-        when(cashAdvanceRepository.save(any(com.expense_management_service.entity.CashAdvance.class))).thenAnswer(inv -> {
-            com.expense_management_service.entity.CashAdvance a = inv.getArgument(0);
-            if (a.getAdvanceId() == null) a.setAdvanceId(UUID.randomUUID());
-            stored.set(a);
-            return a;
-        });
-        when(cashAdvanceRepository.findById(any())).thenAnswer(inv ->
-                stored.get() != null && stored.get().getAdvanceId().equals(inv.getArgument(0))
-                        ? Optional.of(stored.get()) : Optional.empty());
-
+    void planned_isOneCardRequest_neverACashAdvance() {
         var result = service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12)));
 
-        // One record: a cash advance of type Corporate Card, with no cash on it.
-        ArgumentCaptor<com.expense_management_service.entity.CashAdvance> saved =
-                ArgumentCaptor.forClass(com.expense_management_service.entity.CashAdvance.class);
-        verify(cashAdvanceRepository).save(saved.capture());
-        var advance = saved.getValue();
-        assertThat(advance.getRequestType()).isEqualTo(CorporateCardServiceImpl.CARD_ADVANCE_TYPE);
-        assertThat(advance.getStatus()).isEqualTo(CorporateCardServiceImpl.CARD_REQUESTED);
-        assertThat(advance.getOutstandingBalance()).isEqualByComparingTo("0");
-        assertThat(advance.getDisbursedAt()).isNull();
-        assertThat(advance.getEmployeeId()).isEqualTo(EMP);
-        assertThat(advance.getTitle()).isEqualTo("Client visit, Pune");
-        assertThat(advance.getExpectedTripStartDate()).isEqualTo(LocalDate.of(2026, 12, 10));
-        assertThat(advance.getExpectedTripEndDate()).isEqualTo(LocalDate.of(2026, 12, 12));
+        // The card flow keeps its own record: no cash advance is made.
+        verify(cashAdvanceRepository, never()).save(any());
+        assertThat(cardRequests).hasSize(1);
+        var request = cardRequests.values().iterator().next();
+        assertThat(request.getRequestNumber()).isEqualTo("CCR-2026-0001");
+        assertThat(request.getStatus()).isEqualTo(com.expense_management_service.enums.CardRequestStatus.REQUESTED);
+        assertThat(request.getEmployeeId()).isEqualTo(EMP);
+        assertThat(request.getPurpose()).isEqualTo("Client visit, Pune");
+        assertThat(request.getNote()).isEqualTo("Hotel needs a card");
+        assertThat(request.getTripStartDate()).isEqualTo(LocalDate.of(2026, 12, 10));
+        assertThat(request.getTripEndDate()).isEqualTo(LocalDate.of(2026, 12, 12));
+        assertThat(request.getCurrencyCode()).isEqualTo("INR");
 
-        // The card request is made on that advance, so Finance issues the card linked to it.
-        assertThat(result.requestId()).isEqualTo(advance.getAdvanceId());
-        assertThat(result.tripType()).isEqualTo(com.expense_management_service.dto.response.CorporateCardTripResponse.CASH_ADVANCE);
+        assertThat(result.requestId()).isEqualTo(request.getRequestId());
+        assertThat(result.tripType()).isEqualTo(com.expense_management_service.dto.response.CorporateCardTripResponse.CARD_REQUEST);
         assertThat(result.purpose()).contains("Client visit, Pune");
         assertThat(result.assignedCard()).isNull();
-        // Advance created, the request row, then (no reporting manager on record) the automatic approval.
+        // Request created, the request row, then (no reporting manager on record) the automatic approval.
         ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
         verify(auditLogRepository, times(3)).save(audit.capture());
+        assertThat(audit.getAllValues().get(0).getEntityName()).isEqualTo(CardRequestService.ENTITY);
         AuditLog requestRow = audit.getAllValues().get(1);
         assertThat(requestRow.getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION);
-        assertThat(requestRow.getEntityId()).isEqualTo(advance.getAdvanceId());
+        assertThat(requestRow.getEntityId()).isEqualTo(request.getRequestId());
         assertThat(audit.getAllValues().get(2).getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION_MANAGER_APPROVED);
         assertThat(result.stage()).isEqualTo(CorporateCardRequestStage.PENDING_FINANCE);
 
         ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
         verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), draft.capture());
-        assertThat(draft.getValue().link()).contains("tripType=CASH_ADVANCE", "tripId=" + advance.getAdvanceId());
+        assertThat(draft.getValue().link()).contains("tripType=CARD_REQUEST", "tripId=" + request.getRequestId());
     }
 
     @Test
@@ -184,27 +188,28 @@ class CorporateCardTripRequestServiceImplTest {
         verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), any());
     }
 
+    private com.expense_management_service.entity.CardRequest earlierRequest(
+            com.expense_management_service.enums.CardRequestStatus status) {
+        var r = com.expense_management_service.entity.CardRequest.builder()
+                .requestId(UUID.randomUUID()).requestNumber("CCR-2026-0007").employeeId(EMP).purpose("Pune")
+                .status(status).tripStartDate(LocalDate.of(2026, 12, 10)).tripEndDate(LocalDate.of(2026, 12, 12)).build();
+        cardRequests.put(r.getRequestId(), r);
+        return r;
+    }
+
     @Test
     void planned_sameDatesStillOpenRefused() {
-        var earlier = com.expense_management_service.entity.CashAdvance.builder()
-                .advanceId(UUID.randomUUID()).advanceNumber("ADV-2026-2027-AAAA0001").employeeId(EMP)
-                .requestType(CorporateCardServiceImpl.CARD_ADVANCE_TYPE).status(CorporateCardServiceImpl.CARD_REQUESTED)
-                .expectedTripStartDate(LocalDate.of(2026, 12, 10)).expectedTripEndDate(LocalDate.of(2026, 12, 12)).build();
-        when(cashAdvanceRepository.findByEmployeeId(EMP)).thenReturn(List.of(earlier));
+        earlierRequest(com.expense_management_service.enums.CardRequestStatus.REQUESTED);
         assertThatThrownBy(() -> service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12))))
                 .isInstanceOf(BusinessRuleViolationException.class)
-                .hasMessageContaining("already asked", "ADV-2026-2027-AAAA0001");
+                .hasMessageContaining("already asked", "CCR-2026-0007");
     }
 
     @Test
     void planned_sameDatesAllowedAgainAfterRejection() {
-        var rejected = com.expense_management_service.entity.CashAdvance.builder()
-                .advanceId(UUID.randomUUID()).employeeId(EMP)
-                .requestType(CorporateCardServiceImpl.CARD_ADVANCE_TYPE).status("REJECTED")
-                .expectedTripStartDate(LocalDate.of(2026, 12, 10)).expectedTripEndDate(LocalDate.of(2026, 12, 12)).build();
-        when(cashAdvanceRepository.findByEmployeeId(EMP)).thenReturn(List.of(rejected));
+        var rejected = earlierRequest(com.expense_management_service.enums.CardRequestStatus.REJECTED);
         assertThat(service.requestPlanned(planned(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 12))).requestId())
-                .isNotEqualTo(rejected.getAdvanceId());
+                .isNotEqualTo(rejected.getRequestId());
     }
 
     @Test
@@ -267,27 +272,6 @@ class CorporateCardTripRequestServiceImplTest {
     }
 
     @Test
-    void requestableAdvances_onlyOwnOpenNotEnded() {
-        CashAdvance open = new CashAdvance();
-        open.setAdvanceId(UUID.randomUUID());
-        open.setAdvanceNumber("CA-12");
-        open.setEmployeeId(EMP);
-        open.setStatus("APPROVED");
-        open.setExpectedTripEndDate(LocalDate.of(2026, 12, 20));
-        CashAdvance ended = new CashAdvance();
-        ended.setAdvanceId(UUID.randomUUID());
-        ended.setStatus("DISBURSED");
-        ended.setExpectedTripEndDate(LocalDate.of(2026, 11, 30));
-        CashAdvance settled = new CashAdvance();
-        settled.setAdvanceId(UUID.randomUUID());
-        settled.setStatus("SETTLED");
-        settled.setExpectedTripEndDate(LocalDate.of(2026, 12, 20));
-        when(cashAdvanceRepository.findByEmployeeId(EMP)).thenReturn(List.of(open, ended, settled));
-
-        assertThat(service.myRequestableAdvances()).extracting(t -> t.reference()).containsExactly("CA-12");
-    }
-
-    @Test
     void myRequests_includeCashAdvanceRequests() {
         CashAdvance advance = new CashAdvance();
         advance.setAdvanceId(UUID.randomUUID());
@@ -304,6 +288,20 @@ class CorporateCardTripRequestServiceImplTest {
         assertThat(mine).hasSize(1);
         assertThat(mine.get(0).purpose()).startsWith("CA-12");
         assertThat(mine.get(0).assignedCard()).isNull();
+    }
+
+    @Test
+    void cardFromAdvanceOrReport_isRefused_cardsAreRequestedOnTheirOwn() {
+        var status = service.status("EXPENSE_REPORT", report.getReportId());
+        assertThat(status.canRequest()).isFalse();
+        assertThat(status.reason()).contains("Request a card");
+        assertThatThrownBy(() -> service.request(req()))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("Request a card");
+        assertThat(service.myRequestableAdvances()).isEmpty();
+        verify(auditLogRepository, never()).save(any());
+        verify(notificationService, never()).notifyRole(any(), any());
+        verify(notificationService, never()).notifyEmployee(any(), any());
     }
 
     @Test
@@ -327,81 +325,12 @@ class CorporateCardTripRequestServiceImplTest {
     }
 
     @Test
-    void request_withoutManager_auditsAndNotifiesFinanceAndAdmin() {
-        var result = service.request(req());
-
-        assertThat(result.canRequest()).isFalse();
-        assertThat(result.lastRequestedAt()).isEqualTo(NOW);
-        ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
-        verify(auditLogRepository, times(2)).save(audit.capture());
-        AuditLog requestRow = audit.getAllValues().get(0);
-        assertThat(requestRow.getEntityId()).isEqualTo(report.getReportId());
-        assertThat(requestRow.getAction()).isEqualTo(CorporateCardTripRequestServiceImpl.ACTION);
-        assertThat(requestRow.getReason()).isEqualTo("hotel is prepaid");
-
-        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
-        verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), draft.capture());
-        verify(notificationService).notifyRole(eq(NotificationService.ROLE_ADMIN), any());
-        assertThat(draft.getValue().message()).contains("Ravi Kumar", "ER-101", "hotel is prepaid");
-        assertThat(draft.getValue().link()).contains("cardRequestFor=" + EMP, "tripType=EXPENSE_REPORT",
-                "tripId=" + report.getReportId());
-    }
-
-    @Test
-    void request_refusedForSomeoneElsesTrip() {
-        report.setEmployeeId("9999999");
-        assertThatThrownBy(() -> service.request(req())).isInstanceOf(AccessDeniedException.class);
-        verify(notificationService, never()).notifyRole(any(), any());
-    }
-
-    @Test
-    void request_refusedForClosedTrip() {
-        report.setReportStatus(ReportStatus.REIMBURSED);
-        assertThatThrownBy(() -> service.request(req()))
-                .isInstanceOf(BusinessRuleViolationException.class)
-                .hasMessageContaining("open trip");
-    }
-
-    @Test
     void request_refusedWhenAlreadyHoldingCardForThisTrip() {
         when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(report.getReportId(), null)));
         var status = service.status("EXPENSE_REPORT", report.getReportId());
         assertThat(status.canRequest()).isFalse();
         assertThat(status.heldCardLabel()).contains("4321");
         assertThatThrownBy(() -> service.request(req())).isInstanceOf(BusinessRuleViolationException.class);
-    }
-
-    @Test
-    void request_allowedWhenHeldCardIsForAnotherTrip() {
-        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(held(UUID.randomUUID(), null)));
-        assertThat(service.status("EXPENSE_REPORT", report.getReportId()).canRequest()).isTrue();
-    }
-
-    @Test
-    void request_allowedWhenUnlinkedCardIsDueBackBeforeThisTripEnds() {
-        // Finance gave the card for an earlier trip (no trip link), due back 3 Dec; this trip runs 5-9 Dec.
-        CorporateCardAssignment earlierTrip = held(null, null);
-        earlierTrip.setExpectedReturnDate(LocalDate.of(2026, 12, 3));
-        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(earlierTrip));
-
-        var status = service.status("EXPENSE_REPORT", report.getReportId());
-        assertThat(status.canRequest()).isTrue();
-        assertThat(status.heldCardLabel()).isNull();
-    }
-
-    @Test
-    void request_allowedWhenUnlinkedCardIsKeptThroughThisTrip_andNamesIt() {
-        CorporateCardAssignment general = held(null, null);
-        general.setExpectedReturnDate(LocalDate.of(2026, 12, 9));
-        when(assignmentRepository.findByEmployeeIdOrderByAssignedFromDesc(EMP)).thenReturn(List.of(general));
-
-        var status = service.status("EXPENSE_REPORT", report.getReportId());
-        assertThat(status.canRequest()).isTrue();
-        assertThat(status.heldCardLabel()).isNull();
-        assertThat(status.otherCardLabel()).contains("4321");
-
-        var sent = service.request(req());
-        assertThat(sent.otherCardLabel()).contains("4321");
     }
 
     @Test
@@ -446,22 +375,6 @@ class CorporateCardTripRequestServiceImplTest {
         assertThat(service.status("EXPENSE_REPORT", report.getReportId()).canRequest()).isFalse();
     }
 
-    @Test
-    void secondRequestWithin24HoursIsRefused_laterIsAReminder() {
-        AuditLog earlier = AuditLog.builder().action(CorporateCardTripRequestServiceImpl.ACTION).performedAt(NOW.minusHours(3)).build();
-        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(report.getReportId())))
-                .thenReturn(List.of(earlier));
-        assertThatThrownBy(() -> service.request(req()))
-                .isInstanceOf(BusinessRuleViolationException.class)
-                .hasMessageContaining("reminder");
-
-        earlier.setPerformedAt(NOW.minusHours(25));
-        service.request(req());
-        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
-        verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), draft.capture());
-        assertThat(draft.getValue().title()).startsWith("Reminder");
-    }
-
     // ---------------------------------------------------------------- reporting manager first, then Finance
 
     private static final String MGR = "5100001";
@@ -477,21 +390,6 @@ class CorporateCardTripRequestServiceImplTest {
     private void actAs(String employeeId) {
         when(currentUserService.getEmployeeId()).thenReturn(employeeId);
         when(currentUserService.getActorId()).thenReturn(employeeId);
-    }
-
-    @Test
-    void request_withManager_goesToManagerNotFinance() {
-        withManager();
-        var result = service.request(req());
-
-        assertThat(result.stage()).isEqualTo(CorporateCardRequestStage.PENDING_MANAGER);
-        assertThat(result.reason()).contains("reporting manager");
-        verify(auditLogRepository, times(1)).save(any());
-        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
-        verify(notificationService).notifyEmployee(eq(MGR), draft.capture());
-        assertThat(draft.getValue().message()).contains("Ravi Kumar", "ER-101", "hotel is prepaid");
-        assertThat(draft.getValue().link()).isEqualTo(CorporateCardTripRequestServiceImpl.MANAGER_LINK);
-        verify(notificationService, never()).notifyRole(any(), any());
     }
 
     @Test
@@ -610,28 +508,6 @@ class CorporateCardTripRequestServiceImplTest {
     }
 
     @Test
-    void rejectedTripRequest_canBeSentAgainAtOnce_toTheManager() {
-        withManager();
-        AuditLog earlier = AuditLog.builder().entityId(report.getReportId()).action(CorporateCardTripRequestServiceImpl.ACTION)
-                .performedAt(NOW.minusHours(3)).build();
-        AuditLog rejection = AuditLog.builder().entityId(report.getReportId())
-                .action(CorporateCardTripRequestServiceImpl.ACTION_MANAGER_REJECTED).reason("Use the pool car")
-                .performedAt(NOW.minusHours(2)).build();
-        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(report.getReportId())))
-                .thenReturn(List.of(rejection, earlier));
-
-        var status = service.status("EXPENSE_REPORT", report.getReportId());
-        assertThat(status.canRequest()).isTrue();
-        assertThat(status.stage()).isEqualTo(CorporateCardRequestStage.MANAGER_REJECTED);
-        assertThat(status.stageNote()).isEqualTo("Use the pool car");
-
-        var result = service.request(req());
-        assertThat(result.stage()).isEqualTo(CorporateCardRequestStage.PENDING_MANAGER);
-        verify(notificationService).notifyEmployee(eq(MGR), any());
-        verify(notificationService, never()).notifyRole(any(), any());
-    }
-
-    @Test
     void financeDecline_needsReason_tellsEmployee_andDropsOffFinanceList() {
         withManager();
         AuditLog request = plannedRow("2026-12-10", "2026-12-12", NOW.minusHours(3));
@@ -701,53 +577,7 @@ class CorporateCardTripRequestServiceImplTest {
         assertThat(service.awaitingManagerRequests()).extracting(r -> r.requestId()).containsExactly(undecided.getEntityId());
     }
 
-    @Test
-    void reminderAfterManagerApproved_goesToFinance() {
-        withManager();
-        AuditLog earlier = AuditLog.builder().entityId(report.getReportId()).action(CorporateCardTripRequestServiceImpl.ACTION)
-                .performedAt(NOW.minusHours(30)).build();
-        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(report.getReportId())))
-                .thenReturn(List.of(approved(earlier), earlier));
-
-        service.request(req());
-        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
-        verify(notificationService).notifyRole(eq(NotificationService.ROLE_FINANCE), draft.capture());
-        assertThat(draft.getValue().title()).startsWith("Reminder");
-        verify(notificationService, never()).notifyEmployee(eq(MGR), any());
-    }
-
     // ---------------------------------------------------------------- amount needed on the card
-
-    @Test
-    void request_withAmount_recordsItAndTellsTheManager() {
-        withManager();
-        service.request(new CorporateCardTripRequest("EXPENSE_REPORT", report.getReportId(), null, new java.math.BigDecimal("40000")));
-
-        ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
-        verify(auditLogRepository).save(audit.capture());
-        AuditLog row = audit.getValue();
-        assertThat(row.getNewValue()).contains("Amount needed on card: INR 40000");
-        assertThat(CorporateCardTripRequestServiceImpl.amountOf(row)).isEqualByComparingTo("40000");
-
-        ArgumentCaptor<NotificationDraft> draft = ArgumentCaptor.forClass(NotificationDraft.class);
-        verify(notificationService).notifyEmployee(eq(MGR), draft.capture());
-        assertThat(draft.getValue().message()).contains("INR 40,000.00 needed on the card");
-    }
-
-    @Test
-    void reminderWithoutAmount_keepsTheEarlierAmount() {
-        AuditLog earlier = AuditLog.builder().action(CorporateCardTripRequestServiceImpl.ACTION).performedAt(NOW.minusHours(25))
-                .newValue("Ravi Kumar (5100014) asked for a company card for trip ER-101. Amount needed on card: INR 25000.50")
-                .build();
-        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(any(), eq(report.getReportId())))
-                .thenReturn(List.of(earlier));
-
-        service.request(new CorporateCardTripRequest("EXPENSE_REPORT", report.getReportId(), null));
-
-        ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
-        verify(auditLogRepository, times(2)).save(audit.capture());
-        assertThat(CorporateCardTripRequestServiceImpl.amountOf(audit.getAllValues().get(0))).isEqualByComparingTo("25000.50");
-    }
 
     @Test
     void amountOf_isNullForOlderRowsWithoutAnAmount() {
@@ -766,11 +596,8 @@ class CorporateCardTripRequestServiceImplTest {
                 LocalDate.of(2026, 12, 12), "Client visit, Pune", null, new java.math.BigDecimal("30000")));
         assertThat(result.amountNeeded()).isEqualByComparingTo("30000");
 
-        // The card advance carries the amount, and the request row carries it for Finance's spending limit.
-        ArgumentCaptor<com.expense_management_service.entity.CashAdvance> saved =
-                ArgumentCaptor.forClass(com.expense_management_service.entity.CashAdvance.class);
-        verify(cashAdvanceRepository).save(saved.capture());
-        assertThat(saved.getValue().getAmount()).isEqualByComparingTo("30000");
+        // The card request carries the amount, and the request row carries it for Finance's spending limit.
+        assertThat(cardRequests.values().iterator().next().getAmountRequested()).isEqualByComparingTo("30000");
         ArgumentCaptor<AuditLog> audit = ArgumentCaptor.forClass(AuditLog.class);
         verify(auditLogRepository, times(3)).save(audit.capture());
         assertThat(CorporateCardTripRequestServiceImpl.amountOf(audit.getAllValues().get(1))).isEqualByComparingTo("30000");

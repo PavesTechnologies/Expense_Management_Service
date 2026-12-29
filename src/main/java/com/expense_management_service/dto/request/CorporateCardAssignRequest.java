@@ -27,16 +27,24 @@ public record CorporateCardAssignRequest(
         LocalDate expectedReturnDate,
         @PositiveOrZero(message = "The spending limit cannot be negative.")
         @Digits(integer = 15, fraction = 2, message = "Enter the spending limit as an amount with at most 2 decimals.")
-        BigDecimal spendLimit
+        BigDecimal spendLimit,
+        /** The company card request this card is assigned for (card flow); replaces linking a card to a cash advance. */
+        UUID cardRequestId
 ) {
+    /** The seven-field form without a card request. */
+    public CorporateCardAssignRequest(String employeeId, LocalDate assignedFrom, String notes, UUID tripReportId,
+                                      UUID tripCashAdvanceId, LocalDate expectedReturnDate, BigDecimal spendLimit) {
+        this(employeeId, assignedFrom, notes, tripReportId, tripCashAdvanceId, expectedReturnDate, spendLimit, null);
+    }
+
     /** The original three-field form: no trip, no return date and no limit. */
     public CorporateCardAssignRequest(String employeeId, LocalDate assignedFrom, String notes) {
-        this(employeeId, assignedFrom, notes, null, null, null, null);
+        this(employeeId, assignedFrom, notes, null, null, null, null, null);
     }
 
     /** The six-field form without a spending limit. */
     public CorporateCardAssignRequest(String employeeId, LocalDate assignedFrom, String notes, UUID tripReportId,
                                       UUID tripCashAdvanceId, LocalDate expectedReturnDate) {
-        this(employeeId, assignedFrom, notes, tripReportId, tripCashAdvanceId, expectedReturnDate, null);
+        this(employeeId, assignedFrom, notes, tripReportId, tripCashAdvanceId, expectedReturnDate, null, null);
     }
 }

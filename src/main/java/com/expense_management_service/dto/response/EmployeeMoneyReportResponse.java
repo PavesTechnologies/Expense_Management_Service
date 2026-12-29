@@ -80,7 +80,7 @@ public record EmployeeMoneyReportResponse(
 
     /**
      * Expense claims (submitted reports, line-item totals). claimed = inApproval + sentBack + rejected + approved;
-     * approved = coveredByAdvance + noPaymentDue + paid + due.
+     * approved = coveredByAdvance + companyCard + noPaymentDue + paid + due.
      *
      * @param inApproval       with a manager or Finance
      * @param sentBack         returned to the employee to correct
@@ -88,10 +88,12 @@ public record EmployeeMoneyReportResponse(
      * @param noPaymentDue     approved with nothing reimbursable and no advance involved
      * @param paid             paid to the employee
      * @param due              approved, still owed to the employee
+     * @param companyCard      approved lines paid with a company card: paid by the company (corporate card flow), never
+     *                         reimbursed and never set against a cash advance
      */
     public record Expenses(long reportCount, BigDecimal claimed, BigDecimal inApproval, BigDecimal sentBack,
                            BigDecimal rejected, BigDecimal approved, BigDecimal coveredByAdvance, BigDecimal noPaymentDue,
-                           BigDecimal paid, BigDecimal due) {
+                           BigDecimal paid, BigDecimal due, BigDecimal companyCard) {
     }
 
     /**

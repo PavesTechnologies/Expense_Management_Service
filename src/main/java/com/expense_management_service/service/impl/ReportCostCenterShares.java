@@ -28,11 +28,17 @@ final class ReportCostCenterShares {
     private ReportCostCenterShares() {
     }
 
-    /** The report's base-currency cost per cost center, in line order; zero shares are left out. */
+    /**
+     * The report's base-currency cost per cost center, in line order; zero shares are left out. Company card lines
+     * are not part of it: they use the separate card budget.
+     */
     static List<Share> of(ExpenseReport report) {
         Map<UUID, Share> byCostCenter = new LinkedHashMap<>();
         List<ExpenseLineItem> lineItems = report.getExpenseLineItems() != null ? report.getExpenseLineItems() : List.of();
         for (ExpenseLineItem lineItem : lineItems) {
+            if (BudgetEncumbranceServiceImpl.isCardLine(lineItem)) {
+                continue; // company card spend is tracked on the card budget, never on the cost center budget
+            }
             List<ExpenseSplit> splits = lineItem.getExpenseSplits() == null ? List.of()
                     : lineItem.getExpenseSplits().stream().filter(s -> s.getRemovedAt() == null).toList();
             if (!splits.isEmpty()) {
@@ -43,6 +49,21 @@ final class ReportCostCenterShares {
             }
         }
         return byCostCenter.values().stream().filter(share -> share.amount().signum() > 0).toList();
+    }
+
+    /**
+     * What the cost center budget carries for the report: its total less the company card lines (base currency), which
+     * use the separate card budget. Never negative; null total counts as zero.
+     */
+    static BigDecimal costCenterBudgetTotal(ExpenseReport report) {
+        BigDecimal total = report.getTotalAmount() != null ? report.getTotalAmount() : BigDecimal.ZERO;
+        List<ExpenseLineItem> lineItems = report.getExpenseLineItems() != null ? report.getExpenseLineItems() : List.of();
+        for (ExpenseLineItem line : lineItems) {
+            if (BudgetEncumbranceServiceImpl.isCardLine(line) && line.getBaseAmount() != null) {
+                total = total.subtract(line.getBaseAmount());
+            }
+        }
+        return total.max(BigDecimal.ZERO);
     }
 
     /**

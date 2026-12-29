@@ -114,6 +114,8 @@ public class EmployeeLedgerServiceImpl implements EmployeeLedgerService {
                 "select a from CashAdvance a where a.disbursedAt is not null", "a.employeeId", employeeId, CashAdvance.class);
         Map<UUID, String> disbursedBy = disbursedBy(advances.stream().map(CashAdvance::getAdvanceId).toList());
         for (CashAdvance a : advances) {
+            // Legacy company card requests stored as advances carry no cash: they belong to the card flow's own statement.
+            if (CorporateCardServiceImpl.isCardAdvance(a)) continue;
             BigDecimal paid = a.getDisbursedAmount() != null ? a.getDisbursedAmount() : nz(a.getAmount());
             // An advance funded only by a balance carried in pays out no new cash.
             if (paid.signum() == 0) continue;
@@ -127,6 +129,10 @@ public class EmployeeLedgerServiceImpl implements EmployeeLedgerService {
                 "select r from CashAdvanceRepayment r join fetch r.cashAdvance a where 1 = 1", "a.employeeId", employeeId,
                 CashAdvanceRepayment.class)) {
             if (r.getAmount() == null) continue;
+            // A bypass records Finance waiving a card deduction: no money moved, so it is not a ledger line.
+            if (CashAdvanceUtilizationCalculator.isBypass(r)) continue;
+            // Recoveries on legacy card requests are card money, never advance cash returned.
+            if (CorporateCardServiceImpl.isCardAdvance(r.getCashAdvance())) continue;
             boolean payroll = CashAdvancePayrollPosting.PAYMENT_MODE.equalsIgnoreCase(r.getPaymentMethod())
                     || CashAdvancePayrollPosting.PAYMENT_MODE.equalsIgnoreCase(r.getPaymentMode());
             LocalDateTime when = r.getRepaidAt() != null ? r.getRepaidAt()
@@ -146,6 +152,7 @@ public class EmployeeLedgerServiceImpl implements EmployeeLedgerService {
             if (adj.getAdjustedAmount() == null) continue;
             ExpenseReport report = adj.getReport();
             CashAdvance a = adj.getCashAdvance();
+            if (CorporateCardServiceImpl.isCardAdvance(a)) continue;
             if (report != null) {
                 List<CashAdvance> list = advancesOfReport.computeIfAbsent(report.getReportId(), k -> new ArrayList<>());
                 if (list.stream().noneMatch(x -> x.getAdvanceId().equals(a.getAdvanceId()))) list.add(a);
@@ -248,6 +255,7 @@ public class EmployeeLedgerServiceImpl implements EmployeeLedgerService {
         coming.values().forEach(list -> list.sort(Comparator.comparing(Deduction::payrollMonth, Comparator.nullsLast(Comparator.naturalOrder()))));
 
         return advances.stream()
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a))
                 .map(a -> new AdvanceStatus(a.getAdvanceNumber(), a.getAdvanceId(), a.getEmployeeId(), a.getStatus(),
                         nz(a.getOutstandingBalance()), nz(a.getCarriedInAmount()), nz(a.getCarriedOutAmount()),
                         nz(a.getCarryForwardReadyAmount()), coming.getOrDefault(a.getAdvanceId(), List.of())))

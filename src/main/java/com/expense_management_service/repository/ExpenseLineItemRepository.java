@@ -178,6 +178,16 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
             + "from ExpenseLineItem l where l.corporateCard is not null group by l.corporateCard.cardId")
     List<Object[]> summarizeSpendByCard();
 
+    /**
+     * Card spend per month for lines dated {@code from}..{@code to} (all card-paid lines, base amount else line amount).
+     * Each row: [year (Integer), month (Integer), amount (BigDecimal)]. Card flow dashboard only.
+     */
+    @Query("select year(l.expenseDate), month(l.expenseDate), sum(coalesce(l.baseAmount, l.amount)) "
+            + "from ExpenseLineItem l where l.corporateCard is not null "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to "
+            + "group by year(l.expenseDate), month(l.expenseDate)")
+    List<Object[]> sumCardSpendByMonth(@Param("from") LocalDate from, @Param("to") LocalDate to);
+
     /** The lines behind {@link #summarizeCardUsage}: every line paid with the card while one employee held it, oldest first. */
     @Query("select l from ExpenseLineItem l join fetch l.report r left join fetch l.category left join fetch l.currency "
             + "where l.corporateCard.cardId = :cardId and r.employeeId = :employeeId "
@@ -189,4 +199,13 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
     @Query("select l from ExpenseLineItem l join fetch l.report r where r.fiscalYear = :fiscalYear and r.reportStatus not in :excluded")
     List<ExpenseLineItem> findForBudgetUsage(@Param("fiscalYear") String fiscalYear,
                                              @Param("excluded") java.util.Collection<ReportStatus> excluded);
+
+    /**
+     * Company card lines (a corporate card set) of a fiscal year's reports, except reports in {@code excluded} statuses,
+     * with the report and card loaded. Used for card budget spend.
+     */
+    @Query("select l from ExpenseLineItem l join fetch l.report r join fetch l.corporateCard c "
+            + "where lower(r.fiscalYear) = lower(:fiscalYear) and r.reportStatus not in :excluded")
+    List<ExpenseLineItem> findCardLinesForBudget(@Param("fiscalYear") String fiscalYear,
+                                                 @Param("excluded") java.util.Collection<ReportStatus> excluded);
 }

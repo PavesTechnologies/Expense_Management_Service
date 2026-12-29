@@ -6,7 +6,10 @@ import com.expense_management_service.dto.response.BudgetAllocationResponse;
 import java.util.List;
 import java.util.UUID;
 
-/** Divides cost center budgets into company cards, liquid cash and a reserve, and tracks each share. */
+/**
+ * Divides cost center budgets into liquid cash and a reserve, and tracks each share. Company cards are not funded from
+ * the cost center budget: they have their own card budget ({@link CardBudgetService}).
+ */
 public interface BudgetAllocationService {
 
     /** Every budget (optionally one fiscal year) with its split and usage. */
@@ -16,10 +19,4 @@ public interface BudgetAllocationService {
 
     /** Saves a budget's split; the three percentages must add up to 100. */
     BudgetAllocationResponse update(UUID budgetId, BudgetAllocationRequest request);
-
-    /**
-     * Hands the budget's cards share out as credit limits of the cost center's active cards. The limits of all its
-     * active cards together may not exceed the cards share.
-     */
-    BudgetAllocationResponse allocateCardLimits(UUID budgetId, com.expense_management_service.dto.request.CardLimitAllocationRequest request);
 }

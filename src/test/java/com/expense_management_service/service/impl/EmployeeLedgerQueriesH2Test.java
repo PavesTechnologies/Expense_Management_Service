@@ -36,6 +36,52 @@ class EmployeeLedgerQueriesH2Test {
     @MockitoBean
     private CurrentUserService currentUserService;
 
+    @Autowired
+    private jakarta.persistence.EntityManager em;
+
+    private com.expense_management_service.entity.CashAdvance advance(com.expense_management_service.entity.Currency inr,
+                                                                       String number, String requestType) {
+        com.expense_management_service.entity.CashAdvance a = com.expense_management_service.entity.CashAdvance.builder()
+                .employeeId("EMP-1").advanceNumber(number).title(number).amount(new java.math.BigDecimal("5000"))
+                .currency(inr).status("SETTLEMENT_PENDING").requestType(requestType)
+                .disbursedAt(java.time.LocalDateTime.of(2026, 3, 1, 10, 0)).build();
+        em.persist(a);
+        return a;
+    }
+
+    private void repayment(com.expense_management_service.entity.CashAdvance a, String amount, String method) {
+        em.persist(com.expense_management_service.entity.CashAdvanceRepayment.builder().cashAdvance(a)
+                .amount(new java.math.BigDecimal(amount)).paymentMethod(method).paymentMode(method)
+                .paymentReference(method + "-" + amount).repaidAt(java.time.LocalDateTime.of(2026, 3, 5, 10, 0)).build());
+    }
+
+    /**
+     * A BYPASSED repayment (Finance waiving a card deduction) moved no money, and a legacy card request stored as an
+     * advance is card money: neither may appear as advance cash in the ledger. A real cash return still does.
+     */
+    @Test
+    void bypassedRepayments_andCardAdvances_areNotLedgerMoney() {
+        when(currentUserService.getEmployeeId()).thenReturn("EMP-1");
+        com.expense_management_service.entity.Currency inr = com.expense_management_service.entity.Currency.builder()
+                .currencyCode("INR").currencyName("Rupee").decimalPlaces(2).build();
+        em.persist(inr);
+        com.expense_management_service.entity.CashAdvance cash = advance(inr, "CA-1", "NEW_ADVANCE");
+        com.expense_management_service.entity.CashAdvance card = advance(inr, "CA-CARD", CorporateCardServiceImpl.CARD_ADVANCE_TYPE);
+        repayment(cash, "1000", "BANK_TRANSFER");
+        repayment(cash, "700", CashAdvanceUtilizationCalculator.BYPASS_METHOD);
+        repayment(card, "300", "PAYROLL");
+        em.flush();
+        em.clear();
+
+        EmployeeLedgerResponse mine = service.myLedger(null, null);
+
+        assertThat(mine.entries()).extracting(EmployeeLedgerResponse.Entry::reference).containsOnly("CA-1");
+        assertThat(mine.entries()).extracting(EmployeeLedgerResponse.Entry::type)
+                .containsExactlyInAnyOrder("ADVANCE_DISBURSED", "ADVANCE_RETURNED");
+        assertThat(mine.totalOut()).isEqualByComparingTo("1000");
+        assertThat(mine.advances()).extracting(EmployeeLedgerResponse.AdvanceStatus::reference).containsExactly("CA-1");
+    }
+
     @Test
     void everyQueryRuns_forOneEmployee_andForEveryone() {
         when(currentUserService.getEmployeeId()).thenReturn("EMP-1");

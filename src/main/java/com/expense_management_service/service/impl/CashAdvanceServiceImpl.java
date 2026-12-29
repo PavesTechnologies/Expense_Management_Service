@@ -2119,8 +2119,8 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         List<com.expense_management_service.dto.response.EmployeeAdvanceBalanceResponse.OpenAdvance> others = new java.util.ArrayList<>();
         for (CashAdvance other : cashAdvanceRepository.findByEmployeeIdAndStatusIn(advance.getEmployeeId(), OPEN_BALANCE_STATUSES)) {
-            if (other.getAdvanceId().equals(advanceId)) {
-                continue;
+            if (other.getAdvanceId().equals(advanceId) || CorporateCardServiceImpl.isCardAdvance(other)) {
+                continue; // a legacy card request holds card money, not advance cash
             }
             BigDecimal owed = ledgerOutstanding(other);
             if (owed.signum() > 0) {
@@ -2211,6 +2211,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     private BigDecimal committedAmount(String employeeId, UUID excludeAdvanceId) {
         return cashAdvanceRepository.findByEmployeeIdAndStatusIn(employeeId, COMMITTED_STATUSES).stream()
                 .filter(a -> !a.getAdvanceId().equals(excludeAdvanceId))
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a)) // card requests commit no cash
                 .map(a -> a.getApprovedAmount() != null ? a.getApprovedAmount() : a.getAmount())
                 .filter(java.util.Objects::nonNull)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -2364,7 +2365,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
     private CashAdvanceExposure.Result exposureFor(CashAdvance entity, BigDecimal requested) {
         BigDecimal outstanding = BigDecimal.ZERO;
         for (CashAdvance other : cashAdvanceRepository.findByEmployeeIdAndStatusIn(entity.getEmployeeId(), OPEN_BALANCE_STATUSES)) {
-            if (!other.getAdvanceId().equals(entity.getAdvanceId())) {
+            if (!other.getAdvanceId().equals(entity.getAdvanceId()) && !CorporateCardServiceImpl.isCardAdvance(other)) {
                 outstanding = outstanding.add(ledgerOutstanding(other));
             }
         }
@@ -2474,6 +2475,11 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         BigDecimal eligible = BigDecimal.ZERO;
         BigDecimal heldTotal = BigDecimal.ZERO;
         for (CashAdvance advance : cashAdvanceRepository.findByEmployeeIdAndStatusIn(employeeId, OUTSTANDING_DISPLAY_STATUSES)) {
+            // A legacy company card request (e.g. SETTLEMENT_PENDING card overspend) is recovered in the card flow:
+            // it is never an open advance balance and can never be rolled into a new cash advance.
+            if (CorporateCardServiceImpl.isCardAdvance(advance)) {
+                continue;
+            }
             BigDecimal owed = ledgerOutstanding(advance);
             if (owed.signum() <= 0) {
                 continue;
@@ -2488,7 +2494,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
         java.util.Set<String> otherCurrencies = new java.util.TreeSet<>();
         for (CashAdvance advance : cashAdvanceRepository.findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(employeeId)) {
             BigDecimal held = advance.getCarryForwardReadyAmount();
-            if (CashAdvanceAllocationRules.holdsCarryForward(held)) {
+            if (!CorporateCardServiceImpl.isCardAdvance(advance) && CashAdvanceAllocationRules.holdsCarryForward(held)) {
                 open = open.add(held);
                 String heldCurrency = advance.getCurrency() == null ? null : advance.getCurrency().getCurrencyCode();
                 if (currencyCode != null && currencyCode.equalsIgnoreCase(heldCurrency)) {
@@ -2796,7 +2802,7 @@ public class CashAdvanceServiceImpl implements CashAdvanceService {
 
         for (CashAdvance advance : activeAdvances) {
 
-            if (advance.getAdvanceId().equals(exemptAdvanceId)) {
+            if (advance.getAdvanceId().equals(exemptAdvanceId) || CorporateCardServiceImpl.isCardAdvance(advance)) {
                 continue;
             }
             if ("OVERDUE".equalsIgnoreCase(

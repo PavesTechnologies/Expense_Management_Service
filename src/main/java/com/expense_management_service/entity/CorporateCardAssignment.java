@@ -78,6 +78,10 @@ public class CorporateCardAssignment {
     @Column(name = "trip_cash_advance_id")
     private UUID tripCashAdvanceId;
 
+    /** The company card request this card was assigned for (the card flow's own request; never a cash advance). */
+    @Column(name = "card_request_id")
+    private UUID cardRequestId;
+
     /** The day the card should be back with Finance, usually the trip end. Null when not given. */
     @Column(name = "expected_return_date")
     private LocalDate expectedReturnDate;
@@ -93,6 +97,11 @@ public class CorporateCardAssignment {
     /** True when the assignment names a trip, so the card may only be charged on that trip's report. */
     public boolean hasTrip() {
         return tripReportId != null || tripCashAdvanceId != null;
+    }
+
+    /** True when the card was assigned for a company card request (it is not tied to one report: any of the holder's reports in the held dates). */
+    public boolean hasCardRequest() {
+        return cardRequestId != null;
     }
 
     public boolean isCurrent() {

@@ -138,7 +138,10 @@ public class DashboardServiceImpl implements DashboardService {
         }
         // Open balance from the authoritative calculator (records, not the cached column), one batch for all of them.
         List<com.expense_management_service.entity.CashAdvance> openAdvances = cashAdvanceRepository.findByEmployeeIdAndStatusIn(
-                me, List.of("DISBURSED", "IN_PROGRESS", "SETTLEMENT_PENDING", "AWAITING_REIMBURSEMENT"));
+                me, List.of("DISBURSED", "IN_PROGRESS", "SETTLEMENT_PENDING", "AWAITING_REIMBURSEMENT")).stream()
+                // Legacy card requests stored as advances are card money (tracked in the card flow), not advance cash.
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a))
+                .toList();
         BigDecimal openAdvanceBalance = balanceCalculator.rawOutstandingFor(openAdvances).values().stream()
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
 

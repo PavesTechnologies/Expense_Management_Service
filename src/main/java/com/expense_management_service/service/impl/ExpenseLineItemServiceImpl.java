@@ -639,12 +639,9 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
     private void recalculateReportTotal(ExpenseReport report) {
         BigDecimal total = expenseLineItemRepository.sumBaseAmountByReportId(report.getReportId());
         report.setTotalAmount(total);
-        // Company-card lines were paid by the company, so they never enter the employee's reimbursable amount
-        // (Stage 1, S1-12). A null sum (no lines, or no repository result) falls back to the total.
-        BigDecimal reimbursableGross = expenseReportRepository.sumReimbursableBaseAmount(report.getReportId(),
-                com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
-        // On a report linked to a cash advance, company-card lines count against the advance like cash.
-        reimbursableGross = ReimbursementCalculator.grossForReport(CorporateCardServiceImpl.hasCashAdvance(report), total, reimbursableGross);
+        // Company-card lines were paid by the company, so they never enter the employee's reimbursable amount and never
+        // count against a cash advance, linked or not (corporate card flow is separate).
+        BigDecimal reimbursableGross = ReimbursementCalculator.employeePaidGross(expenseReportRepository, report);
         // Gross less cash advance adjustments (BR-TAX-013). Policy-based non-reimbursable portions
         // (e.g. personal-use exclusions) are a later Policy Management concern.
         report.setReimbursableAmount(ReimbursementCalculator.reimbursable(reimbursableGross, report.getCashAdvanceAdjustments()));

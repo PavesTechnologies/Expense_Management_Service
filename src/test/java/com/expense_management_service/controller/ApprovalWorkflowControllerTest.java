@@ -59,6 +59,9 @@ class ApprovalWorkflowControllerTest {
     private com.expense_management_service.service.PolicyViolationService policyViolationService;
 
     @MockitoBean
+    private com.expense_management_service.service.ApprovalRecordsService approvalRecordsService;
+
+    @MockitoBean
     private CurrentUserService currentUserService;
 
     @MockitoBean
@@ -73,7 +76,7 @@ class ApprovalWorkflowControllerTest {
     @Test
     void submit_returns200_forAnyAuthenticatedEmployee() throws Exception {
         UUID reportId = UUID.randomUUID();
-        when(approvalWorkflowService.submit(reportId)).thenReturn(sampleReportResponse("PENDING_APPROVAL"));
+        when(approvalWorkflowService.submit(reportId, null, null, null)).thenReturn(sampleReportResponse("PENDING_APPROVAL"));
 
         mockMvc.perform(post("/xms/approvals/{reportId}/submit", reportId)
                         .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL))))
@@ -151,7 +154,7 @@ class ApprovalWorkflowControllerTest {
         when(currentUserService.getEmployeeId()).thenReturn("5100002");
         ApprovalQueueItemResponse item =
                 new ApprovalQueueItemResponse(UUID.randomUUID(), "EXP-0001", "5100001", new BigDecimal("1000"), "INR",
-                        "Engineering", "PENDING_APPROVAL", LocalDateTime.now(), 1, List.of(), List.of(), true, null);
+                        "Engineering", "PENDING_APPROVAL", LocalDateTime.now(), 1, List.of(), List.of(), true, null, "Client visit, Pune");
         when(approvalWorkflowService.getMyQueue(eq("5100002"), any(Pageable.class)))
                 .thenReturn(new PageResponse<>(List.of(item), 0, 20, 1, 1, true, true));
 

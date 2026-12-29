@@ -45,6 +45,23 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
             String merchantName, LocalDate expenseDate, BigDecimal amount, UUID currencyId, String employeeId, ReportStatus reportStatus);
 
     /**
+     * Confirmed rule (an expense may not be claimed twice): lines of the same employee on OTHER reports that match
+     * this merchant (case-insensitive), date, amount and currency. Reports in {@code excludedStatuses} (drafts,
+     * cancelled and rejected reports) do not count as a claim.
+     */
+    @Query("select l from ExpenseLineItem l join l.report r "
+            + "where r.employeeId = :employeeId and r.reportId <> :reportId and r.reportStatus not in :excludedStatuses "
+            + "and lower(l.merchantName) = lower(:merchantName) and l.expenseDate = :expenseDate "
+            + "and l.amount = :amount and l.currency.currencyId = :currencyId")
+    List<ExpenseLineItem> findActiveClaimsDuplicating(@Param("employeeId") String employeeId,
+            @Param("reportId") UUID reportId,
+            @Param("merchantName") String merchantName,
+            @Param("expenseDate") LocalDate expenseDate,
+            @Param("amount") BigDecimal amount,
+            @Param("currencyId") UUID currencyId,
+            @Param("excludedStatuses") List<ReportStatus> excludedStatuses);
+
+    /**
      * The line item, locked for the rest of the transaction ({@code PESSIMISTIC_WRITE}), so two concurrent
      * invoice handoffs of the same line run one after the other and the second sees the first's record.
      */
@@ -96,4 +113,99 @@ public interface ExpenseLineItemRepository extends JpaRepository<ExpenseLineItem
             @Param("startDate") LocalDate startDate,
             @Param("endDate") LocalDate endDate,
             Pageable pageable);
+
+    /** True once any line names the card: such a card is closed, never deleted. */
+    boolean existsByCorporateCard_CardId(UUID cardId);
+
+    /**
+     * Latest expense date among the employee's lines charged to the card on or after {@code from}. Used so a card is
+     * never returned earlier than an expense the holder already recorded on it. Null when there are none.
+     */
+    @Query("select max(l.expenseDate) from ExpenseLineItem l where l.corporateCard.cardId = :cardId "
+            + "and l.report.employeeId = :employeeId and l.expenseDate >= :from")
+    LocalDate findLatestCardExpenseDate(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                        @Param("from") LocalDate from);
+
+    /**
+     * Where a card was charged while one employee held it: per report, the number of lines, the total (base amount,
+     * else line amount) and the first and last expense date, for lines dated {@code from}..{@code to} (inclusive).
+     * Each row: [reportId (UUID), lineCount (Long), amount (BigDecimal), firstDate (LocalDate), lastDate (LocalDate)].
+     */
+    @Query("select l.report.reportId, count(l), sum(coalesce(l.baseAmount, l.amount)), min(l.expenseDate), max(l.expenseDate) "
+            + "from ExpenseLineItem l where l.corporateCard.cardId = :cardId and l.report.employeeId = :employeeId "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to group by l.report.reportId")
+    List<Object[]> summarizeCardUsage(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                      @Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    /**
+     * Total charged on a card while one employee held it (base amount, else line amount), for lines dated
+     * {@code from}..{@code to} (inclusive). Same lines as {@link #summarizeCardUsage}, so the two always agree.
+     * Zero when nothing was charged. Used for the assignment's spending limit.
+     */
+    @Query("select coalesce(sum(coalesce(l.baseAmount, l.amount)), 0) "
+            + "from ExpenseLineItem l where l.corporateCard.cardId = :cardId and l.report.employeeId = :employeeId "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to")
+    java.math.BigDecimal sumCardSpend(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                      @Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    /**
+     * The employee's lines charged to the card, dated {@code from}..{@code to} (inclusive), that are not yet approved
+     * by both the Manager and Finance, with their report. A line counts as approved when its report is in one of
+     * {@code settledStatuses} (fully approved or later; also abandoned/rejected reports, which are no claim), or
+     * when Finance verified the line on a level that is still in force and no Manager review of it in force is
+     * anything but approved. Used to hold back the return of a card until its expenses are through approval.
+     */
+    @Query("select l from ExpenseLineItem l join fetch l.report r "
+            + "where l.corporateCard.cardId = :cardId and r.employeeId = :employeeId "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to "
+            + "and r.reportStatus not in :settledStatuses "
+            + "and not (exists (select f from FinanceVerificationReview f where f.lineItem = l "
+            + "    and f.status = com.expense_management_service.enums.FinanceVerificationStatus.VERIFIED "
+            + "    and f.levelInstance.status <> com.expense_management_service.enums.LevelInstanceStatus.CANCELLED) "
+            + "  and not exists (select m from ApprovalLineItemReview m where m.lineItem = l "
+            + "    and m.status <> com.expense_management_service.enums.LineItemReviewStatus.APPROVED "
+            + "    and m.levelInstance.status <> com.expense_management_service.enums.LevelInstanceStatus.CANCELLED)) "
+            + "order by r.reportId, l.expenseDate")
+    List<ExpenseLineItem> findUnapprovedCardLines(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                                  @Param("from") LocalDate from, @Param("to") LocalDate to,
+                                                  @Param("settledStatuses") java.util.Collection<ReportStatus> settledStatuses);
+
+    /**
+     * Everything ever charged on each card, one row per card that has lines.
+     * Each row: [cardId (UUID), lineCount (Long), amount (BigDecimal: base amount, else line amount)].
+     */
+    @Query("select l.corporateCard.cardId, count(l), sum(coalesce(l.baseAmount, l.amount)) "
+            + "from ExpenseLineItem l where l.corporateCard is not null group by l.corporateCard.cardId")
+    List<Object[]> summarizeSpendByCard();
+
+    /**
+     * Card spend per month for lines dated {@code from}..{@code to} (all card-paid lines, base amount else line amount).
+     * Each row: [year (Integer), month (Integer), amount (BigDecimal)]. Card flow dashboard only.
+     */
+    @Query("select year(l.expenseDate), month(l.expenseDate), sum(coalesce(l.baseAmount, l.amount)) "
+            + "from ExpenseLineItem l where l.corporateCard is not null "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to "
+            + "group by year(l.expenseDate), month(l.expenseDate)")
+    List<Object[]> sumCardSpendByMonth(@Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    /** The lines behind {@link #summarizeCardUsage}: every line paid with the card while one employee held it, oldest first. */
+    @Query("select l from ExpenseLineItem l join fetch l.report r left join fetch l.category left join fetch l.currency "
+            + "where l.corporateCard.cardId = :cardId and r.employeeId = :employeeId "
+            + "and l.expenseDate >= :from and l.expenseDate <= :to order by l.expenseDate asc, l.createdAt asc")
+    List<ExpenseLineItem> findCardLines(@Param("cardId") UUID cardId, @Param("employeeId") String employeeId,
+                                        @Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    /** Line items of a fiscal year's reports, except reports in {@code excluded} statuses (with the report loaded). */
+    @Query("select l from ExpenseLineItem l join fetch l.report r where r.fiscalYear = :fiscalYear and r.reportStatus not in :excluded")
+    List<ExpenseLineItem> findForBudgetUsage(@Param("fiscalYear") String fiscalYear,
+                                             @Param("excluded") java.util.Collection<ReportStatus> excluded);
+
+    /**
+     * Company card lines (a corporate card set) of a fiscal year's reports, except reports in {@code excluded} statuses,
+     * with the report and card loaded. Used for card budget spend.
+     */
+    @Query("select l from ExpenseLineItem l join fetch l.report r join fetch l.corporateCard c "
+            + "where lower(r.fiscalYear) = lower(:fiscalYear) and r.reportStatus not in :excluded")
+    List<ExpenseLineItem> findCardLinesForBudget(@Param("fiscalYear") String fiscalYear,
+                                                 @Param("excluded") java.util.Collection<ReportStatus> excluded);
 }

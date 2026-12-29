@@ -5,6 +5,7 @@ import com.expense_management_service.entity.CostCenterBudget;
 import com.expense_management_service.entity.ExpenseReport;
 
 import java.math.BigDecimal;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -33,6 +34,19 @@ public interface BudgetEncumbranceService {
      * @return the created encumbrances plus any non-blocking Cost-Center-Owner-facing warnings
      */
     BudgetEncumbranceOutcome validateAndEncumber(ExpenseReport report, int submissionCycle);
+
+    /**
+     * Same as {@link #validateAndEncumber(ExpenseReport, int)}, but when {@code allowCardOverBudget} is true a cost
+     * center may go over its budget as long as the shortfall is covered by the report's company card spend (the bank
+     * has already paid it). The cost centers that went over are listed in the outcome's {@code cardOverBudget}.
+     * Without that flag such a shortfall throws {@link #CARD_OVER_BUDGET_MESSAGE_PREFIX a reason-asking error}.
+     */
+    default BudgetEncumbranceOutcome validateAndEncumber(ExpenseReport report, int submissionCycle, boolean allowCardOverBudget) {
+        return validateAndEncumber(report, submissionCycle);
+    }
+
+    /** Start of the error message asking for a reason for company card spend over a cost center's budget. */
+    String CARD_OVER_BUDGET_MESSAGE_PREFIX = "Company card spend takes cost center";
 
     /** Releases every currently-ACTIVE encumbrance for one report/cycle - for reject, recall, cancel, and the start of a material-change restart. A no-op if none are ACTIVE. */
     void releaseActiveForCycle(UUID reportId, int submissionCycle);
@@ -66,4 +80,11 @@ public interface BudgetEncumbranceService {
      * never be left with an old encumbrance partially released and no valid new one in its place.
      */
     void reconcileForCycle(ExpenseReport report, int submissionCycle);
+
+    /** {@link #reconcileForCycle(ExpenseReport, int)} with the same card-over-budget allowance as {@code validateAndEncumber}. */
+    default List<com.expense_management_service.dto.response.CardOverBudget> reconcileForCycle(ExpenseReport report, int submissionCycle,
+                                                                                                boolean allowCardOverBudget) {
+        reconcileForCycle(report, submissionCycle);
+        return List.of();
+    }
 }

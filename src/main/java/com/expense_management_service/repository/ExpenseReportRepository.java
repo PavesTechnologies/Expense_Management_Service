@@ -16,6 +16,24 @@ import java.util.UUID;
 
 public interface ExpenseReportRepository extends JpaRepository<ExpenseReport, UUID> {
 
+    /**
+     * Sum of the base-currency amounts of a report's lines that the employee reimburses: every line except those
+     * paid with {@code excluded} (the company card). A line with no payment method yet counts as reimbursable,
+     * because submission refuses such lines anyway.
+     */
+    @Query("select coalesce(sum(l.baseAmount), 0) from ExpenseLineItem l where l.report.reportId = :reportId "
+            + "and (l.employeePaymentMethod is null or l.employeePaymentMethod <> :excluded)")
+    java.math.BigDecimal sumReimbursableBaseAmount(@Param("reportId") UUID reportId,
+            @Param("excluded") com.expense_management_service.enums.EmployeePaymentMethod excluded);
+
+    /** True when some expense report already records this payment reference. */
+    boolean existsByPaymentReference(String paymentReference);
+
+    /** The report with a row lock (PESSIMISTIC_WRITE). Used where a payment or status change must not run twice. */
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @Query("select r from ExpenseReport r where r.reportId = :id")
+    Optional<ExpenseReport> findByIdForUpdate(@Param("id") UUID id);
+
     /** Duplicate-title validation — a title only needs to be unique for one employee within one fiscal period. */
     Optional<ExpenseReport> findByEmployeeIdAndFiscalYearAndTitleIgnoreCase(
             String employeeId, String fiscalYear, String title);
@@ -38,6 +56,26 @@ public interface ExpenseReportRepository extends JpaRepository<ExpenseReport, UU
             @Param("employeeId") String employeeId,
             @Param("status") ReportStatus status,
             @Param("query") String query,
+            Pageable pageable);
+
+    /**
+     * As {@link #searchByEmployeeIdAndStatusAndQuery}, also filtered by type: {@code settlement = true} keeps reports linked
+     * to a cash advance (advance settlements), {@code false} keeps plain expense claims.
+     */
+    @Query("""
+            SELECT r FROM ExpenseReport r
+            WHERE r.employeeId = :employeeId
+              AND (:status IS NULL OR r.reportStatus = :status)
+              AND (:query IS NULL OR :query = ''
+                   OR lower(r.title) LIKE lower(concat('%', :query, '%'))
+                   OR lower(r.reportNumber) LIKE lower(concat('%', :query, '%')))
+              AND ((:settlement = true AND r.cashAdvance IS NOT NULL) OR (:settlement = false AND r.cashAdvance IS NULL))
+            """)
+    Page<ExpenseReport> searchByEmployeeIdAndStatusAndQueryAndType(
+            @Param("employeeId") String employeeId,
+            @Param("status") ReportStatus status,
+            @Param("query") String query,
+            @Param("settlement") boolean settlement,
             Pageable pageable);
 
     /**
@@ -123,4 +161,7 @@ public interface ExpenseReportRepository extends JpaRepository<ExpenseReport, UU
             Pageable pageable);
 
     List<ExpenseReport> findByEmployeeIdInAndReportStatusNot(Collection<String> employeeIds, ReportStatus reportStatus);
+
+    /** The employee's reports except those in the given statuses (e.g. the trips a corporate card can be given for). */
+    List<ExpenseReport> findByEmployeeIdAndReportStatusNotIn(String employeeId, Collection<ReportStatus> statuses);
 }

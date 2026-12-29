@@ -37,9 +37,11 @@ public class CashAdvancePayrollPosting {
     private final CashAdvanceBudgetMovements budgetMovements;
     private final CashAdvanceBalanceLedger balanceLedger;
     private final StorageService storageService;
+    private final CashAdvanceBalanceCalculator balanceCalculator;
 
-    public static BigDecimal currentBalance(CashAdvance advance) {
-        return advance.getOutstandingBalance() != null ? advance.getOutstandingBalance() : advance.getAmount();
+    /** The authoritative outstanding balance (from the records), never the cached column. */
+    public BigDecimal currentBalance(CashAdvance advance) {
+        return balanceCalculator.outstanding(advance);
     }
 
     public static int decimals(CashAdvance advance) {
@@ -66,7 +68,10 @@ public class CashAdvancePayrollPosting {
         String newStatus = balanceLedger.statusFor(advance, newBalance, decimals);
         advance.setStatus(newStatus);
         CashAdvanceBalanceRules.stampSettlement(advance, newStatus, actor);
-        budgetMovements.releaseAllocation(advance, actual);
+        // A company card request holds no cash allocation: its recovery is card spend, not budget coming back.
+        if (!CorporateCardServiceImpl.isCardAdvance(advance)) {
+            budgetMovements.releaseAllocation(advance, actual);
+        }
         cashAdvanceRepository.save(advance);
 
         repaymentRepository.save(CashAdvanceRepayment.builder()

@@ -110,7 +110,7 @@ class ApprovalWorkflowServiceImplTest {
     void setUp() {
         service = new ApprovalWorkflowServiceImpl(expenseReportRepository, approvalLevelInstanceRepository,
                 approvalAssignmentRepository, approvalLineItemReviewRepository, approvalSplitReviewRepository, policyViolationRepository,
-                new com.expense_management_service.service.impl.CashAdvanceBalanceLedger(org.mockito.Mockito.mock(com.expense_management_service.repository.AuditLogRepository.class), org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)),
+                new com.expense_management_service.service.impl.CashAdvanceBalanceLedger(org.mockito.Mockito.mock(com.expense_management_service.repository.AuditLogRepository.class), TestBalanceCalculators.storedCache(), org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)),
                 approvalFlowResolutionService, approverSourceResolver, chainCorrectnessService, budgetEncumbranceService, delegationService,
                 policyEvaluationGateway, approvalEventPublisher, slaPolicyService,
                 new com.expense_management_service.mapper.PolicyViolationMapper(),
@@ -401,6 +401,40 @@ class ApprovalWorkflowServiceImplTest {
     }
 
     @Test
+    void submit_allowsAnOverdueReportWhenTheEmployeeGivesALateReason() {
+        ExpenseReport report = draftReport();
+        report.setTripEndDate(java.time.LocalDate.now().minusDays(60));
+        stubSuccessfulSubmitFlow(report);
+
+        var response = service.submit(reportId, "  Was travelling for another client and could not file on time  ");
+
+        assertThat(response.reportStatus()).isEqualTo(ReportStatus.PENDING_APPROVAL.name());
+        assertThat(report.getLateSubmissionReason()).isEqualTo("Was travelling for another client and could not file on time");
+    }
+
+    @Test
+    void submit_refusesAnOverdueReportWhenTheLateReasonIsTooShort() {
+        ExpenseReport report = draftReport();
+        report.setTripEndDate(java.time.LocalDate.now().minusDays(60));
+        stubSuccessfulSubmitFlow(report);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.submit(reportId, "late"))
+                .isInstanceOf(com.expense_management_service.common.exception.BusinessRuleViolationException.class)
+                .hasMessageContaining("Give a reason for the late submission");
+        assertThat(report.getLateSubmissionReason()).isNull();
+    }
+
+    @Test
+    void submit_ignoresALateReasonWhenTheReportIsOnTime() {
+        ExpenseReport report = draftReport();
+        stubSuccessfulSubmitFlow(report);
+
+        service.submit(reportId, "No delay at all, just testing the field");
+
+        assertThat(report.getLateSubmissionReason()).isNull();
+    }
+
+    @Test
     void submit_materializesChainAndActivatesFirstLevel() {
         ExpenseReport report = draftReport();
         when(expenseReportRepository.findById(reportId)).thenReturn(Optional.of(report));
@@ -618,7 +652,7 @@ class ApprovalWorkflowServiceImplTest {
 
         ApprovalWorkflowServiceImpl serviceWithFinance = new ApprovalWorkflowServiceImpl(expenseReportRepository, approvalLevelInstanceRepository,
                 approvalAssignmentRepository, approvalLineItemReviewRepository, approvalSplitReviewRepository, policyViolationRepository,
-                new com.expense_management_service.service.impl.CashAdvanceBalanceLedger(org.mockito.Mockito.mock(com.expense_management_service.repository.AuditLogRepository.class), org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)),
+                new com.expense_management_service.service.impl.CashAdvanceBalanceLedger(org.mockito.Mockito.mock(com.expense_management_service.repository.AuditLogRepository.class), TestBalanceCalculators.storedCache(), org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)),
                 approvalFlowResolutionService, approverSourceResolver, chainCorrectnessService, budgetEncumbranceService, delegationService,
                 policyEvaluationGateway, approvalEventPublisher, slaPolicyService,
                 new com.expense_management_service.mapper.PolicyViolationMapper(),
@@ -667,7 +701,7 @@ class ApprovalWorkflowServiceImplTest {
 
         ApprovalWorkflowServiceImpl serviceWithFinance = new ApprovalWorkflowServiceImpl(expenseReportRepository, approvalLevelInstanceRepository,
                 approvalAssignmentRepository, approvalLineItemReviewRepository, approvalSplitReviewRepository, policyViolationRepository,
-                new com.expense_management_service.service.impl.CashAdvanceBalanceLedger(org.mockito.Mockito.mock(com.expense_management_service.repository.AuditLogRepository.class), org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)),
+                new com.expense_management_service.service.impl.CashAdvanceBalanceLedger(org.mockito.Mockito.mock(com.expense_management_service.repository.AuditLogRepository.class), TestBalanceCalculators.storedCache(), org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)),
                 approvalFlowResolutionService, approverSourceResolver, chainCorrectnessService, budgetEncumbranceService, delegationService,
                 policyEvaluationGateway, approvalEventPublisher, slaPolicyService,
                 new com.expense_management_service.mapper.PolicyViolationMapper(),
@@ -712,7 +746,7 @@ class ApprovalWorkflowServiceImplTest {
 
         ApprovalWorkflowServiceImpl serviceWithFinance = new ApprovalWorkflowServiceImpl(expenseReportRepository, approvalLevelInstanceRepository,
                 approvalAssignmentRepository, approvalLineItemReviewRepository, approvalSplitReviewRepository, policyViolationRepository,
-                new com.expense_management_service.service.impl.CashAdvanceBalanceLedger(org.mockito.Mockito.mock(com.expense_management_service.repository.AuditLogRepository.class), org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)),
+                new com.expense_management_service.service.impl.CashAdvanceBalanceLedger(org.mockito.Mockito.mock(com.expense_management_service.repository.AuditLogRepository.class), TestBalanceCalculators.storedCache(), org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)),
                 approvalFlowResolutionService, approverSourceResolver, chainCorrectnessService, budgetEncumbranceService, delegationService,
                 policyEvaluationGateway, approvalEventPublisher, slaPolicyService,
                 new com.expense_management_service.mapper.PolicyViolationMapper(),
@@ -882,7 +916,48 @@ class ApprovalWorkflowServiceImplTest {
 
         assertThatThrownBy(() -> service.recall(reportId, submitterId))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("already completed");
+                .hasMessageContaining("already been reviewed");
+    }
+
+    @Test
+    void recall_blocked_afterApproverFlagsALine() {
+        submittedReport();
+        service.reviewLineItem(reportId, lineItemId, approverId,
+                new LineItemReviewRequest(LineItemReviewStatus.NEEDS_CORRECTION, "Attach the itemised bill"));
+
+        assertThatThrownBy(() -> service.recall(reportId, submitterId))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("already been reviewed");
+    }
+
+    @Test
+    void cancel_blocked_afterApproverFlagsALine() {
+        submittedReport();
+        service.reviewLineItem(reportId, lineItemId, approverId,
+                new LineItemReviewRequest(LineItemReviewStatus.NEEDS_CORRECTION, "Attach the itemised bill"));
+
+        assertThatThrownBy(() -> service.cancel(reportId, submitterId))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("already been reviewed");
+    }
+
+    @Test
+    void cancel_allowed_whilePendingApproval_andNoApproverHasReviewed() {
+        submittedReport();
+
+        ExpenseReportResponse response = service.cancel(reportId, submitterId);
+
+        assertThat(response.reportStatus()).isEqualTo(ReportStatus.CANCELLED.name());
+    }
+
+    @Test
+    void reviewLineItem_blocked_forTheReportsOwner() {
+        submittedReport();
+
+        assertThatThrownBy(() -> service.reviewLineItem(reportId, lineItemId, submitterId,
+                new LineItemReviewRequest(LineItemReviewStatus.APPROVED, null)))
+                .isInstanceOf(org.springframework.security.access.AccessDeniedException.class)
+                .hasMessageContaining("your own expense report");
     }
 
     @Test
@@ -947,6 +1022,38 @@ class ApprovalWorkflowServiceImplTest {
                 List.of(com.expense_management_service.entity.PolicyViolation.builder().build()));
 
         assertThatThrownBy(() -> service.bulkApprove(reportId, approverId)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void bulkApprove_withAJustification_authorizesEachOpenViolation_andApprovesEveryLine() {
+        submittedReport();
+        com.expense_management_service.entity.ExpenseLineItem line = com.expense_management_service.entity.ExpenseLineItem.builder()
+                .lineItemId(UUID.randomUUID()).build();
+        com.expense_management_service.entity.PolicyViolation open = com.expense_management_service.entity.PolicyViolation.builder()
+                .violationId(UUID.randomUUID()).lineItem(line).build();
+        com.expense_management_service.entity.PolicyViolation alreadyAuthorized = com.expense_management_service.entity.PolicyViolation.builder()
+                .violationId(UUID.randomUUID()).lineItem(line).approverJustifiedAt(java.time.LocalDateTime.now()).build();
+        when(policyViolationRepository.findByLineItem_Report_ReportId(reportId)).thenReturn(List.of(open, alreadyAuthorized));
+        var violations = org.mockito.Mockito.mock(com.expense_management_service.service.PolicyViolationService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "policyViolationService", violations);
+
+        ExpenseReportResponse response = service.bulkApprove(reportId, approverId, "Client lunch agreed with the project lead");
+
+        // Only the violation not yet authorized gets the approver's exception; the report is then approved.
+        verify(violations).approveException(eq(reportId), eq(line.getLineItemId()), eq(open.getViolationId()), eq(approverId),
+                org.mockito.ArgumentMatchers.argThat(r -> r.justification().equals("Client lunch agreed with the project lead")));
+        verify(violations, never()).approveException(any(), any(), eq(alreadyAuthorized.getViolationId()), any(), any());
+        assertThat(response.reportStatus()).isEqualTo(ReportStatus.APPROVED.name());
+    }
+
+    @Test
+    void bulkApprove_withViolationsAndNoJustification_isRefused_andSaysWhy() {
+        submittedReport();
+        when(policyViolationRepository.findByLineItem_Report_ReportId(reportId)).thenReturn(
+                List.of(com.expense_management_service.entity.PolicyViolation.builder().build()));
+
+        assertThatThrownBy(() -> service.bulkApprove(reportId, approverId, "  "))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("justification");
     }
 
     @Test
@@ -1797,5 +1904,85 @@ class ApprovalWorkflowServiceImplTest {
 
         assertThat(savedReviews).allMatch(r -> r.getStatus() == LineItemReviewStatus.APPROVED);
         assertThat(savedSplitReviews).allMatch(r -> r.getStatus() == LineItemReviewStatus.PENDING);
+    }
+
+    // ---------------------------------------------------------------- company-card lines never touch a cash advance
+
+    /**
+     * Approves a report linked to a disbursed 5,000 advance and returns the offsets saved. {@code employeePaid} is what
+     * the repository reports for the non-card lines; the report total also holds {@code card} on the company card.
+     */
+    private List<com.expense_management_service.entity.CashAdvanceAdjustment> approveLinkedReport(
+            ExpenseReport report, String employeePaid) {
+        com.expense_management_service.entity.Currency inr = com.expense_management_service.entity.Currency.builder()
+                .currencyCode("INR").currencyName("Rupee").decimalPlaces(2).build();
+        com.expense_management_service.entity.CashAdvance advance = com.expense_management_service.entity.CashAdvance.builder()
+                .advanceId(UUID.randomUUID()).employeeId(submitterId).amount(new java.math.BigDecimal("5000"))
+                .currency(inr).status("DISBURSED").requestType("NEW_ADVANCE")
+                .disbursedAt(java.time.LocalDateTime.now().minusDays(3)).build();
+        report.setCashAdvance(advance);
+
+        com.expense_management_service.repository.CashAdvanceAdjustmentRepository adjustments =
+                org.mockito.Mockito.mock(com.expense_management_service.repository.CashAdvanceAdjustmentRepository.class);
+        com.expense_management_service.repository.CashAdvanceRepository advances =
+                org.mockito.Mockito.mock(com.expense_management_service.repository.CashAdvanceRepository.class);
+        List<com.expense_management_service.entity.CashAdvanceAdjustment> saved = new ArrayList<>();
+        when(adjustments.save(any())).thenAnswer(inv -> {
+            com.expense_management_service.entity.CashAdvanceAdjustment a = inv.getArgument(0);
+            if (!saved.contains(a)) saved.add(a);
+            return a;
+        });
+        when(adjustments.findByReport_ReportId(report.getReportId())).thenAnswer(inv -> new ArrayList<>(saved));
+        when(adjustments.findByCashAdvance_AdvanceId(advance.getAdvanceId())).thenAnswer(inv -> new ArrayList<>(saved));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "cashAdvanceAdjustmentRepository", adjustments);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "cashAdvanceRepository", advances);
+        when(expenseReportRepository.sumReimbursableBaseAmount(report.getReportId(),
+                com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD))
+                .thenReturn(new java.math.BigDecimal(employeePaid));
+        when(expenseReportRepository.save(any(ExpenseReport.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "completeReport", report);
+        return saved;
+    }
+
+    private ExpenseReport linkedReport(String cardAmount, String cashAmount) {
+        List<ExpenseLineItem> lines = new ArrayList<>();
+        java.math.BigDecimal total = java.math.BigDecimal.ZERO;
+        if (cardAmount != null) {
+            lines.add(ExpenseLineItem.builder().baseAmount(new java.math.BigDecimal(cardAmount))
+                    .employeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD).build());
+            total = total.add(new java.math.BigDecimal(cardAmount));
+        }
+        if (cashAmount != null) {
+            lines.add(ExpenseLineItem.builder().baseAmount(new java.math.BigDecimal(cashAmount))
+                    .employeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.CASH).build());
+            total = total.add(new java.math.BigDecimal(cashAmount));
+        }
+        return ExpenseReport.builder().reportId(UUID.randomUUID()).reportNumber("ER-CARD").employeeId(submitterId)
+                .reportStatus(ReportStatus.PENDING_APPROVAL).totalAmount(total).expenseLineItems(lines).build();
+    }
+
+    /** Only company-card lines on a report linked to an advance: no offset on the advance, nothing reimbursed. */
+    @Test
+    void completeReport_companyCardLinesOnALinkedReport_createNoAdvanceOffset_andAreNotReimbursed() {
+        ExpenseReport report = linkedReport("2840", null);
+
+        List<com.expense_management_service.entity.CashAdvanceAdjustment> offsets = approveLinkedReport(report, "0");
+
+        assertThat(offsets).isEmpty();
+        assertThat(report.getReimbursableAmount()).isEqualByComparingTo("0");
+    }
+
+    /** Card and cash lines on the same linked report: only the employee-paid 1,000 is set against the advance. */
+    @Test
+    void completeReport_onlyEmployeePaidLinesAreSetAgainstTheLinkedAdvance() {
+        ExpenseReport report = linkedReport("2840", "1000");
+
+        List<com.expense_management_service.entity.CashAdvanceAdjustment> offsets = approveLinkedReport(report, "1000");
+
+        assertThat(offsets).hasSize(1);
+        assertThat(offsets.get(0).getAdjustedAmount()).isEqualByComparingTo("1000");
+        // The card's 2,840 is neither taken from the advance nor paid to the employee.
+        assertThat(report.getReimbursableAmount()).isEqualByComparingTo("0");
     }
 }

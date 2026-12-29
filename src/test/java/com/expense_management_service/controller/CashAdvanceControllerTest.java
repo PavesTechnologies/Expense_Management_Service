@@ -36,6 +36,7 @@ import static com.expense_management_service.security.RoleConstants.ROLE_ADMIN;
 import static com.expense_management_service.security.RoleConstants.ROLE_FINANCE;
 import static com.expense_management_service.security.RoleConstants.ROLE_GENERAL;
 import static com.expense_management_service.security.RoleConstants.ROLE_MANAGER;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
@@ -365,5 +366,71 @@ class CashAdvanceControllerTest {
                 .andExpect(jsonPath("$.success").value(true))
                 .andExpect(jsonPath("$.data.content[0].status").value("APPROVED"))
                 .andExpect(jsonPath("$.data.totalElements").value(1));
+    }
+
+    // ---------------------------------------------------------------- Slice 1: preview and profile
+
+    @Test
+    void preview_returns400_forAnAmountThatIsNotPositive() throws Exception {
+        mockMvc.perform(post("/xms/employee/cash-advances/preview")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL)))
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content("{\"requestType\":\"COMPLETE_NEW\",\"amount\":-5}"))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(cashAdvanceService);
+    }
+
+    @Test
+    void preview_returns400_forAnUnknownRequestType() throws Exception {
+        mockMvc.perform(post("/xms/employee/cash-advances/preview")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL)))
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content("{\"requestType\":\"SOMETHING_ELSE\",\"amount\":4000}"))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(cashAdvanceService);
+    }
+
+    @Test
+    void myProfile_returns200_withTheEmployeeIdentity_andNoRawIdAsDepartment() throws Exception {
+        com.expense_management_service.dto.response.EmployeeProfileResponse profile =
+                new com.expense_management_service.dto.response.EmployeeProfileResponse(
+                        "EMP001", "Ravi Menon", "MGR001", "Anita Rao", null, null);
+        when(cashAdvanceService.myProfile()).thenReturn(profile);
+
+        mockMvc.perform(get("/xms/employee/cash-advances/my-profile")
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.employeeId").value("EMP001"))
+                .andExpect(jsonPath("$.data.fullName").value("Ravi Menon"))
+                .andExpect(jsonPath("$.data.managerName").value("Anita Rao"))
+                .andExpect(jsonPath("$.data.departmentName").doesNotExist());
+    }
+
+    @Test
+    void myProfile_isNotAvailableWithoutSignIn() throws Exception {
+        mockMvc.perform(get("/xms/employee/cash-advances/my-profile"))
+                .andExpect(status().isUnauthorized());
+        verifyNoInteractions(cashAdvanceService);
+    }
+
+    // ---------------------------------------------------------------- Slice 3: Finance allocation approval
+
+    @Test
+    void getApprovalTrail_returns200_withRecordedDecisions() throws Exception {
+        LocalDateTime at = LocalDateTime.of(2026, 11, 20, 10, 30);
+        when(cashAdvanceService.getApprovalTrail(advanceId)).thenReturn(List.of(
+                new com.expense_management_service.dto.response.CashAdvanceApprovalStepResponse(
+                        "SUBMITTED", "DRAFT", "SUBMITTED", "EMP001", at, null),
+                new com.expense_management_service.dto.response.CashAdvanceApprovalStepResponse(
+                        "APPROVED", "SUBMITTED", "PENDING_FINANCE_APPROVAL", "MGR001", at.plusHours(1), null)));
+
+        mockMvc.perform(get("/xms/employee/cash-advances/{advanceId}/approval-trail", advanceId)
+                        .with(jwt().authorities(new SimpleGrantedAuthority(ROLE_GENERAL))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data[1].action").value("APPROVED"))
+                .andExpect(jsonPath("$.data[1].fromStatus").value("SUBMITTED"))
+                .andExpect(jsonPath("$.data[1].toStatus").value("PENDING_FINANCE_APPROVAL"))
+                .andExpect(jsonPath("$.data[1].performedBy").value("MGR001"));
     }
 }

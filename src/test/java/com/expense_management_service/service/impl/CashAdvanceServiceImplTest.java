@@ -52,8 +52,10 @@ import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 
+import java.time.LocalDateTime;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
@@ -61,6 +63,7 @@ import static org.mockito.Mockito.*;
 class CashAdvanceServiceImplTest {
     @org.mockito.Mock private CashAdvanceBudgetMovements cashAdvanceBudgetMovements;
     @org.mockito.Mock private CashAdvanceRecoveryService cashAdvanceRecoveryService;
+    @org.mockito.Mock private CashAdvanceBalanceCalculator balanceCalculator;
 
     @Mock
     private CashAdvanceRepository cashAdvanceRepository;
@@ -123,6 +126,7 @@ class CashAdvanceServiceImplTest {
 
     @BeforeEach
     void stubLedgerStatus() {
+        TestBalanceCalculators.stubStoredCache(balanceCalculator);
         // The real status rule, so the advance's status is still derived from its balance here
         lenient().when(cashAdvanceBalanceLedger.statusFor(any(), any(), anyInt()))
                 .thenAnswer(inv -> CashAdvanceBalanceRules.statusAfterBalance(inv.<BigDecimal>getArgument(1), inv.<Integer>getArgument(2)));
@@ -145,6 +149,33 @@ class CashAdvanceServiceImplTest {
                 .currencyName("US Dollar")
                 .symbol("$")
                 .build();
+    }
+
+    @Test
+    void create_isNotRefusedBecauseAnEarlierAdvanceIsOverdue_itIsRoutedToFinanceInstead() {
+        CashAdvanceRequest request = new CashAdvanceRequest(
+                new BigDecimal("500.00"), currencyId, null, new BigDecimal("500.00"), "Travel expenses",
+                null, null, LocalDate.now().plusDays(10), LocalDate.now().plusDays(10), null, null,
+                com.expense_management_service.enums.CashAdvanceRequestType.COMPLETE_NEW, null,
+                "Client needs a separate trip while the earlier advance is being settled");
+        EmployeeCache employeeCache = EmployeeCache.builder().employeeId("EMP001").managerEmployeeId("MGR001").build();
+        CashAdvance overdue = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId("EMP001")
+                .amount(new BigDecimal("3000")).status("OVERDUE")
+                .settlementDueDate(LocalDate.now().minusDays(20)).build();
+
+        when(currencyRepository.findById(currencyId)).thenReturn(Optional.of(testCurrency));
+        when(currentUserService.getEmployeeId()).thenReturn("EMP001");
+        when(employeeCacheRepository.findByEmployeeId("EMP001")).thenReturn(Optional.of(employeeCache));
+        when(cashAdvanceRepository.findByEmployeeIdAndStatusIn(eq("EMP001"), anyList())).thenReturn(List.of(overdue));
+        when(balanceCalculator.outstanding(overdue)).thenReturn(new BigDecimal("3000"));
+        when(cashAdvanceRepository.save(any(CashAdvance.class))).thenAnswer(invocation -> {
+            CashAdvance saved = invocation.getArgument(0);
+            saved.setAdvanceId(advanceId);
+            return saved;
+        });
+
+        CashAdvanceResponse response = assertDoesNotThrow(() -> cashAdvanceService.create(request));
+        assertEquals("DRAFT", response.status());
     }
 
     @Test
@@ -243,6 +274,43 @@ class CashAdvanceServiceImplTest {
     }
 
     @Test
+    void submit_isRefused_whenSettlementDateIsBeforeTheTripEnds() {
+        CashAdvance advance = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("1500.00"))
+                .currency(testCurrency)
+                .expectedTripStartDate(LocalDate.now().plusDays(2))
+                .expectedTripEndDate(LocalDate.now().plusDays(20))
+                .settlementDueDate(LocalDate.now().plusDays(3))
+                .status("DRAFT")
+                .build();
+        when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
+
+        BusinessRuleViolationException ex =
+                assertThrows(BusinessRuleViolationException.class, () -> cashAdvanceService.submit(advanceId));
+        assertTrue(ex.getMessage().contains("after the trip ends"));
+        verify(cashAdvanceRepository, never()).save(any(CashAdvance.class));
+    }
+
+    @Test
+    void submit_isRefused_whenSettlementDateIsTheTripEndDay() {
+        LocalDate tripEnd = LocalDate.now().plusDays(10);
+        CashAdvance advance = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("1500.00"))
+                .currency(testCurrency)
+                .expectedTripEndDate(tripEnd)
+                .settlementDueDate(tripEnd)
+                .status("DRAFT")
+                .build();
+        when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
+
+        assertThrows(BusinessRuleViolationException.class, () -> cashAdvanceService.submit(advanceId));
+    }
+
+    @Test
     void approve_shouldChangeStatusToPendingFinanceApprovalWhenManagerApproves() {
         CashAdvance advance = CashAdvance.builder()
                 .advanceId(advanceId)
@@ -292,6 +360,22 @@ class CashAdvanceServiceImplTest {
     }
 
     @Test
+    void disburse_isRefused_whileACarryForwardProposalIntoTheAdvanceIsStillPending() {
+        CashAdvance advance = approvedAdvance();
+        when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
+        doThrow(new BusinessRuleViolationException("A carry-forward into this advance is waiting for approval"))
+                .when(carryForwardService).assertNoPendingProposalInto(advanceId);
+
+        assertThrows(BusinessRuleViolationException.class,
+                () -> cashAdvanceService.disburse(advanceId, "FIN001", bankTransfer()));
+
+        verify(carryForwardService).assertNoPendingProposalInto(advanceId);
+        assertEquals("APPROVED", advance.getStatus());
+        assertNull(advance.getDisbursementMode());
+        verify(cashAdvanceRepository, never()).save(any(CashAdvance.class));
+    }
+
+    @Test
     void disburse_shouldChangeStatusToDisbursed() {
         CashAdvance advance = CashAdvance.builder()
                 .advanceId(advanceId)
@@ -306,6 +390,40 @@ class CashAdvanceServiceImplTest {
 
         assertEquals("IN_PROGRESS", response.status());
         assertEquals(new BigDecimal("1000.00"), response.outstandingBalance());
+    }
+
+    @Test
+    void disburse_acceptsAnApprovedAdvanceWronglyMarkedOverdueBeforePayment() {
+        CashAdvance advance = CashAdvance.builder()
+                .advanceId(advanceId)
+                .amount(new BigDecimal("2500.00"))
+                .status("OVERDUE")
+                .build();
+        when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
+        when(cashAdvanceRepository.save(any(CashAdvance.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc("CashAdvance", advanceId))
+                .thenReturn(List.of(com.expense_management_service.entity.AuditLog.builder()
+                        .action("OVERDUE_MARKED").oldValue("APPROVED").newValue("OVERDUE").build()));
+
+        CashAdvanceResponse response = cashAdvanceService.disburse(advanceId, "FIN001", bankTransfer());
+
+        assertEquals("IN_PROGRESS", response.status());
+    }
+
+    @Test
+    void disburse_refusesAnOverdueAdvanceThatWasNotApprovedBeforeIt() {
+        CashAdvance advance = CashAdvance.builder()
+                .advanceId(advanceId)
+                .amount(new BigDecimal("2500.00"))
+                .status("OVERDUE")
+                .build();
+        when(cashAdvanceRepository.findById(advanceId)).thenReturn(Optional.of(advance));
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc("CashAdvance", advanceId))
+                .thenReturn(List.of());
+
+        org.junit.jupiter.api.Assertions.assertThrows(
+                com.expense_management_service.common.exception.BusinessRuleViolationException.class,
+                () -> cashAdvanceService.disburse(advanceId, "FIN001", bankTransfer()));
     }
 
     @Test
@@ -695,23 +813,109 @@ class CashAdvanceServiceImplTest {
     }
 
     @Test
-    void processOverdueAdvances_shouldMarkOverdueAdvancesPastDueDate() {
-        CashAdvance pastDueAdvance = CashAdvance.builder()
+    void processOverdueAdvances_shouldMarkOverdueAdvancesPastTheExpenseWindow() {
+        CashAdvance pastWindow = CashAdvance.builder()
                 .advanceId(advanceId)
                 .employeeId("EMP001")
                 .amount(new BigDecimal("500.00"))
                 .outstandingBalance(new BigDecimal("500.00"))
+                .disbursedAt(LocalDateTime.now().minusDays(60))
+                .status("DISBURSED")
+                .build();
+
+        when(cashAdvanceRepository.findByStatusIn(anyList())).thenReturn(List.of(pastWindow));
+        doAnswer(inv -> {
+            CashAdvance a = inv.getArgument(0);
+            a.setStatus("OVERDUE");
+            return null;
+        }).when(cashAdvanceBalanceLedger).refreshStatus(eq(pastWindow), anyString(), anyString());
+
+        cashAdvanceService.processOverdueAdvances();
+
+        assertEquals("OVERDUE", pastWindow.getStatus());
+        verify(cashAdvanceRepository).save(pastWindow);
+        verify(approvalEventPublisher).publish(eq("CASH_ADVANCE_OVERDUE"), eq(advanceId), anyString());
+    }
+
+    @Test
+    void processOverdueAdvances_restoresAnAdvanceMarkedOverdueBeforeItWasDisbursed() {
+        CashAdvance neverPaid = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("2500.00"))
+                .approvedAmount(new BigDecimal("2500.00"))
+                .status("OVERDUE")
+                .build();
+        when(cashAdvanceRepository.findByStatusIn(List.of("OVERDUE"))).thenReturn(List.of(neverPaid));
+        when(auditLogRepository.findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc("CashAdvance", advanceId))
+                .thenReturn(List.of(com.expense_management_service.entity.AuditLog.builder()
+                        .action("OVERDUE_MARKED").oldValue("APPROVED").newValue("OVERDUE").build()));
+
+        cashAdvanceService.processOverdueAdvances();
+
+        assertEquals("APPROVED", neverPaid.getStatus());
+        verify(cashAdvanceRepository).save(neverPaid);
+        verify(auditLogRepository).save(org.mockito.ArgumentMatchers.argThat(a ->
+                "OVERDUE_CLEARED".equals(a.getAction()) && "APPROVED".equals(a.getNewValue())));
+    }
+
+    @Test
+    void processOverdueAdvances_keepsAPaidOutAdvanceOverdue() {
+        CashAdvance paidOut = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("2500.00"))
+                .disbursedAt(LocalDateTime.now().minusDays(60))
+                .status("OVERDUE")
+                .build();
+        when(cashAdvanceRepository.findByStatusIn(List.of("OVERDUE"))).thenReturn(List.of(paidOut));
+
+        cashAdvanceService.processOverdueAdvances();
+
+        assertEquals("OVERDUE", paidOut.getStatus());
+        verify(auditLogRepository, org.mockito.Mockito.never())
+                .findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc("CashAdvance", advanceId);
+    }
+
+    @Test
+    void processOverdueAdvances_ignoresAnAdvanceStillInsideTheExpenseWindow_evenIfTheSettlementDateHasPassed() {
+        CashAdvance inWindow = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("500.00"))
+                .outstandingBalance(new BigDecimal("500.00"))
+                .disbursedAt(LocalDateTime.now().minusDays(5))
                 .settlementDueDate(LocalDate.now().minusDays(2))
                 .status("DISBURSED")
                 .build();
 
-        when(cashAdvanceRepository.findByStatusIn(anyList())).thenReturn(List.of(pastDueAdvance));
+        when(cashAdvanceRepository.findByStatusIn(anyList())).thenReturn(List.of(inWindow));
 
         cashAdvanceService.processOverdueAdvances();
 
-        assertEquals("OVERDUE", pastDueAdvance.getStatus());
-        verify(cashAdvanceRepository).save(pastDueAdvance);
-        verify(approvalEventPublisher).publish(eq("CASH_ADVANCE_OVERDUE"), eq(advanceId), anyString());
+        assertEquals("DISBURSED", inWindow.getStatus());
+        verify(cashAdvanceBalanceLedger, never()).refreshStatus(any(), anyString(), anyString());
+        verify(approvalEventPublisher, never()).publish(anyString(), any(), anyString());
+    }
+
+    @Test
+    void processOverdueAdvances_usesTheConfiguredExpenseWindow_notAFixedThirtyDays() {
+        org.springframework.test.util.ReflectionTestUtils.setField(cashAdvanceService, "overdueWindowDays", 45);
+        CashAdvance fortyDaysOut = CashAdvance.builder()
+                .advanceId(advanceId)
+                .employeeId("EMP001")
+                .amount(new BigDecimal("500.00"))
+                .outstandingBalance(new BigDecimal("500.00"))
+                .disbursedAt(LocalDateTime.now().minusDays(40))
+                .status("DISBURSED")
+                .build();
+
+        when(cashAdvanceRepository.findByStatusIn(anyList())).thenReturn(List.of(fortyDaysOut));
+
+        cashAdvanceService.processOverdueAdvances();
+
+        assertEquals("DISBURSED", fortyDaysOut.getStatus());
+        verify(cashAdvanceBalanceLedger, never()).refreshStatus(any(), anyString(), anyString());
     }
 
     @Test

@@ -153,6 +153,18 @@ public class ExpenseLineItem {
     @Column(name = "supplier_gstin", length = 15)
     private String supplierGstin;
 
+    /** GST return month (yyyy-MM, GSTR-3B) this line's input tax credit was claimed in; null = not claimed yet. */
+    @Column(name = "itc_claim_period", length = 7)
+    private String itcClaimPeriod;
+
+    /** When Finance marked the credit as claimed. */
+    @Column(name = "itc_claimed_at")
+    private java.time.LocalDateTime itcClaimedAt;
+
+    /** Employee ID of the Finance user who marked it claimed. */
+    @Column(name = "itc_claimed_by", length = 50)
+    private String itcClaimedBy;
+
     @Enumerated(EnumType.STRING)
     @Column(name = "tax_validation_status", length = 32)
     private TaxValidationStatus taxValidationStatus;
@@ -184,6 +196,20 @@ public class ExpenseLineItem {
 
     @Column(name = "client_billable")
     private Boolean clientBillable;
+
+    /** How the employee originally paid (cash, personal card, UPI, company card, other). Required before the report is submitted. */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "employee_payment_method", length = 32)
+    private com.expense_management_service.enums.EmployeePaymentMethod employeePaymentMethod;
+
+    /**
+     * The corporate card used, when {@link #employeePaymentMethod} is {@code COMPANY_CARD}; null otherwise. The report
+     * owner must have held this card on {@link #expenseDate} (see {@code CorporateCardServiceImpl.resolveCardForLine}).
+     */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "corporate_card_id")
+    @ToString.Exclude
+    private CorporateCard corporateCard;
 
     /**
      * Frozen snapshot of the RMS client resolved for {@link #project} at the moment this line

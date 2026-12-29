@@ -8,12 +8,18 @@ import com.expense_management_service.security.CurrentUserService;
 import com.expense_management_service.dto.request.ApproverExceptionRequest;
 import com.expense_management_service.dto.request.LineItemReviewRequest;
 import com.expense_management_service.dto.request.RejectReportRequest;
+import com.expense_management_service.dto.response.ApprovalRecordResponse;
+import com.expense_management_service.service.ApprovalRecordsService;
+import java.util.Set;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
 import com.expense_management_service.dto.response.ApprovalQueueItemResponse;
 import com.expense_management_service.dto.response.ApprovalStatusResponse;
 import com.expense_management_service.dto.response.ExpenseReportResponse;
 import com.expense_management_service.dto.response.LineItemReviewResponse;
 import com.expense_management_service.dto.response.PageResponse;
 import com.expense_management_service.dto.response.PolicyWarningResponse;
+import com.expense_management_service.dto.response.SplitReviewResponse;
 import com.expense_management_service.service.ApprovalWorkflowService;
 import com.expense_management_service.service.PolicyViolationService;
 import jakarta.validation.Valid;
@@ -37,10 +43,23 @@ public class ApprovalWorkflowController {
     private final ApprovalWorkflowService approvalWorkflowService;
     private final PolicyViolationService policyViolationService;
     private final CurrentUserService currentUserService;
+    private final ApprovalRecordsService approvalRecordsService;
 
     @PostMapping("/{reportId}/submit")
-    public ApiResponse<ExpenseReportResponse> submit(@PathVariable UUID reportId) {
-        return ApiResponse.success("Report submitted for approval", approvalWorkflowService.submit(reportId));
+    public ApiResponse<ExpenseReportResponse> submit(@PathVariable UUID reportId,
+            @RequestBody(required = false) @jakarta.validation.Valid com.expense_management_service.dto.request.SubmitReportRequest body) {
+        String lateReason = body != null ? body.lateSubmissionReason() : null;
+        String overLimitReason = body != null ? body.overLimitReason() : null;
+        String overBudgetReason = body != null ? body.overBudgetReason() : null;
+        return ApiResponse.success("Report submitted for approval", approvalWorkflowService.submit(reportId, lateReason, overLimitReason, overBudgetReason));
+    }
+
+    /** Owner-only (checked in the service): change the reason for going over the company card's trip limit. */
+    @PutMapping("/{reportId}/over-limit-reason")
+    public ApiResponse<String> updateOverLimitReason(@PathVariable UUID reportId,
+            @RequestBody @jakarta.validation.Valid com.expense_management_service.dto.request.OverLimitReasonRequest body) {
+        return ApiResponse.success("Reason updated",
+                approvalWorkflowService.updateOverLimitReason(reportId, currentUserService.getEmployeeId(), body.overLimitReason()));
     }
 
     @PostMapping("/{reportId}/recall")
@@ -88,8 +107,12 @@ public class ApprovalWorkflowController {
     }
 
     @PostMapping("/{reportId}/bulk-approve")
-    public ApiResponse<ExpenseReportResponse> bulkApprove(@PathVariable UUID reportId) {
-        return ApiResponse.success("Report bulk-approved", approvalWorkflowService.bulkApprove(reportId, currentUserService.getEmployeeId()));
+    public ApiResponse<ExpenseReportResponse> bulkApprove(@PathVariable UUID reportId,
+                                                         @RequestBody(required = false) java.util.Map<String, String> body) {
+        // Optional {"justification": "..."}: needed only when lines have policy violations, which it authorizes.
+        String justification = body == null ? null : body.get("justification");
+        return ApiResponse.success("Report bulk-approved",
+                approvalWorkflowService.bulkApprove(reportId, currentUserService.getEmployeeId(), justification));
     }
 
     @GetMapping("/my-queue")
@@ -119,5 +142,24 @@ public class ApprovalWorkflowController {
             @RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "20") int size) {
         return ApiResponse.success(
                 approvalWorkflowService.getMyHistory(currentUserService.getEmployeeId(), outcome, PageRequest.of(page, size)));
+    }
+
+    /**
+     * The approver's expense reports and cash advances as one read-only list, newest first, paged on the server.
+     * Cash advances are included only for the roles the cash approvals list shows them to.
+     */
+    @GetMapping("/my-records")
+    public ApiResponse<PageResponse<ApprovalRecordResponse>> getMyRecords(
+            @RequestParam(defaultValue = "all") String tab,
+            @RequestParam(required = false) String search,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size,
+            Authentication authentication) {
+        Set<String> cashRoles = Set.of("ROLE_ADMIN", "ROLE_MANAGER", "ROLE_FINANCE", "ROLE_FINANCE_EXECUTIVE", "ROLE_GENERAL");
+        boolean includeCash = authentication.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .anyMatch(cashRoles::contains);
+        return ApiResponse.success(approvalRecordsService.page(
+                currentUserService.getEmployeeId(), includeCash, tab, search, page, size));
     }
 }

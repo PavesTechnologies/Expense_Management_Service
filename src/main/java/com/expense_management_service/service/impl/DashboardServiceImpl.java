@@ -1,5 +1,6 @@
 package com.expense_management_service.service.impl;
 
+import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.dto.response.CashAdvanceResponse;
 import com.expense_management_service.dto.response.DashboardResponse;
 import com.expense_management_service.dto.response.DashboardResponse.Budget;
@@ -26,6 +27,7 @@ import com.expense_management_service.service.DelegationService;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -58,6 +60,7 @@ import java.util.stream.Collectors;
  * Aggregates for the role dashboards. Amounts are always summed from line items' base-currency
  * {@code baseAmount}; report totals are in each report's own currency and can't be added up.
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 @Transactional(readOnly = true)
@@ -70,6 +73,13 @@ public class DashboardServiceImpl implements DashboardService {
     private static final Set<ReportStatus> NEEDS_EMPLOYEE_ACTION =
             EnumSet.of(ReportStatus.AWAITING_CORRECTION, ReportStatus.POLICY_REJECTED, ReportStatus.QUERY_RAISED);
     private static final Set<ReportStatus> NOT_SUBMITTED = EnumSet.of(ReportStatus.DRAFT, ReportStatus.CANCELLED);
+    private static final Set<String> LATE_BILL_NOT_SUBMITTED = Set.of(
+            com.expense_management_service.entity.SupplementaryExpenseClaim.DRAFT,
+            com.expense_management_service.entity.SupplementaryExpenseClaim.CANCELLED);
+    private static final Set<String> LATE_BILL_APPROVED = Set.of(
+            com.expense_management_service.entity.SupplementaryExpenseClaim.APPROVED,
+            com.expense_management_service.entity.SupplementaryExpenseClaim.PAYMENT_PENDING,
+            com.expense_management_service.entity.SupplementaryExpenseClaim.SETTLED);
 
     @PersistenceContext
     private EntityManager em;
@@ -78,6 +88,8 @@ public class DashboardServiceImpl implements DashboardService {
     private final DelegationService delegationService;
     private final com.expense_management_service.service.TaxReportService taxReportService;
     private final CashAdvanceService cashAdvanceService;
+    private final CashAdvanceRepository cashAdvanceRepository;
+    private final CashAdvanceBalanceCalculator balanceCalculator;
 
     @Value("${exchange.rate.base-currency}")
     private String baseCurrencyCode;
@@ -92,40 +104,332 @@ public class DashboardServiceImpl implements DashboardService {
                 .setParameter("me", me).getResultList();
         Map<UUID, BigDecimal> amounts = baseAmountsByReport(reports.stream().map(ExpenseReport::getReportId).toList());
 
-        long drafts = count(reports, r -> r.getReportStatus() == ReportStatus.DRAFT);
-        long needsAction = count(reports, r -> NEEDS_EMPLOYEE_ACTION.contains(r.getReportStatus()));
-        long inApproval = count(reports, r -> r.getReportStatus() == ReportStatus.PENDING_APPROVAL);
-        long atFinance = count(reports, r -> r.getReportStatus() == ReportStatus.PENDING_FINANCE_VERIFICATION);
-        long withAp = count(reports, r -> r.getPaymentRoutingStatus() == PaymentRoutingStatus.APPROVED_FOR_PAYMENT);
-        long paid = count(reports, r -> r.getPaymentRoutingStatus() == PaymentRoutingStatus.PAYMENT_COMPLETED);
-
         Map<UUID, BigDecimal> payments = paymentAmounts(reports, amounts);
         BigDecimal awaitingReimbursement = sum(reports, payments, r -> r.getPaymentRoutingStatus() == PaymentRoutingStatus.APPROVED_FOR_PAYMENT);
         BigDecimal reimbursed = sum(reports, payments, r -> r.getPaymentRoutingStatus() == PaymentRoutingStatus.PAYMENT_COMPLETED);
 
         LocalDate trendStart = firstMonth(TREND_MONTHS).atDay(1);
         List<Object[]> lines = em.createQuery("""
-                        select l.expenseDate, l.baseAmount, c.categoryName from ExpenseLineItem l left join l.category c
-                        where l.report.employeeId = :me and l.expenseDate >= :start
+                        select l.expenseDate, l.baseAmount, c.categoryName, l.employeePaymentMethod from ExpenseLineItem l left join l.category c
+                        where l.report.employeeId = :me
                           and l.report.reportStatus not in :notSubmitted
                         """, Object[].class)
-                .setParameter("me", me).setParameter("start", trendStart).setParameter("notSubmitted", NOT_SUBMITTED)
+                .setParameter("me", me).setParameter("notSubmitted", NOT_SUBMITTED)
                 .getResultList();
-        BigDecimal claimed = lines.stream().map(row -> amount(row[1])).reduce(BigDecimal.ZERO, BigDecimal::add);
+        // The spend charts show every line. The money ledgers show only what the employee paid: a company-card line was
+        // paid by the company, so it is neither owed to the employee nor paid from their advance.
+        BigDecimal claimed = lines.stream().filter(row -> !(row.length > 3 && isCompanyCard(row[3]))).map(row -> amount(row[1]))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        Map<UUID, BigDecimal> companyCard = companyCardAmountsByReport(reports.stream().map(ExpenseReport::getReportId).toList());
 
-        List<Kpi> kpis = List.of(
-                new Kpi("claimed", "Claimed (6 months)", claimed, "money", "Submitted expenses", "indigo"),
-                new Kpi("inProgress", "In progress", BigDecimal.valueOf(inApproval + atFinance), "count", "With approvers or Finance", "blue"),
-                new Kpi("needsAction", "Needs your action", BigDecimal.valueOf(needsAction), "count", "Sent back or queried", needsAction > 0 ? "amber" : "gray"),
-                new Kpi("awaiting", "Awaiting reimbursement", awaitingReimbursement, "money", withAp + " report(s) with AP", "indigo"),
-                new Kpi("reimbursed", "Reimbursed", reimbursed, "money", paid + " report(s) paid", "emerald"));
+        // One flow, one unit: every report sits in exactly one stage, and each stage is the report total in the base
+        // currency. The stages therefore add up to everything claimed in the period.
+        Map<String, BigDecimal> stageTotals = new java.util.LinkedHashMap<>();
+        Map<String, Long> stageCounts = new java.util.LinkedHashMap<>();
+        for (String key : List.of("draft", "action", "approvals", "finance", "payment", "settled", "paid")) {
+            stageTotals.put(key, BigDecimal.ZERO);
+            stageCounts.put(key, 0L);
+        }
+        for (ExpenseReport r : reports) {
+            String stage = employeeStage(r);
+            if (stage == null) continue;
+            stageTotals.merge(stage, amounts.getOrDefault(r.getReportId(), BigDecimal.ZERO), BigDecimal::add);
+            stageCounts.merge(stage, 1L, Long::sum);
+        }
+        // Open balance from the authoritative calculator (records, not the cached column), one batch for all of them.
+        List<com.expense_management_service.entity.CashAdvance> openAdvances = cashAdvanceRepository.findByEmployeeIdAndStatusIn(
+                me, List.of("DISBURSED", "IN_PROGRESS", "SETTLEMENT_PENDING", "AWAITING_REIMBURSEMENT")).stream()
+                // Legacy card requests stored as advances are card money (tracked in the card flow), not advance cash.
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a))
+                .toList();
+        BigDecimal openAdvanceBalance = balanceCalculator.rawOutstandingFor(openAdvances).values().stream()
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
 
+        // ---- Cash advance flow for the employee: requested -> approved -> disbursed -> settled -> outstanding.
+        // Only advances that are live (not draft, rejected or cancelled) count. Outstanding comes from the calculator.
+        List<com.expense_management_service.entity.CashAdvance> allAdvances = cashAdvanceRepository.findByEmployeeId(me);
+        List<com.expense_management_service.entity.CashAdvance> myAdvances = allAdvances.stream()
+                .filter(a -> a.getStatus() != null && !List.of("DRAFT", "REJECTED", "CANCELLED").contains(a.getStatus().toUpperCase()))
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a)) // a card request asks for no cash
+                .toList();
+        BigDecimal caRequested = BigDecimal.ZERO;
+        BigDecimal caApproved = BigDecimal.ZERO;
+        // Reduced by the approvers, on approved advances only: cash asked for less cash approved.
+        BigDecimal caCut = BigDecimal.ZERO;
+        // Asked for, not approved yet (with the manager, cost-center owner or Finance, or deferred back to the employee).
+        // An approver can only approve the full amount or less, so Approved = Requested - Awaiting approval - Cut off.
+        // Requested and Approved are new cash only: a balance carried in from an earlier advance is the same money moving
+        // on, so counting it here as well would count it twice.
+        BigDecimal caAwaitingApproval = BigDecimal.ZERO;
+        BigDecimal caDisbursed = BigDecimal.ZERO;
+        BigDecimal caSettled = BigDecimal.ZERO;
+        List<com.expense_management_service.entity.CashAdvance> disbursedAdvances = new java.util.ArrayList<>();
+        for (com.expense_management_service.entity.CashAdvance a : myAdvances) {
+            boolean plusCarryForward = com.expense_management_service.enums.CashAdvanceRequestType.ADVANCE_PLUS_CARRY_FORWARD.name()
+                    .equals(a.getRequestType());
+            // What the employee typed. Older records have no requested amount; for an "advance + carry forward" request the
+            // amount has already grown by the carried part, so fall back to the new cash asked for, not the grown amount.
+            BigDecimal requested = a.getRequestedAmount() != null ? a.getRequestedAmount()
+                    : plusCarryForward && a.getAdditionalAmountRequested() != null ? a.getAdditionalAmountRequested()
+                    : nz(a.getAmount());
+            caRequested = caRequested.add(requested);
+            boolean approved = a.getApprovedAmount() != null || a.getDisbursedAt() != null || "APPROVED".equalsIgnoreCase(a.getStatus());
+            if (approved) {
+                // Cash approved: the approved amount includes any balance carried in, which is not newly approved money.
+                // Every page reads Requested -> Cut off -> Approved -> Disbursed in cash, with Carried in shown apart.
+                BigDecimal approvedTotal = a.getApprovedAmount() != null ? a.getApprovedAmount() : nz(a.getAmount());
+                BigDecimal approvedCash = approvedTotal.subtract(CashAdvanceBalanceRules.carriedIn(a)).max(BigDecimal.ZERO);
+                caApproved = caApproved.add(approvedCash);
+                caCut = caCut.add(requested.subtract(approvedCash).max(BigDecimal.ZERO));
+            } else {
+                caAwaitingApproval = caAwaitingApproval.add(requested);
+            }
+            if (a.getDisbursedAt() != null) {
+                disbursedAdvances.add(a);
+                caDisbursed = caDisbursed.add(a.getDisbursedAmount() != null ? a.getDisbursedAmount() : nz(a.getAmount()));
+            }
+        }
+        // Where the received money has gone, read from the advance records (never derived as received - outstanding):
+        // received = used on expenses + returned + carried to a new advance + outstanding.
+        // The balance rule starts from the advance amount; if the recorded paid-out amount differs, the ledger cannot
+        // balance. That difference is reported as caRecordGap so the dashboard can say so, not hidden.
+        Map<UUID, CashAdvanceBalanceCalculator.Parts> partsByAdvance = balanceCalculator.partsFor(disbursedAdvances);
+        BigDecimal caOutstanding = BigDecimal.ZERO;
+        BigDecimal caUsedOnBills = BigDecimal.ZERO;
+        BigDecimal caReturned = BigDecimal.ZERO;
+        BigDecimal caCarriedForward = BigDecimal.ZERO;
+        // Balance carried in from an earlier advance: held by the employee but not cash paid out (disbursed = amount -
+        // carried in). Counted once, here, and netted against what was carried out below.
+        BigDecimal caCarriedIn = BigDecimal.ZERO;
+        int recordMismatches = 0;
+        for (com.expense_management_service.entity.CashAdvance a : disbursedAdvances) {
+            CashAdvanceBalanceCalculator.Parts p = partsByAdvance.get(a.getAdvanceId());
+            if (p == null) continue;
+            caOutstanding = caOutstanding.add(nz(p.outstanding()));
+            caUsedOnBills = caUsedOnBills.add(nz(p.usedOnExpenses()));
+            caReturned = caReturned.add(nz(p.repaid()));
+            caCarriedForward = caCarriedForward.add(nz(p.carriedOut()));
+            BigDecimal disbursed = a.getDisbursedAmount() != null ? a.getDisbursedAmount() : nz(a.getAmount());
+            BigDecimal carriedIn = CashAdvanceBalanceRules.carriedIn(a);
+            caCarriedIn = caCarriedIn.add(carriedIn);
+            // A carry-in is not a mismatch: cash paid out + carried in should equal the advance amount.
+            if (disbursed.add(carriedIn).compareTo(nz(a.getAmount())) != 0) recordMismatches++;
+        }
+        // A carry between two of the employee's own paid-out advances is not money leaving them: it leaves one advance
+        // ("carried out") and arrives in the other ("carried in"), where it is then spent, returned or still owed. Counting
+        // both would show the same money twice, so across all advances only the net carry is shown: balance held for, or
+        // moved into, an advance not paid out yet. Then Received = Used + Returned + Carried forward + Still to settle.
+        caCarriedForward = caCarriedForward.subtract(caCarriedIn).max(BigDecimal.ZERO);
+        caSettled = caUsedOnBills.add(caReturned).add(caCarriedForward);
+        // received = used on bills + returned + carried forward (net) + outstanding.
+        BigDecimal caRecordGap = caDisbursed.subtract(caSettled).subtract(caOutstanding);
+        // Carry-forward only moves money between this employee's own advances, so what was carried in should equal what
+        // was carried out and has arrived (carried out less what is still held for the next advance). A positive gap is
+        // money carried in with no source on the records; a negative one is money that left an advance and went nowhere.
+        BigDecimal caCarryUnmatched = BigDecimal.ZERO;
+        for (com.expense_management_service.entity.CashAdvance a : allAdvances) {
+            BigDecimal held = a.getCarryForwardReadyAmount() == null ? BigDecimal.ZERO : a.getCarryForwardReadyAmount().max(BigDecimal.ZERO);
+            caCarryUnmatched = caCarryUnmatched.add(CashAdvanceBalanceRules.carriedIn(a))
+                    .subtract(CashAdvanceBalanceRules.carriedOut(a).subtract(held));
+        }
+
+        // ---- Expense reimbursement, split into the two flows the system has:
+        //   direct  = reports not linked to a cash advance: approved -> paid to the bank by AP
+        //   advance = reports linked to a cash advance: approved -> paid from the advance, any extra paid to the bank
+        // Per flow: approved = paid from advance + payable; payable = not yet with AP + waiting for AP + paid.
+        // The er* totals are direct + advance, so the two flows always add up to the overall figures.
+        final int DIRECT = 0, ADVANCE = 1;
+        BigDecimal[] flClaimed = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] flApproved = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] flOffset = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] flToSendAp = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] flPendingAp = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] flPaid = {BigDecimal.ZERO, BigDecimal.ZERO};
+        // The supplementary (late bill) part of each flow's figures above, shown on its own: claimed, approved, paid
+        // to the bank, and approved but not paid yet (with AP or about to be sent).
+        BigDecimal[] suClaimed = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] suApproved = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] suPaid = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] suPending = {BigDecimal.ZERO, BigDecimal.ZERO};
+        long[] suCount = {0, 0};
+        BigDecimal erCompanyCard = BigDecimal.ZERO;
+        BigDecimal erNoPaymentDue = BigDecimal.ZERO;
+        for (ExpenseReport r : reports) {
+            // What the employee paid: the report total less its company-card lines. Reimbursable already leaves the card
+            // lines out, so gross - reimbursable is then only the part paid from a cash advance, never the card.
+            BigDecimal card = companyCard.getOrDefault(r.getReportId(), BigDecimal.ZERO);
+            BigDecimal gross = amounts.getOrDefault(r.getReportId(), BigDecimal.ZERO).subtract(card).max(BigDecimal.ZERO);
+            boolean approved = r.getReportStatus() == ReportStatus.APPROVED || r.getReportStatus() == ReportStatus.REIMBURSED
+                    || r.getReportStatus() == ReportStatus.CLOSED;
+            BigDecimal notPayable = approved && r.getReimbursableAmount() != null
+                    ? gross.subtract(r.getReimbursableAmount()).max(BigDecimal.ZERO) : BigDecimal.ZERO;
+            // Only a report linked to a cash advance has money paid from one. Without an advance, an approved amount that
+            // is not payable (a write-off under the threshold) is "no payment due", never "from advance".
+            boolean linked = CorporateCardServiceImpl.hasCashAdvance(r);
+            BigDecimal offset = linked ? notPayable : BigDecimal.ZERO;
+            if (!linked) erNoPaymentDue = erNoPaymentDue.add(notPayable);
+            int f = linked ? ADVANCE : DIRECT;
+            if (r.getReportStatus() != null && !NOT_SUBMITTED.contains(r.getReportStatus())) {
+                flClaimed[f] = flClaimed[f].add(gross);
+            }
+            if (approved) {
+                flApproved[f] = flApproved[f].add(gross);
+                flOffset[f] = flOffset[f].add(offset);
+                erCompanyCard = erCompanyCard.add(card);
+            }
+            PaymentRoutingStatus routing = r.getPaymentRoutingStatus();
+            if (routing == PaymentRoutingStatus.APPROVED_FOR_PAYMENT) {
+                // waiting for AP: what is still owed; the part AP already paid is shown as paid
+                flPendingAp[f] = flPendingAp[f].add(remainingPayable(owedOf(r, amounts), r.getPaidAmount()));
+                flPaid[f] = flPaid[f].add(nz(r.getPaidAmount()));
+            } else if (routing == PaymentRoutingStatus.PAYMENT_COMPLETED) {
+                flPaid[f] = flPaid[f].add(payments.getOrDefault(r.getReportId(), BigDecimal.ZERO));
+            } else if (approved) {
+                // approved but not yet with AP
+                flToSendAp[f] = flToSendAp[f].add(owedOf(r, amounts));
+            }
+        }
+        // ---- Late bills (supplementary claims): a separate claim on an earlier trip, never part of its report's figures.
+        // Each one is counted once, in the flow of its trip: what the employee paid (company-card bills left out), how
+        // much was set against an advance, and the rest as one AP payment (requested, then paid).
+        List<com.expense_management_service.entity.SupplementaryExpenseClaim> lateBills = em.createQuery("""
+                        select distinct c from SupplementaryExpenseClaim c left join fetch c.items left join fetch c.original o
+                        left join fetch o.cashAdvance where c.employeeId = :me
+                        """, com.expense_management_service.entity.SupplementaryExpenseClaim.class)
+                .setParameter("me", me).getResultList();
+        Map<UUID, com.expense_management_service.entity.SupplementaryPayment> lateBillPayments = new java.util.HashMap<>();
+        for (com.expense_management_service.entity.SupplementaryPayment p : em.createQuery(
+                        "select p from SupplementaryPayment p where p.claim.employeeId = :me",
+                        com.expense_management_service.entity.SupplementaryPayment.class)
+                .setParameter("me", me).getResultList()) {
+            lateBillPayments.put(p.getClaim().getClaimId(), p);
+        }
+        for (com.expense_management_service.entity.SupplementaryExpenseClaim c : lateBills) {
+            String status = c.getStatus() == null ? "" : c.getStatus();
+            if (LATE_BILL_NOT_SUBMITTED.contains(status)) continue;
+            BigDecimal owed = c.amountOwedToEmployee();
+            boolean onAdvance = c.getSettledAdvanceId() != null
+                    || (c.getOriginal() != null && c.getOriginal().getCashAdvance() != null);
+            int f = onAdvance ? ADVANCE : DIRECT;
+            flClaimed[f] = flClaimed[f].add(owed);
+            claimed = claimed.add(owed);
+            suClaimed[f] = suClaimed[f].add(owed);
+            suCount[f]++;
+            if (!LATE_BILL_APPROVED.contains(status)) continue;
+            BigDecimal offset = nz(c.getAdvanceOffsetAmount()).min(owed);
+            flApproved[f] = flApproved[f].add(owed);
+            suApproved[f] = suApproved[f].add(owed);
+            flOffset[f] = flOffset[f].add(offset);
+            erCompanyCard = erCompanyCard.add(c.companyCardAmount());
+            com.expense_management_service.entity.SupplementaryPayment p = lateBillPayments.get(c.getClaimId());
+            if (p != null && com.expense_management_service.entity.SupplementaryPayment.PAID.equals(p.getStatus())) {
+                flPaid[f] = flPaid[f].add(nz(p.getAmount()));
+                suPaid[f] = suPaid[f].add(nz(p.getAmount()));
+            } else if (p != null) {
+                flPendingAp[f] = flPendingAp[f].add(nz(p.getAmount()));
+                suPending[f] = suPending[f].add(nz(p.getAmount()));
+            } else {
+                // Approved, payment not requested yet (only for a moment, inside Finance's approval).
+                BigDecimal toSend = owed.subtract(offset).max(BigDecimal.ZERO);
+                flToSendAp[f] = flToSendAp[f].add(toSend);
+                suPending[f] = suPending[f].add(toSend);
+            }
+        }
+
+        BigDecimal erApproved = flApproved[DIRECT].add(flApproved[ADVANCE]);
+        BigDecimal erAdvanceOffset = flOffset[DIRECT].add(flOffset[ADVANCE]);
+        BigDecimal erToSendAp = flToSendAp[DIRECT].add(flToSendAp[ADVANCE]);
+        BigDecimal erPendingAp = flPendingAp[DIRECT].add(flPendingAp[ADVANCE]);
+        BigDecimal erPaid = flPaid[DIRECT].add(flPaid[ADVANCE]);
+        BigDecimal erPayable = erToSendAp.add(erPendingAp).add(erPaid);
+        BigDecimal erNotApproved = claimed.subtract(erApproved).max(BigDecimal.ZERO);
+
+        List<Kpi> kpis = new java.util.ArrayList<>();
+        // Claimed is every submitted line, so it matches the category donut (closed and paid reports included).
+        BigDecimal totalClaimed = claimed;
+        kpis.add(new Kpi("claimed", "Total claimed", totalClaimed, "money", reports.size() + " report(s), all stages", "indigo"));
+        kpis.add(new Kpi("draft", "Draft", stageTotals.get("draft"), "money", stageCounts.get("draft") + " report(s), not yet submitted", "gray"));
+        kpis.add(new Kpi("action", "Needs your action", stageTotals.get("action"), "money", stageCounts.get("action") + " report(s) sent back", stageCounts.get("action") > 0 ? "amber" : "gray"));
+        kpis.add(new Kpi("approvals", "With approvers", stageTotals.get("approvals"), "money", stageCounts.get("approvals") + " report(s)", "blue"));
+        kpis.add(new Kpi("finance", "With Finance", stageTotals.get("finance"), "money", stageCounts.get("finance") + " report(s)", "blue"));
+        kpis.add(new Kpi("payment", "Awaiting payment", stageTotals.get("payment"), "money", stageCounts.get("payment") + " report(s) with AP", "indigo"));
+        kpis.add(new Kpi("settled", "Settled, nothing due", stageTotals.get("settled"), "money", stageCounts.get("settled") + " report(s) covered by advance", "gray"));
+        kpis.add(new Kpi("paid", "Paid to you", stageTotals.get("paid"), "money", stageCounts.get("paid") + " report(s) paid", "emerald"));
+        kpis.add(new Kpi("advanceBalance", "Open cash advance balance", openAdvanceBalance, "money", "Still owed against your advances", openAdvanceBalance.signum() > 0 ? "amber" : "gray"));
+        // Flow figures for the employee dashboard: each step reads the one before it (see the dashboard's flow rows).
+        kpis.add(new Kpi("caRequested", "Requested", caRequested, "money", myAdvances.size() + " advance(s)", "indigo"));
+        kpis.add(new Kpi("caApproved", "Approved", caApproved, "money", "Amount your manager and Finance approved", "blue"));
+        kpis.add(new Kpi("caAwaitingApproval", "Awaiting approval", caAwaitingApproval, "money", "Still with your manager or Finance", caAwaitingApproval.signum() > 0 ? "amber" : "gray"));
+        kpis.add(new Kpi("caCut", "Cut off", caCut, "money", "Reduced by the approvers", caCut.signum() > 0 ? "rose" : "gray"));
+        kpis.add(new Kpi("caDisbursed", "Received", caDisbursed, "money", disbursedAdvances.size() + " advance(s) paid to you", "blue"));
+        kpis.add(new Kpi("caCarriedIn", "Carried in", caCarriedIn, "money", "Balance moved in from your earlier advances", "gray"));
+        kpis.add(new Kpi("caSettled", "Settled", caSettled, "money", "Used on bills + returned + carried forward", "emerald"));
+        kpis.add(new Kpi("caUsedOnBills", "Used on bills", caUsedOnBills, "money", "Approved expenses paid from your advance", "emerald"));
+        kpis.add(new Kpi("caReturned", "Returned by you", caReturned, "money", "Cash you paid back", "emerald"));
+        kpis.add(new Kpi("caCarriedForward", "Carried to a new advance", caCarriedForward, "money", "Balance held for, or moved to, an advance not paid out yet", "gray"));
+        kpis.add(new Kpi("caOutstanding", "Still to settle", caOutstanding, "money", "Submit bills or return this amount", caOutstanding.signum() > 0 ? "amber" : "gray"));
+        kpis.add(new Kpi("caCarryUnmatched", "Carry-forward mismatch", caCarryUnmatched, "money",
+                "Carried in less carried out across your advances; should be zero", caCarryUnmatched.signum() != 0 ? "amber" : "gray"));
+        kpis.add(new Kpi("caRecordGap", "Record mismatch", caRecordGap, "money",
+                recordMismatches + " advance(s) where the paid-out amount differs from the advance amount",
+                caRecordGap.signum() != 0 ? "amber" : "gray"));
+        kpis.add(new Kpi("erClaimed", "Claimed", claimed, "money", "All reports you have submitted", "indigo"));
+        kpis.add(new Kpi("erNotApproved", "Not approved yet", erNotApproved, "money", "Pending, returned or rejected", "gray"));
+        kpis.add(new Kpi("erApproved", "Approved", erApproved, "money", "Approved for reimbursement", "blue"));
+        kpis.add(new Kpi("erAdvanceOffset", "Paid from advance", erAdvanceOffset, "money", "Approved expenses paid from your cash advance, not to your bank", "gray"));
+        kpis.add(new Kpi("erPayable", "Payable to you", erPayable, "money", "Approved less paid from advance", "blue"));
+        kpis.add(new Kpi("erNoPaymentDue", "No payment due", erNoPaymentDue, "money",
+                "Approved, nothing to pay and no advance used (amounts under the write-off threshold)", "gray"));
+        kpis.add(new Kpi("erCompanyCard", "Paid by company card", erCompanyCard, "money",
+                "Approved lines the company paid directly; not owed to you and not taken from your advance", "gray"));
+        kpis.add(new Kpi("erToSendAp", "Not yet with AP", erToSendAp, "money", "Approved, waiting to be sent to AP", "gray"));
+        kpis.add(new Kpi("erPendingAp", "Waiting for AP", erPendingAp, "money", "Sent to AP, not paid yet", erPendingAp.signum() > 0 ? "amber" : "gray"));
+        kpis.add(new Kpi("erPaid", "Paid to you", erPaid, "money", "Reimbursement already paid", "emerald"));
+        // The same figures per flow: dr* = direct expenses, av* = expenses against a cash advance.
+        for (int f : new int[]{DIRECT, ADVANCE}) {
+            String px = f == DIRECT ? "dr" : "av";
+            String who = f == DIRECT ? "Direct expenses" : "Expenses against your advance";
+            BigDecimal payable = flToSendAp[f].add(flPendingAp[f]).add(flPaid[f]);
+            kpis.add(new Kpi(px + "Claimed", "Claimed", flClaimed[f], "money", who + ", submitted", "indigo"));
+            kpis.add(new Kpi(px + "NotApproved", "Not approved yet", flClaimed[f].subtract(flApproved[f]).max(BigDecimal.ZERO), "money", "Pending, returned or rejected", "gray"));
+            kpis.add(new Kpi(px + "Approved", "Approved", flApproved[f], "money", who + ", approved", "blue"));
+            kpis.add(new Kpi(px + "AdvanceOffset", "Paid from advance", flOffset[f], "money", "Paid from your cash advance", "gray"));
+            kpis.add(new Kpi(px + "Payable", "Payable to your bank", payable, "money", "Approved less paid from advance", "blue"));
+            kpis.add(new Kpi(px + "ToSendAp", "Not yet with AP", flToSendAp[f], "money", "Approved, waiting to be sent to AP", "gray"));
+            kpis.add(new Kpi(px + "PendingAp", "Waiting for AP", flPendingAp[f], "money", "Sent to AP, not paid yet", flPendingAp[f].signum() > 0 ? "amber" : "gray"));
+            kpis.add(new Kpi(px + "Paid", "Paid to your bank", flPaid[f], "money", "Already paid", "emerald"));
+            // Supplementary claims: already counted in the figures above; these say how much of each is late bills.
+            kpis.add(new Kpi(px + "SuppClaimed", "Supplementary claimed", suClaimed[f], "money",
+                    suCount[f] + " supplementary claim(s), included in Claimed", "indigo"));
+            kpis.add(new Kpi(px + "SuppApproved", "Supplementary approved", suApproved[f], "money",
+                    "Included in Approved", "blue"));
+            kpis.add(new Kpi(px + "SuppPaid", "Supplementary paid", suPaid[f], "money", "Included in Paid to your bank", "emerald"));
+            kpis.add(new Kpi(px + "SuppPending", "Supplementary not paid yet", suPending[f], "money",
+                    "Approved, waiting for AP; included in the pending figures", suPending[f].signum() > 0 ? "amber" : "gray"));
+        }
+        kpis.add(new Kpi("erSuppApproved", "Supplementary approved", suApproved[DIRECT].add(suApproved[ADVANCE]), "money",
+                suCount[DIRECT] + suCount[ADVANCE] + " supplementary claim(s); included in Approved", "blue"));
+
+        // Every report the employee can still follow is in exactly one step, so the steps add up to their reports.
+        // "Settled" ends a report that was fully covered by an advance (nothing to pay). "action" (sent back to the
+        // employee) is not a step on the line; the journey shows it as a callout.
+        Map<String, Long> journey = new java.util.LinkedHashMap<>();
+        for (String key : List.of("draft", "approval", "finance", "ap", "paid", "settled", "noPayment", "action")) {
+            journey.put(key, 0L);
+        }
+        for (ExpenseReport r : reports) {
+            String step = journeyStep(r, amounts);
+            if (step != null) journey.merge(step, 1L, Long::sum);
+        }
         List<Stage> pipeline = List.of(
-                new Stage("draft", "Draft", drafts),
-                new Stage("approval", "Manager approval", inApproval),
-                new Stage("finance", "Finance check", atFinance),
-                new Stage("ap", "With AP", withAp),
-                new Stage("paid", "Paid", paid));
+                new Stage("draft", "Draft", journey.get("draft")),
+                new Stage("approval", "Manager approval", journey.get("approval")),
+                new Stage("finance", "Finance check", journey.get("finance")),
+                new Stage("ap", "With AP", journey.get("ap")),
+                new Stage("paid", "Paid", journey.get("paid")),
+                new Stage("settled", "Settled", journey.get("settled")),
+                new Stage("noPayment", "No payment due", journey.get("noPayment")),
+                new Stage("action", "Sent back to you", journey.get("action")));
 
         List<Item> attention = reports.stream()
                 .filter(r -> NEEDS_EMPLOYEE_ACTION.contains(r.getReportStatus()) || r.getReportStatus() == ReportStatus.DRAFT)
@@ -145,8 +449,8 @@ public class DashboardServiceImpl implements DashboardService {
         return new DashboardResponse("employee", baseCurrencyCode, kpis,
                 "Your monthly spend", monthlyAmounts(lines, TREND_MONTHS),
                 pipeline,
+                "Reimbursement by category", categoryRanking(lines, 8),
                 "Your reports by status", statusSlices(reports, amounts),
-                "Spend by category (6 months)", categoryRanking(lines, 5),
                 List.of(), List.of(), attention, activity);
     }
 
@@ -402,9 +706,13 @@ public class DashboardServiceImpl implements DashboardService {
         paid.forEach(r -> ids.add(r.getReportId()));
         List<ExpenseReport> all = new ArrayList<>(toPay);
         all.addAll(paid);
-        Map<UUID, BigDecimal> amounts = paymentAmounts(all, baseAmountsByReport(ids));
+        Map<UUID, BigDecimal> gross = baseAmountsByReport(ids);
+        Map<UUID, BigDecimal> amounts = paymentAmounts(all, gross);
+        // Amount to pay: only what is still unpaid on each report (owed less confirmed batch allocations).
+        Map<UUID, BigDecimal> payable = new java.util.HashMap<>();
+        toPay.forEach(r -> payable.put(r.getReportId(), remainingPayable(owedOf(r, gross), r.getPaidAmount())));
 
-        BigDecimal toPayValue = sum(toPay, amounts, r -> true);
+        BigDecimal toPayValue = sum(toPay, payable, r -> true);
         List<ExpenseReport> paidThisMonth = paid.stream().filter(r -> !r.getPaymentCompletedAt().isBefore(monthStart)).toList();
         BigDecimal paidThisMonthValue = sum(paidThisMonth, amounts, r -> true);
         List<ExpenseReport> paid90 = paid.stream()
@@ -436,13 +744,13 @@ public class DashboardServiceImpl implements DashboardService {
         toPay.forEach(r -> {
             String name = r.getCostCenter() != null ? r.getCostCenter().getCostCenterName() : "No cost center";
             Slice s = byCostCenter.getOrDefault(name, new Slice(name, name, 0, BigDecimal.ZERO));
-            byCostCenter.put(name, new Slice(name, name, s.count() + 1, s.amount().add(amounts.getOrDefault(r.getReportId(), BigDecimal.ZERO))));
+            byCostCenter.put(name, new Slice(name, name, s.count() + 1, s.amount().add(payable.getOrDefault(r.getReportId(), BigDecimal.ZERO))));
         });
 
         List<Item> attention = toPay.stream()
                 .sorted(Comparator.comparing(ExpenseReport::getApprovedAt, Comparator.nullsLast(Comparator.naturalOrder())))
                 .limit(LIST_SIZE)
-                .map(r -> item(r, amounts, r.getApprovedAt(), "Approved " + daysSince(r.getApprovedAt(), now) + "d ago"))
+                .map(r -> item(r, payable, r.getApprovedAt(), "Approved " + daysSince(r.getApprovedAt(), now) + "d ago"))
                 .toList();
         List<Item> activity = paid.stream()
                 .sorted(Comparator.comparing(ExpenseReport::getPaymentCompletedAt).reversed())
@@ -555,6 +863,58 @@ public class DashboardServiceImpl implements DashboardService {
 
     // ------------------------------------------------------------------ helpers
 
+    /**
+     * The step of the employee's "Where your reports are" journey a report is in. Approved reports end in "paid" (money
+     * received), "ap" (still owed: with AP or on its way there), "settled" (fully covered by a linked cash advance) or
+     * "noPayment" (nothing payable and no advance involved, e.g. only non-reimbursable or company-paid lines).
+     * Rejected and cancelled reports have left the journey (null).
+     */
+    static String journeyStep(ExpenseReport r, Map<UUID, BigDecimal> gross) {
+        ReportStatus status = r.getReportStatus();
+        if (status == null) return null;
+        switch (status) {
+            case DRAFT:
+                return "draft";
+            case AWAITING_CORRECTION:
+            case POLICY_REJECTED:
+            case QUERY_RAISED:
+                return "action";
+            case SUBMITTED:
+            case PENDING_APPROVAL:
+                return "approval";
+            case PENDING_FINANCE_VERIFICATION:
+                return "finance";
+            case APPROVED:
+            case CLOSED:
+            case REIMBURSED: {
+                PaymentRoutingStatus routing = r.getPaymentRoutingStatus();
+                if (status == ReportStatus.REIMBURSED || routing == PaymentRoutingStatus.PAYMENT_COMPLETED) return "paid";
+                if (routing == PaymentRoutingStatus.APPROVED_FOR_PAYMENT) return "ap";
+                if (remainingPayable(owedOf(r, gross), r.getPaidAmount()).signum() > 0) return "ap";
+                // Nothing to pay: "settled" only when an advance covered it; otherwise nothing was owed at all.
+                return CorporateCardServiceImpl.hasCashAdvance(r) ? "settled" : "noPayment";
+            }
+            default:
+                return null;
+        }
+    }
+
+    /** The one flow stage a report is in, for the employee dashboard. */
+    private static String employeeStage(ExpenseReport r) {
+        ReportStatus status = r.getReportStatus();
+        if (status == null) return null;
+        if (status == ReportStatus.DRAFT) return "draft";
+        if (NEEDS_EMPLOYEE_ACTION.contains(status)) return "action";
+        if (status == ReportStatus.PENDING_APPROVAL) return "approvals";
+        if (status == ReportStatus.PENDING_FINANCE_VERIFICATION) return "finance";
+        if (status == ReportStatus.APPROVED) {
+            if (r.getPaymentRoutingStatus() == PaymentRoutingStatus.APPROVED_FOR_PAYMENT) return "payment";
+            if (r.getPaymentRoutingStatus() == PaymentRoutingStatus.PAYMENT_COMPLETED) return "paid";
+            return "settled";
+        }
+        return null;
+    }
+
     private Map<UUID, BigDecimal> baseAmountsByReport(Collection<UUID> reportIds) {
         if (reportIds.isEmpty()) return Map.of();
         List<Object[]> rows = em.createQuery(
@@ -562,6 +922,22 @@ public class DashboardServiceImpl implements DashboardService {
                         Object[].class)
                 .setParameter("ids", Set.copyOf(reportIds)).getResultList();
         return rows.stream().collect(Collectors.toMap(row -> (UUID) row[0], row -> amount(row[1])));
+    }
+
+    /** Company-card lines per report (base currency): paid by the company, not by the employee. */
+    private Map<UUID, BigDecimal> companyCardAmountsByReport(Collection<UUID> reportIds) {
+        if (reportIds.isEmpty()) return Map.of();
+        List<Object[]> rows = em.createQuery(
+                        "select l.report.reportId, sum(l.baseAmount) from ExpenseLineItem l where l.report.reportId in :ids"
+                                + " and l.employeePaymentMethod = :card group by l.report.reportId", Object[].class)
+                .setParameter("ids", Set.copyOf(reportIds))
+                .setParameter("card", com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
+                .getResultList();
+        return rows.stream().collect(Collectors.toMap(row -> (UUID) row[0], row -> amount(row[1])));
+    }
+
+    private static boolean isCompanyCard(Object paymentMethod) {
+        return paymentMethod == com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD;
     }
 
     /**
@@ -577,6 +953,26 @@ public class DashboardServiceImpl implements DashboardService {
             result.put(r.getReportId(), value);
         }
         return result;
+    }
+
+    private static BigDecimal nz(BigDecimal value) {
+        return value == null ? BigDecimal.ZERO : value;
+    }
+
+    /** What the employee is owed on a report before any payment: reimbursable, else the gross claim. */
+    static BigDecimal owedOf(ExpenseReport report, Map<UUID, BigDecimal> gross) {
+        return report.getReimbursableAmount() != null ? report.getReimbursableAmount()
+                : gross.getOrDefault(report.getReportId(), BigDecimal.ZERO);
+    }
+
+    /**
+     * Still payable: owed less what has already been paid, never below zero. Paid amounts are subtracted once, here, and
+     * nowhere else. A fully paid report gives zero, and an unpaid report gives its full owed amount.
+     */
+    static BigDecimal remainingPayable(BigDecimal owed, BigDecimal paid) {
+        BigDecimal remaining = (owed == null ? BigDecimal.ZERO : owed)
+                .subtract(paid == null ? BigDecimal.ZERO : paid);
+        return remaining.signum() < 0 ? BigDecimal.ZERO : remaining;
     }
 
     private long countByRouting(PaymentRoutingStatus status) {
@@ -673,9 +1069,6 @@ public class DashboardServiceImpl implements DashboardService {
         return value instanceof BigDecimal b ? b : BigDecimal.ZERO;
     }
 
-    private static long count(List<ExpenseReport> reports, Function<ExpenseReport, Boolean> test) {
-        return reports.stream().filter(test::apply).count();
-    }
 
     private static BigDecimal sum(List<ExpenseReport> reports, Map<UUID, BigDecimal> amounts, Function<ExpenseReport, Boolean> test) {
         return reports.stream().filter(test::apply)

@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -42,7 +43,7 @@ class CashAdvanceBalanceLedgerTest {
 
     @BeforeEach
     void setUp() {
-        ledger = new CashAdvanceBalanceLedger(auditLogRepository, expenseReportRepository);
+        ledger = new CashAdvanceBalanceLedger(auditLogRepository, TestBalanceCalculators.storedCache(), expenseReportRepository);
         Currency inr = Currency.builder().currencyId(UUID.randomUUID()).currencyCode("INR").decimalPlaces(2).build();
         advance = CashAdvance.builder()
                 .advanceId(UUID.randomUUID())
@@ -248,5 +249,117 @@ class CashAdvanceBalanceLedgerTest {
         assertEquals(advance.getAdvanceId(), row.getEntityId());
         assertEquals(action, row.getAction());
         assertEquals(actor, row.getPerformedBy());
+    }
+
+    private CashAdvance openAdvanceDisbursedDaysAgo(int days, String balance) {
+        return CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId("EMP001")
+                .amount(new BigDecimal("1000.00")).outstandingBalance(new BigDecimal(balance))
+                .disbursedAt(java.time.LocalDateTime.now().minusDays(days)).status("DISBURSED")
+                .currency(Currency.builder().currencyCode("INR").decimalPlaces(2).build())
+                .build();
+    }
+
+    @Test
+    void overdue_isDerivedFromTheExpenseWindow_andStaysOverdueOnEveryRecompute() {
+        CashAdvance advance = openAdvanceDisbursedDaysAgo(40, "1000.00");
+
+        ledger.applyBalance(advance, new BigDecimal("600.00"), "PARTIAL_REPAYMENT", "EMP001", "partial repayment");
+        assertEquals("OVERDUE", advance.getStatus());
+
+        ledger.refreshStatus(advance, "SYSTEM", "nightly recheck");
+        assertEquals("OVERDUE", advance.getStatus());
+    }
+
+    @Test
+    void overdue_usesTheConfiguredWindowLength() {
+        CashAdvance advance = openAdvanceDisbursedDaysAgo(40, "500.00");
+        assertEquals("OVERDUE", ledger.statusFor(advance, new BigDecimal("500.00"), 2));
+
+        org.springframework.test.util.ReflectionTestUtils.setField(ledger, "overdueWindowDays", 45);
+
+        assertEquals("SETTLEMENT_PENDING", ledger.statusFor(advance, new BigDecimal("500.00"), 2));
+    }
+
+    @Test
+    void approvedButNeverPaidOut_isNeverOverdue_evenAfterTheTripWindow() {
+        // Client visit 3: approved for 2,000, trip ended long ago, but the cash was never disbursed - nothing is owed back.
+        CashAdvance advance = CashAdvance.builder().advanceId(UUID.randomUUID()).status("APPROVED")
+                .approvedAmount(new BigDecimal("2000.00"))
+                .expectedTripEndDate(java.time.LocalDate.now().minusDays(60)).build();
+
+        assertNotEquals("OVERDUE", ledger.statusFor(advance, new BigDecimal("2000.00"), 2));
+    }
+
+    @Test
+    void heldCarryForward_keepsAZeroBalanceAdvanceOpen_andIsNeverOverdue() {
+        // All of the balance was carried forward long ago and no later advance has taken it in yet.
+        CashAdvance advance = openAdvanceDisbursedDaysAgo(120, "0.00");
+        advance.setCarryForwardReadyAmount(new BigDecimal("500.00"));
+
+        assertEquals("SETTLEMENT_PENDING", ledger.statusFor(advance, BigDecimal.ZERO.setScale(2), 2));
+    }
+
+    @Test
+    void heldCarryForward_doesNotHideTheRestOfTheBalanceGoingOverdue() {
+        CashAdvance advance = openAdvanceDisbursedDaysAgo(40, "300.00");
+        advance.setCarryForwardReadyAmount(new BigDecimal("500.00"));
+
+        assertEquals("OVERDUE", ledger.statusFor(advance, new BigDecimal("300.00"), 2));
+    }
+
+    @Test
+    void advanceCloses_onceNothingIsHeldAndTheBalanceIsZero() {
+        CashAdvance advance = openAdvanceDisbursedDaysAgo(5, "0.00");
+
+        assertEquals("CLOSED", ledger.statusFor(advance, BigDecimal.ZERO.setScale(2), 2));
+    }
+
+    // ---- a late bill from an earlier trip set against this advance keeps it In progress
+
+    private CashAdvance paidOut(String disbursed, String carriedIn) {
+        return CashAdvance.builder().advanceId(UUID.randomUUID()).status("IN_PROGRESS")
+                .disbursedAmount(new BigDecimal(disbursed)).carriedInAmount(new BigDecimal(carriedIn)).build();
+    }
+
+    private com.expense_management_service.repository.CashAdvanceAdjustmentRepository adjustments(CashAdvance adv,
+            com.expense_management_service.entity.CashAdvanceAdjustment... rows) {
+        var repo = org.mockito.Mockito.mock(com.expense_management_service.repository.CashAdvanceAdjustmentRepository.class);
+        org.mockito.Mockito.lenient().when(repo.findByCashAdvance_AdvanceId(adv.getAdvanceId())).thenReturn(List.of(rows));
+        org.springframework.test.util.ReflectionTestUtils.setField(ledger, "adjustmentRepository", repo);
+        return repo;
+    }
+
+    private static com.expense_management_service.entity.CashAdvanceAdjustment lateBill(String amount) {
+        return com.expense_management_service.entity.CashAdvanceAdjustment.builder().adjustedAmount(new BigDecimal(amount))
+                .paymentMethod(com.expense_management_service.entity.CashAdvanceAdjustment.SUPPLEMENTARY_CLAIM).build();
+    }
+
+    @Test
+    void onlyALateBillSetAgainstIt_keepsTheAdvanceInProgress() {
+        CashAdvance adv = paidOut("2000", "1518");
+        adjustments(adv, lateBill("550"));
+        when(expenseReportRepository.findByCashAdvance_AdvanceIdOrderByCreatedAtAsc(adv.getAdvanceId())).thenReturn(List.of());
+
+        assertEquals("IN_PROGRESS", ledger.statusFor(adv, new BigDecimal("2968"), 2));
+    }
+
+    @Test
+    void onceItsOwnReportIsSubmitted_itIsSettlementPendingAsUsual() {
+        CashAdvance adv = paidOut("2000", "1518");
+        adjustments(adv, lateBill("550"));
+        ExpenseReport own = ExpenseReport.builder().reportStatus(com.expense_management_service.enums.ReportStatus.APPROVED).build();
+        when(expenseReportRepository.findByCashAdvance_AdvanceIdOrderByCreatedAtAsc(adv.getAdvanceId())).thenReturn(List.of(own));
+
+        assertEquals("SETTLEMENT_PENDING", ledger.statusFor(adv, new BigDecimal("1000"), 2));
+    }
+
+    @Test
+    void whenOtherMoneyAlsoMoved_suchAsASalaryDeduction_itIsSettlementPending() {
+        CashAdvance adv = paidOut("2000", "1518");
+        adjustments(adv, lateBill("550"));
+        when(expenseReportRepository.findByCashAdvance_AdvanceIdOrderByCreatedAtAsc(adv.getAdvanceId())).thenReturn(List.of());
+
+        // 3518 held − 550 late bill = 2968; a balance of 2468 means 500 more was recovered some other way.
+        assertEquals("SETTLEMENT_PENDING", ledger.statusFor(adv, new BigDecimal("2468"), 2));
     }
 }

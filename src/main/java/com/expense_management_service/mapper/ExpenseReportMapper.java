@@ -35,6 +35,8 @@ public class ExpenseReportMapper {
                 .tripEndDate(request.tripEndDate())
                 .reportingPeriodStart(request.reportingPeriodStart())
                 .reportingPeriodEnd(request.reportingPeriodEnd())
+                .projectId(request.projectId())
+                .clientId(request.clientId())
                 .build();
     }
 
@@ -46,6 +48,8 @@ public class ExpenseReportMapper {
         entity.setTripEndDate(request.tripEndDate());
         entity.setReportingPeriodStart(request.reportingPeriodStart());
         entity.setReportingPeriodEnd(request.reportingPeriodEnd());
+        entity.setProjectId(request.projectId());
+        entity.setClientId(request.clientId());
     }
 
     /** Convenience overload for call sites that don't (yet) have policy warning counts on hand — defaults to zero. */
@@ -90,7 +94,10 @@ public class ExpenseReportMapper {
                 entity.getReportingPeriodStart(),
                 entity.getReportingPeriodEnd(),
                 Boolean.TRUE.equals(entity.getNoPaymentDue()),
-                toPaymentConfirmation(entity)
+                toPaymentConfirmation(entity),
+                entity.getProjectId(),
+                entity.getClientId(),
+                entity.getLateSubmissionReason()
         );
     }
 
@@ -115,7 +122,7 @@ public class ExpenseReportMapper {
      */
     private LocalDate displayedDeadline(ExpenseReport entity) {
         CashAdvance advance = entity.getCashAdvance();
-        boolean linked = advance != null;
+        boolean linked = com.expense_management_service.service.impl.CorporateCardServiceImpl.hasCashAdvance(entity);
         if (entity.isExpenseDeadlineReopened()) {
             return null;
         }

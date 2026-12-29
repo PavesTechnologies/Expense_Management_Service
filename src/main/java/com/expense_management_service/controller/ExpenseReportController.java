@@ -48,7 +48,7 @@ public class ExpenseReportController {
     }
 
     @GetMapping("/{reportId}")
-    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE')")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE') or (hasRole('REPORTING_MANAGER') and @teamReportAccess.canViewReport(#reportId))")
     public ApiResponse<ExpenseReportResponse> getById(@PathVariable UUID reportId) {
         return ApiResponse.success(expenseReportService.getById(reportId));
     }
@@ -61,10 +61,14 @@ public class ExpenseReportController {
             @RequestParam(defaultValue = "createdAt") String sortBy,
             @RequestParam(defaultValue = "desc") String sortDirection,
             @RequestParam(required = false) String status,
-            @RequestParam(required = false) String search) {
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) String type) {
         int zeroBasedPage = Math.max(page - 1, 0);
         Sort sort = Sort.by(Sort.Direction.fromString(sortDirection), sortBy);
-        return ApiResponse.success(expenseReportService.getAll(PageRequest.of(zeroBasedPage, limit, sort), status, search));
+        // `type` (EXPENSE | SETTLEMENT) is optional; without it the original three-argument lookup runs unchanged.
+        return ApiResponse.success(type == null || type.isBlank()
+                ? expenseReportService.getAll(PageRequest.of(zeroBasedPage, limit, sort), status, search)
+                : expenseReportService.getAll(PageRequest.of(zeroBasedPage, limit, sort), status, search, type));
     }
 
     @DeleteMapping("/{reportId}")
@@ -76,7 +80,11 @@ public class ExpenseReportController {
 
     @PostMapping("/{reportId}/submit")
     @PreAuthorize("hasAnyRole('ADMIN','GENERAL')")
-    public ApiResponse<ExpenseReportResponse> submit(@PathVariable UUID reportId) {
-        return ApiResponse.success("Expense report submitted for approval", approvalWorkflowService.submit(reportId));
+    public ApiResponse<ExpenseReportResponse> submit(@PathVariable UUID reportId,
+            @RequestBody(required = false) @jakarta.validation.Valid com.expense_management_service.dto.request.SubmitReportRequest body) {
+        String lateReason = body != null ? body.lateSubmissionReason() : null;
+        String overLimitReason = body != null ? body.overLimitReason() : null;
+        String overBudgetReason = body != null ? body.overBudgetReason() : null;
+        return ApiResponse.success("Expense report submitted for approval", approvalWorkflowService.submit(reportId, lateReason, overLimitReason, overBudgetReason));
     }
 }

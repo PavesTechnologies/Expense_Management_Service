@@ -81,7 +81,22 @@ public class CashAdvanceBudgetAllocator {
      * @param fiscalYear the fiscal year whose budget is charged (e.g. {@code 2026-2027})
      */
     public void allocateOnFinalApproval(CashAdvance advance, String fiscalYear) {
+        allocateOnFinalApproval(advance, fiscalYear, advance.getAmount());
+    }
+
+    /**
+     * As above, charging {@code principal} (in the advance's currency) instead of the full amount: the new cash only,
+     * when part of the advance is a balance carried in from an earlier advance that was budgeted there.
+     */
+    public void allocateOnFinalApproval(CashAdvance advance, String fiscalYear, BigDecimal principal) {
         CostCenter costCenter = advance.getCostCenter();
+        if (principal == null || principal.signum() <= 0) {
+            // Nothing new is paid out (the carried-in balance covers it all): no budget is charged twice.
+            if (principal != null && advance.getAmount() != null && advance.getAmount().signum() > 0) {
+                log.info("Cash advance {} is fully covered by carried-in balance; no new budget charged.", advance.getAdvanceId());
+                return;
+            }
+        }
 
         if (advance.getAmount() == null || advance.getAmount().signum() <= 0) {
             throw new BusinessRuleViolationException("Cash advance amount must be greater than zero.");
@@ -100,7 +115,7 @@ public class CashAdvanceBudgetAllocator {
         }
 
         Currency base = resolveBaseCurrency();
-        BigDecimal basePrincipal = toBaseCurrency(advance, base);
+        BigDecimal basePrincipal = toBaseCurrency(advance, base, principal);
 
         BigDecimal rate = resolveFeeRate();
         BigDecimal baseFee = rate == null
@@ -143,16 +158,20 @@ public class CashAdvanceBudgetAllocator {
      * charging the budget in the wrong currency.
      */
     BigDecimal toBaseCurrency(CashAdvance advance, Currency base) {
+        return toBaseCurrency(advance, base, advance.getAmount());
+    }
+
+    BigDecimal toBaseCurrency(CashAdvance advance, Currency base, BigDecimal amount) {
         Currency local = advance.getCurrency();
         if (local == null || local.getCurrencyId() == null) {
             throw new BusinessRuleViolationException(
                     "Cash advance " + advance.getAdvanceId() + " has no currency; it cannot be charged to the budget.");
         }
         if (local.getCurrencyId().equals(base.getCurrencyId())) {
-            return advance.getAmount().setScale(base.getDecimalPlaces(), RoundingMode.HALF_UP);
+            return amount.setScale(base.getDecimalPlaces(), RoundingMode.HALF_UP);
         }
         return exchangeRateService.convertAmount(
-                advance.getAmount(), local.getCurrencyId(), base.getCurrencyId(), LocalDate.now());
+                amount, local.getCurrencyId(), base.getCurrencyId(), LocalDate.now());
     }
 
     Currency resolveBaseCurrency() {

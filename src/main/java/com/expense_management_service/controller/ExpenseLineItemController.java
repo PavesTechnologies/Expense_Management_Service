@@ -4,6 +4,8 @@ import java.util.List;
 
 import com.expense_management_service.common.ApiResponse;
 import com.expense_management_service.dto.request.ExpenseLineItemRequest;
+import com.expense_management_service.dto.request.PolicyPreviewRequest;
+import com.expense_management_service.dto.response.PolicyWarningResponse;
 import com.expense_management_service.dto.response.ExpenseDateRangeResponse;
 import com.expense_management_service.dto.response.ExpenseLineItemResponse;
 import com.expense_management_service.service.ExpenseLineItemService;
@@ -37,6 +39,17 @@ public class ExpenseLineItemController {
         return ApiResponse.success("Expense line item added", expenseLineItemService.create(reportId, request));
     }
 
+    /**
+     * Policy warnings the line-item form would raise as it stands right now, for showing while the
+     * employee types. Saves nothing; the same rules run again (authoritatively) on create/update.
+     */
+    @PostMapping("/policy-preview")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL')")
+    public ApiResponse<List<PolicyWarningResponse>> previewPolicy(@PathVariable UUID reportId,
+                                                                  @Valid @RequestBody PolicyPreviewRequest request) {
+        return ApiResponse.success(expenseLineItemService.previewPolicy(reportId, request));
+    }
+
     @PutMapping("/{lineItemId}")
     @PreAuthorize("hasAnyRole('ADMIN','GENERAL')")
     public ApiResponse<ExpenseLineItemResponse> update(@PathVariable UUID reportId,
@@ -46,7 +59,7 @@ public class ExpenseLineItemController {
     }
 
     @GetMapping("/{lineItemId}")
-    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE')")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE') or (hasRole('REPORTING_MANAGER') and @teamReportAccess.canViewReport(#reportId))")
     public ApiResponse<ExpenseLineItemResponse> getById(@PathVariable UUID reportId, @PathVariable UUID lineItemId) {
         return ApiResponse.success(expenseLineItemService.getById(reportId, lineItemId));
     }
@@ -58,7 +71,7 @@ public class ExpenseLineItemController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE')")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','MANAGER','FINANCE_EXECUTIVE') or (hasRole('REPORTING_MANAGER') and @teamReportAccess.canViewReport(#reportId))")
     public ApiResponse<List<ExpenseLineItemResponse>> getAll(@PathVariable UUID reportId) {
         return ApiResponse.success(expenseLineItemService.getAllForReport(reportId));
     }

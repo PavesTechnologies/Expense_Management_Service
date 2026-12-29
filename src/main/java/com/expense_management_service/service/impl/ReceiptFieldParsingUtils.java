@@ -7,6 +7,7 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Locale;
@@ -26,6 +27,9 @@ final class ReceiptFieldParsingUtils {
     }
 
     private static final Pattern TIME_PATTERN = Pattern.compile("(\\d{1,2}:\\d{2}(?::\\d{2})?\\s?(?:[AaPp][Mm])?)");
+
+    /** A money amount: optional sign, digits with optional thousands commas, optional decimals. */
+    private static final Pattern AMOUNT_NUMBER = Pattern.compile("-?\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|-?\\d+(?:\\.\\d+)?");
 
     /**
      * Common receipt date formats, tried in order — Textract returns the date as free text,
@@ -52,13 +56,18 @@ final class ReceiptFieldParsingUtils {
             DateTimeFormatter.ofPattern("dd-MM-yyyy"),
             DateTimeFormatter.ofPattern("dd.MM.yyyy"),
             DateTimeFormatter.ofPattern("yyyy/MM/dd"),
-            DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH),
-            DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.ENGLISH),
-            DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH),
-            DateTimeFormatter.ofPattern("d MMMM yyyy", Locale.ENGLISH),
-            DateTimeFormatter.ofPattern("d-MMM-yyyy", Locale.ENGLISH),
-            DateTimeFormatter.ofPattern("d.MMM.yyyy", Locale.ENGLISH)
+            // Month names are matched case-insensitively: receipts print "10 NOV 2026" as often as "10 Nov 2026".
+            caseInsensitive("MMM d, yyyy"),
+            caseInsensitive("MMMM d, yyyy"),
+            caseInsensitive("d MMM yyyy"),
+            caseInsensitive("d MMMM yyyy"),
+            caseInsensitive("d-MMM-yyyy"),
+            caseInsensitive("d.MMM.yyyy")
     );
+
+    private static DateTimeFormatter caseInsensitive(String pattern) {
+        return new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern(pattern).toFormatter(Locale.ENGLISH);
+    }
 
     private static final List<DateTimeFormatter> TIME_FORMATS = List.of(
             DateTimeFormatter.ofPattern("H:mm:ss"),
@@ -142,10 +151,13 @@ final class ReceiptFieldParsingUtils {
         if (rawText == null) {
             return null;
         }
-        String numeric = rawText.replaceAll("[^0-9.-]", "");
-        if (numeric.isBlank()) {
+        // Take the first number in the text. Stripping every non-digit is wrong for "Rs. 357.00": the dot of "Rs."
+        // survives and gives ".357.00", which never parses, so currency-prefixed totals and taxes were lost.
+        Matcher number = AMOUNT_NUMBER.matcher(rawText);
+        if (!number.find()) {
             return null;
         }
+        String numeric = number.group().replace(",", "");
         try {
             return new BigDecimal(numeric).setScale(4, RoundingMode.HALF_UP);
         } catch (NumberFormatException e) {

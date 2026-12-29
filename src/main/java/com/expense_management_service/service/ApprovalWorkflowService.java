@@ -21,7 +21,41 @@ import java.util.UUID;
 public interface ApprovalWorkflowService {
 
     /** Resolves the matching flow, materialises the chain, activates the first level. */
-    ExpenseReportResponse submit(UUID reportId);
+    default ExpenseReportResponse submit(UUID reportId) {
+        return submit(reportId, null);
+    }
+
+    /**
+     * Same as {@link #submit(UUID)}; {@code lateSubmissionReason} lets the employee submit a report that is past its
+     * submission deadline by explaining the delay (ignored when the report is on time).
+     */
+    default ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason) {
+        return submit(reportId, lateSubmissionReason, null);
+    }
+
+    /**
+     * Same as {@link #submit(UUID, String)}; {@code overLimitReason} is the employee's explanation when the report's
+     * company card spend is over the trip's spending limit. Required then (unless one was already given for this
+     * report), ignored otherwise. Over the limit never blocks the report: the reason is shown to every approver.
+     */
+    default ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason) {
+        return submit(reportId, lateSubmissionReason, overLimitReason, null);
+    }
+
+    /**
+     * Same as {@link #submit(UUID, String, String)}; {@code overBudgetReason} is the employee's explanation when the
+     * report's company card spend takes a cost center over its budget. The card was already charged, so such spend is
+     * accepted with a reason (recorded in the audit log); without one the submit is refused and asks for it. Other
+     * spend over budget is still refused.
+     */
+    ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason, String overBudgetReason);
+
+    /**
+     * The report's owner changes their reason for going over a company card's trip spending limit, while the report is
+     * not yet decided (Draft, waiting for approval, or sent back). The new reason is what approvers and Finance see;
+     * earlier ones stay in the audit trail. Returns the saved reason.
+     */
+    String updateOverLimitReason(UUID reportId, String actingEmployeeId, String overLimitReason);
 
     /** Employee-initiated: PENDING_APPROVAL/AWAITING_CORRECTION -> DRAFT. Blocked once any level has approved (§6). */
     ExpenseReportResponse recall(UUID reportId, String actingEmployeeId);
@@ -54,6 +88,11 @@ public interface ApprovalWorkflowService {
 
     /** Approves every line item on a report in one transaction - only for reports with zero pending flags (§4.4/§10.3). */
     ExpenseReportResponse bulkApprove(UUID reportId, String actingEmployeeId);
+
+    /** Approves every line; open policy violations are authorized with {@code justification} (required when there are any). */
+    default ExpenseReportResponse bulkApprove(UUID reportId, String actingEmployeeId, String justification) {
+        return bulkApprove(reportId, actingEmployeeId);
+    }
 
     /**
      * Current-submission-cycle line item review status + comment - lets the report owner see what

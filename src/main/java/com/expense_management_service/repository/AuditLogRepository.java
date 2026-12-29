@@ -17,6 +17,10 @@ public interface AuditLogRepository extends JpaRepository<AuditLog, UUID> {
     /** History of one record, newest first. */
     List<AuditLog> findTop200ByEntityNameAndEntityIdOrderByPerformedAtDesc(String entityName, UUID entityId);
 
+    /** One action recorded against any of the given records, newest first. */
+    List<AuditLog> findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc(String entityName, String action,
+                                                                                java.util.Collection<UUID> entityIds);
+
     /**
      * The audit trail, newest first, with every filter optional ({@code q} is already lower-cased
      * and wrapped in %; {@code to} is exclusive).
@@ -43,6 +47,20 @@ public interface AuditLogRepository extends JpaRepository<AuditLog, UUID> {
                           @Param("to") LocalDateTime to,
                           @Param("q") String q,
                           Pageable pageable);
+
+    /**
+     * Records of one entity type that any of {@code actors} acted on with {@code action}, each with the time of that
+     * actor's latest such action, most recent first. Row = [entityId (UUID), latest performedAt (LocalDateTime)].
+     */
+    @Query("""
+            select a.entityId, max(a.performedAt) from AuditLog a
+            where a.entityName = :entityName and a.action = :action and a.performedBy in :actors
+            group by a.entityId
+            order by max(a.performedAt) desc
+            """)
+    List<Object[]> findEntityIdsActedOnBy(@Param("entityName") String entityName,
+                                          @Param("action") String action,
+                                          @Param("actors") java.util.Collection<String> actors);
 
     @Query("select distinct a.entityName from AuditLog a order by a.entityName")
     List<String> findDistinctEntityNames();

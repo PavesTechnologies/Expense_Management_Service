@@ -72,8 +72,10 @@ class CashAdvanceCarryForwardServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new CashAdvanceCarryForwardService(cashAdvanceRepository, carryForwardRepository,
-                new CashAdvanceBalanceLedger(auditLogRepository, org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)), currentUserService);
+        service = new CashAdvanceCarryForwardService(cashAdvanceRepository, TestBalanceCalculators.storedCache(), carryForwardRepository,
+                new CashAdvanceBalanceLedger(auditLogRepository, TestBalanceCalculators.storedCache(), org.mockito.Mockito.mock(com.expense_management_service.repository.ExpenseReportRepository.class)), currentUserService,
+                org.mockito.Mockito.mock(com.expense_management_service.repository.CashAdvanceAdjustmentRepository.class,
+                        inv -> java.util.List.of(org.mockito.Mockito.mock(com.expense_management_service.entity.CashAdvanceAdjustment.class, inv2 -> true))));
         ReflectionTestUtils.setField(service, "enabled", true);
 
         inr = Currency.builder().currencyCode("INR").decimalPlaces(2).build();
@@ -112,6 +114,7 @@ class CashAdvanceCarryForwardServiceTest {
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken(employeeId, null, authorities));
         lenient().when(currentUserService.getEmployeeId()).thenReturn(employeeId);
+        org.mockito.Mockito.lenient().when(currentUserService.getActorId()).thenReturn(employeeId);
     }
 
     private CashAdvanceCarryForwardRequest proposal(BigDecimal amount) {
@@ -329,7 +332,7 @@ class CashAdvanceCarryForwardServiceTest {
 
         assertThatThrownBy(() -> service.approve(allocation.getCarryForwardId(), new CarryForwardDecisionRequest(GOOD_REASON)))
                 .isInstanceOf(BusinessRuleViolationException.class)
-                .hasMessageContaining("Only Finance");
+                .hasMessageContaining("manager or Finance");
     }
 
     @Test
@@ -481,23 +484,65 @@ class CashAdvanceCarryForwardServiceTest {
                 .hasMessageContaining("Only applied carry-forwards can be reversed");
     }
 
-    // ---------------------------------------------------------------- ready carry-forward (applied on approval)
+    // ---------------------------------------------------------------- held carry-forward (Finance moves it at once)
 
     @Test
-    void markReady_storesTheAmount_forTheOwner() {
-        actAs(EMPLOYEE, "GENERAL");
-        lenient().when(currentUserService.getEmployeeId()).thenReturn(EMPLOYEE);
+    void markReady_byFinance_movesTheMoneyAtOnce_intoTheHeldOutstanding() {
+        actAs(FINANCE_APPROVER, "FINANCE");
 
         var response = service.markReady(sourceId, new BigDecimal("400.00"), GOOD_REASON);
 
+        assertThat(source.getOutstandingBalance()).isEqualByComparingTo("600.00");
+        assertThat(source.getCarriedOutAmount()).isEqualByComparingTo("400.00");
         assertThat(source.getCarryForwardReadyAmount()).isEqualByComparingTo("400.00");
         assertThat(response.readyAmount()).isEqualByComparingTo("400.00");
     }
 
     @Test
-    void markReady_refusesMoreThanTheUnallocatedBalance() {
+    void markReady_addsToWhatIsAlreadyHeld() {
+        actAs(FINANCE_APPROVER, "FINANCE");
+
+        service.markReady(sourceId, new BigDecimal("300.00"), GOOD_REASON);
+        service.markReady(sourceId, new BigDecimal("200.00"), GOOD_REASON);
+
+        assertThat(source.getCarryForwardReadyAmount()).isEqualByComparingTo("500.00");
+        assertThat(source.getOutstandingBalance()).isEqualByComparingTo("500.00");
+    }
+
+    @Test
+    void markReady_ofTheWholeBalance_keepsTheAdvanceOpen_notClosed() {
+        actAs(FINANCE_APPROVER, "FINANCE");
+
+        service.markReady(sourceId, new BigDecimal("1000.00"), GOOD_REASON);
+
+        assertThat(source.getOutstandingBalance()).isEqualByComparingTo("0.00");
+        assertThat(source.getStatus()).isEqualTo("SETTLEMENT_PENDING");
+    }
+
+    @Test
+    void markReady_duringExpenseReview_keepsTheReviewStatus() {
+        actAs(FINANCE_APPROVER, "FINANCE");
+        source.setStatus("EXPENSE_SUBMITTED");
+
+        service.markReady(sourceId, new BigDecimal("400.00"), GOOD_REASON);
+
+        assertThat(source.getStatus()).isEqualTo("EXPENSE_SUBMITTED");
+        assertThat(source.getCarryForwardReadyAmount()).isEqualByComparingTo("400.00");
+    }
+
+    @Test
+    void markReady_isFinanceOnly() {
         actAs(EMPLOYEE, "GENERAL");
-        lenient().when(currentUserService.getEmployeeId()).thenReturn(EMPLOYEE);
+
+        assertThatThrownBy(() -> service.markReady(sourceId, new BigDecimal("100.00"), GOOD_REASON))
+                .isInstanceOf(BusinessRuleViolationException.class)
+                .hasMessageContaining("Only Finance");
+        assertThat(source.getCarryForwardReadyAmount()).isNull();
+    }
+
+    @Test
+    void markReady_refusesMoreThanTheUnallocatedBalance() {
+        actAs(FINANCE_APPROVER, "FINANCE");
 
         assertThatThrownBy(() -> service.markReady(sourceId, new BigDecimal("1500.00"), GOOD_REASON))
                 .isInstanceOf(BusinessRuleViolationException.class)
@@ -506,8 +551,7 @@ class CashAdvanceCarryForwardServiceTest {
 
     @Test
     void markReady_refusesAnOverdueSource() {
-        actAs(EMPLOYEE, "GENERAL");
-        lenient().when(currentUserService.getEmployeeId()).thenReturn(EMPLOYEE);
+        actAs(FINANCE_APPROVER, "FINANCE");
         source.setStatus("OVERDUE");
 
         assertThatThrownBy(() -> service.markReady(sourceId, new BigDecimal("100.00"), GOOD_REASON))
@@ -516,41 +560,205 @@ class CashAdvanceCarryForwardServiceTest {
     }
 
     @Test
-    void applyReady_appliesCappedAtTheDestinationAmount_andLeavesTheRestReady() {
-        source.setCarryForwardReadyAmount(new BigDecimal("800.00"));
-        lenient().when(cashAdvanceRepository.findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(EMPLOYEE))
-                .thenReturn(List.of(source));
+    void setOff_takesTheHeldMoneyIntoTheApprovedAdvance_cappedAtItsAmount() {
+        holdOnSource("800.00");
+        destination.setRecommendedTreatment("SET_OFF");
 
         service.applyReadyForDestination(destination);
 
         assertThat(destination.getCarriedInAmount()).isEqualByComparingTo("500.00");
-        assertThat(source.getOutstandingBalance()).isEqualByComparingTo("500.00");
-        assertThat(source.getCarriedOutAmount()).isEqualByComparingTo("500.00");
         assertThat(source.getCarryForwardReadyAmount()).isEqualByComparingTo("300.00");
+        assertThat(source.getOutstandingBalance()).isEqualByComparingTo("200.00");
         verify(carryForwardRepository).save(argThat(cf -> CashAdvanceCarryForward.APPLIED.equals(cf.getStatus())
                 && cf.getAmount().compareTo(new BigDecimal("500.00")) == 0));
     }
 
     @Test
-    void applyReady_takesTheOldestSourceFirst() {
-        CashAdvance older = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(EMPLOYEE).currency(inr)
-                .amount(new BigDecimal("1000.00")).outstandingBalance(new BigDecimal("1000.00")).status("DISBURSED")
+    void setOff_usesOnlyTheAdvanceAndAmountTheManagerNamed() {
+        CashAdvance other = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(EMPLOYEE).currency(inr)
+                .amount(new BigDecimal("1000.00")).outstandingBalance(BigDecimal.ZERO).status("SETTLEMENT_PENDING")
                 .carryForwardReadyAmount(new BigDecimal("300.00")).build();
         source.setCarryForwardReadyAmount(new BigDecimal("400.00"));
         lenient().when(cashAdvanceRepository.findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(EMPLOYEE))
-                .thenReturn(List.of(older, source));
+                .thenReturn(List.of(other, source));
+        destination.setRecommendedTreatment("SET_OFF");
+        destination.setRecommendedSourceAdvanceId(sourceId.toString());
+        destination.setRecommendedSetOffAmount(new BigDecimal("250.00"));
 
         service.applyReadyForDestination(destination);
 
-        assertThat(older.getCarryForwardReadyAmount()).isNull();
-        assertThat(source.getCarryForwardReadyAmount()).isEqualByComparingTo("200.00");
-        assertThat(destination.getCarriedInAmount()).isEqualByComparingTo("500.00");
+        assertThat(other.getCarryForwardReadyAmount()).isEqualByComparingTo("300.00");
+        assertThat(source.getCarryForwardReadyAmount()).isEqualByComparingTo("150.00");
+        assertThat(destination.getCarriedInAmount()).isEqualByComparingTo("250.00");
+    }
+
+    @Test
+    void setOff_readsTheHeldBalanceAfterLocking_soMoneyAlreadyTakenIsNeverMovedTwice() {
+        // The list query returned an out-of-date copy saying 800 is held; another approval has since taken 600 of it.
+        CashAdvance staleCopy = CashAdvance.builder().advanceId(sourceId).employeeId(EMPLOYEE).currency(inr)
+                .amount(new BigDecimal("1000.00")).outstandingBalance(new BigDecimal("200.00")).status("DISBURSED")
+                .carryForwardReadyAmount(new BigDecimal("800.00")).build();
+        source.setOutstandingBalance(new BigDecimal("200.00"));
+        source.setCarryForwardReadyAmount(new BigDecimal("200.00")); // the locked, current row
+        when(cashAdvanceRepository.findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(EMPLOYEE))
+                .thenReturn(List.of(staleCopy));
+        destination.setRecommendedTreatment("SET_OFF");
+
+        service.applyReadyForDestination(destination);
+
+        assertThat(destination.getCarriedInAmount()).isEqualByComparingTo("200.00");
+        assertThat(source.getCarryForwardReadyAmount()).isNull();
+        verify(carryForwardRepository).save(argThat(cf -> cf.getAmount().compareTo(new BigDecimal("200.00")) == 0));
+    }
+
+    @Test
+    void aRequestThatIsNotASetOff_leavesTheHeldMoneyWhereItIs() {
+        holdOnSource("800.00");
+
+        service.applyReadyForDestination(destination);
+
+        assertThat(destination.getCarriedInAmount()).isNull();
+        assertThat(source.getCarryForwardReadyAmount()).isEqualByComparingTo("800.00");
+        verify(carryForwardRepository, never()).save(any(CashAdvanceCarryForward.class));
+    }
+
+    // ------------------------------------------------------------ Cash Advance + Carry Forward request
+
+    @Test
+    void carryForwardRequest_takesAllHeldMoneyIn_andPaysOnlyTheNewCash() {
+        holdOnSource("800.00");
+
+        BigDecimal moved = service.applyHeldCarryForward(destination, FINANCE_APPROVER);
+
+        assertThat(moved).isEqualByComparingTo("800.00");
+        // New cash 500 + carried 800. Disbursement pays amount - carriedIn = 500.
+        assertThat(destination.getAmount()).isEqualByComparingTo("1300.00");
+        assertThat(destination.getOutstandingBalance()).isEqualByComparingTo("1300.00");
+        assertThat(destination.getCarriedInAmount()).isEqualByComparingTo("800.00");
+        assertThat(source.getCarryForwardReadyAmount()).isNull();
+        verify(carryForwardRepository).save(argThat(cf -> CashAdvanceCarryForward.APPLIED.equals(cf.getStatus())
+                && cf.getAmount().compareTo(new BigDecimal("800.00")) == 0
+                && FINANCE_APPROVER.equals(cf.getApprovedBy())));
+    }
+
+    @Test
+    void carryForwardRequest_takesFromEveryHoldingAdvance_sameCurrencyOnly() {
+        Currency usd = Currency.builder().currencyCode("USD").decimalPlaces(2).build();
+        CashAdvance other = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(EMPLOYEE).currency(inr)
+                .amount(new BigDecimal("1000.00")).outstandingBalance(BigDecimal.ZERO).status("SETTLEMENT_PENDING")
+                .carryForwardReadyAmount(new BigDecimal("300.00")).build();
+        CashAdvance foreign = CashAdvance.builder().advanceId(UUID.randomUUID()).employeeId(EMPLOYEE).currency(usd)
+                .amount(new BigDecimal("100.00")).outstandingBalance(BigDecimal.ZERO).status("SETTLEMENT_PENDING")
+                .carryForwardReadyAmount(new BigDecimal("50.00")).build();
+        source.setCarryForwardReadyAmount(new BigDecimal("400.00"));
+        lenient().when(cashAdvanceRepository.findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(EMPLOYEE))
+                .thenReturn(List.of(other, foreign, source));
+        lenient().when(cashAdvanceRepository.findByIdForUpdate(other.getAdvanceId())).thenReturn(Optional.of(other));
+
+        BigDecimal moved = service.applyHeldCarryForward(destination, FINANCE_APPROVER);
+
+        assertThat(moved).isEqualByComparingTo("700.00");
+        assertThat(destination.getAmount()).isEqualByComparingTo("1200.00");
+        assertThat(destination.getCarriedInAmount()).isEqualByComparingTo("700.00");
+        assertThat(other.getCarryForwardReadyAmount()).isNull();
+        assertThat(source.getCarryForwardReadyAmount()).isNull();
+        assertThat(foreign.getCarryForwardReadyAmount()).isEqualByComparingTo("50.00");
+    }
+
+    @Test
+    void carryForwardRequest_movesNoMoreThanTheLimitTheRequestShowed() {
+        holdOnSource("800.00");
+
+        BigDecimal moved = service.applyHeldCarryForward(destination, FINANCE_APPROVER, new BigDecimal("300.00"));
+
+        assertThat(moved).isEqualByComparingTo("300.00");
+        assertThat(destination.getAmount()).isEqualByComparingTo("800.00");
+        assertThat(destination.getCarriedInAmount()).isEqualByComparingTo("300.00");
+        assertThat(source.getCarryForwardReadyAmount()).isEqualByComparingTo("500.00");
+    }
+
+    @Test
+    void carryForwardRequest_whenFinanceReturnedTheHeldMoney_isJustItsNewCash() {
+        lenient().when(cashAdvanceRepository.findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(EMPLOYEE))
+                .thenReturn(List.of());
+
+        BigDecimal moved = service.applyHeldCarryForward(destination, FINANCE_APPROVER);
+
+        assertThat(moved).isEqualByComparingTo("0");
+        assertThat(destination.getAmount()).isEqualByComparingTo("500.00");
+        assertThat(destination.getCarriedInAmount()).isNull();
+        verify(carryForwardRepository, never()).save(any(CashAdvanceCarryForward.class));
+    }
+
+    @Test
+    void carryForwardRequest_alreadyApplied_neverMovesTheMoneyTwice() {
+        holdOnSource("800.00");
+        destination.setCarriedInAmount(new BigDecimal("300.00"));
+        lenient().when(carryForwardRepository.findByDestinationAdvance_AdvanceIdAndStatusIn(eq(destinationId), anyCollection()))
+                .thenReturn(List.of(appliedAllocation(new BigDecimal("300.00"))));
+
+        BigDecimal moved = service.applyHeldCarryForward(destination, FINANCE_APPROVER);
+
+        assertThat(moved).isEqualByComparingTo("300.00");
+        assertThat(source.getCarryForwardReadyAmount()).isEqualByComparingTo("800.00");
+        assertThat(destination.getAmount()).isEqualByComparingTo("500.00");
+    }
+
+    @Test
+    void carryForwardRequest_isRefusedWhileTheFeatureIsDisabled() {
+        ReflectionTestUtils.setField(service, "enabled", false);
+
+        assertThatThrownBy(() -> service.applyHeldCarryForward(destination, FINANCE_APPROVER))
+                .isInstanceOf(BusinessRuleViolationException.class);
+        assertThat(service.isEnabled()).isFalse();
+    }
+
+    private void holdOnSource(String amount) {
+        source.setCarryForwardReadyAmount(new BigDecimal(amount));
+        source.setOutstandingBalance(new BigDecimal("200.00"));
+        lenient().when(cashAdvanceRepository.findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(EMPLOYEE))
+                .thenReturn(List.of(source));
+    }
+
+    private CashAdvanceCarryForward proposedRow(BigDecimal amount) {
+        return CashAdvanceCarryForward.builder().carryForwardId(UUID.randomUUID())
+                .sourceAdvance(source).destinationAdvance(destination).employeeId(EMPLOYEE)
+                .currencyCode("INR").amount(amount).status(CashAdvanceCarryForward.PROPOSED)
+                .reason("Automatic proposal from a ready balance").requestedBy("SYSTEM").build();
+    }
+
+    @Test
+    void managerOfTheSourceAdvance_canApproveTheProposal() {
+        source.setManagerId("MGR-1");
+        CashAdvanceCarryForward row = proposedRow(new BigDecimal("300.00"));
+        lenient().when(carryForwardRepository.findByIdForUpdate(row.getCarryForwardId())).thenReturn(Optional.of(row));
+        actAs("MGR-1", "MANAGER");
+
+        var response = service.approve(row.getCarryForwardId(), new CarryForwardDecisionRequest("Manager confirmed the cancelled trip"));
+
+        assertThat(response.status()).isEqualTo("APPLIED");
+        assertThat(destination.getCarriedInAmount()).isEqualByComparingTo("300.00");
+    }
+
+    @Test
+    void anotherManager_cannotApproveOrRejectTheProposal() {
+        source.setManagerId("MGR-1");
+        CashAdvanceCarryForward row = proposedRow(new BigDecimal("300.00"));
+        lenient().when(carryForwardRepository.findByIdForUpdate(row.getCarryForwardId())).thenReturn(Optional.of(row));
+        actAs("MGR-2", "MANAGER");
+
+        assertThatThrownBy(() -> service.approve(row.getCarryForwardId(), new CarryForwardDecisionRequest("Not my team's advance")))
+                .hasMessageContaining("manager or Finance");
+        assertThatThrownBy(() -> service.reject(row.getCarryForwardId(), new CarryForwardDecisionRequest("Not my team's advance")))
+                .hasMessageContaining("manager or Finance");
+        assertThat(destination.getCarriedInAmount()).isNull();
     }
 
     @Test
     void applyReady_doesNothingWhileTheFeatureIsDisabled() {
         ReflectionTestUtils.setField(service, "enabled", false);
         source.setCarryForwardReadyAmount(new BigDecimal("800.00"));
+        destination.setRecommendedTreatment("SET_OFF");
 
         service.applyReadyForDestination(destination);
 
@@ -559,14 +767,16 @@ class CashAdvanceCarryForwardServiceTest {
     }
 
     @Test
-    void cancelReady_clearsTheReadyAmount() {
-        actAs(EMPLOYEE, "GENERAL");
-        lenient().when(currentUserService.getEmployeeId()).thenReturn(EMPLOYEE);
-        source.setCarryForwardReadyAmount(new BigDecimal("400.00"));
+    void cancelReady_returnsTheHeldMoneyToItsAdvance() {
+        actAs(FINANCE_APPROVER, "FINANCE");
+        service.markReady(sourceId, new BigDecimal("400.00"), GOOD_REASON);
 
         var response = service.cancelReady(sourceId, GOOD_REASON);
 
         assertThat(source.getCarryForwardReadyAmount()).isNull();
+        assertThat(source.getCarriedOutAmount()).isEqualByComparingTo("0.00");
+        assertThat(source.getOutstandingBalance()).isEqualByComparingTo("1000.00");
         assertThat(response.readyAmount()).isNull();
     }
+
 }

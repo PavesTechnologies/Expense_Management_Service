@@ -55,14 +55,22 @@ public class ExpenseReportServiceImpl implements ExpenseReportService {
     private final CurrencyRepository currencyRepository;
     private final UmsClient umsClient;
     private final CurrentUserService currentUserService;
+
+    /** A manager may read their direct reports' submitted reports (see TeamReportAccess). Optional so tests can omit it. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.security.TeamReportAccess teamReportAccess;
     private final ExpenseReportMapper expenseReportMapper;
     private final PolicyViolationRepository policyViolationRepository;
     private final com.expense_management_service.repository.CashAdvanceRepository cashAdvanceRepository;
 
-    /** Advance statuses in which the employee may attach expenses to settle it. */
+    /**
+     * Advance statuses in which the employee may attach expenses to settle it. OVERDUE is included: late bills are still
+     * the cheapest way to clear the money, the advance stays OVERDUE until its balance is zero, and the report carries a
+     * late-submission note for the approver.
+     */
     private static final java.util.Set<String> LINKABLE_ADVANCE_STATUSES = java.util.Set.of(
             "DISBURSED", "IN_PROGRESS", "EXPENSE_SUBMITTED", "EXPENSE_VERIFIED",
-            "SETTLEMENT_PENDING", "PARTIALLY_ADJUSTED", "PARTIALLY_SETTLED");
+            "SETTLEMENT_PENDING", "PARTIALLY_ADJUSTED", "PARTIALLY_SETTLED", "OVERDUE");
 
     /** Minimum character length for the business purpose free-text field — configurable per FR: "minimum 10 characters (configurable)". */
     @Value("${expense-report.business-purpose.min-length:10}")
@@ -124,10 +132,27 @@ public class ExpenseReportServiceImpl implements ExpenseReportService {
         }
 
         String status = advance.getStatus() != null ? advance.getStatus().toUpperCase() : "";
+        // A company card request takes its trip's expenses once the card is issued: no cash is paid on it, and the
+        // report is what the issued card is charged on.
+        if (CorporateCardServiceImpl.isCardAdvance(advance)) {
+            if (!CorporateCardServiceImpl.CARD_ISSUED.equals(status)) {
+                throw new BusinessRuleViolationException(
+                        "Expenses can be added to a company card request once Finance has issued the card. Current status: "
+                                + advance.getStatus());
+            }
+            return advance;
+        }
         if (!LINKABLE_ADVANCE_STATUSES.contains(status)) {
             throw new BusinessRuleViolationException(
                     "Expenses can be linked only to a disbursed advance awaiting settlement. Current status: "
                             + advance.getStatus());
+        }
+        // The status is not enough: expenses settle cash the employee actually received, so the advance must be paid out.
+        boolean paidOut = advance.getDisbursedAt() != null
+                || (advance.getDisbursedAmount() != null && advance.getDisbursedAmount().signum() > 0);
+        if (!paidOut) {
+            throw new BusinessRuleViolationException(
+                    "This cash advance has not been disbursed yet. An expense report can be linked once Finance pays it out.");
         }
         return advance;
     }
@@ -184,6 +209,22 @@ public class ExpenseReportServiceImpl implements ExpenseReportService {
                 : expenseReportRepository.searchByEmployeeIdAndStatusAndQuery(
                         caller.employeeId(), normalizedStatus, normalizedQuery, pageable);
 
+        return PageResponse.of(page.map(this::toResponse));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public PageResponse<ExpenseReportResponse> getAll(Pageable pageable, String status, String search, String type) {
+        String normalizedType = type == null ? "" : type.trim().toUpperCase();
+        if (normalizedType.isEmpty()) {
+            return getAll(pageable, status, search);
+        }
+        if (!normalizedType.equals("EXPENSE") && !normalizedType.equals("SETTLEMENT")) {
+            throw new BusinessRuleViolationException("Unknown report type '" + type + "'. Use EXPENSE or SETTLEMENT.");
+        }
+        CurrentUser caller = currentUserService.getCurrentUser();
+        var page = expenseReportRepository.searchByEmployeeIdAndStatusAndQueryAndType(
+                caller.employeeId(), parseStatus(status), sanitizeSearch(search), normalizedType.equals("SETTLEMENT"), pageable);
         return PageResponse.of(page.map(this::toResponse));
     }
 
@@ -313,6 +354,9 @@ public class ExpenseReportServiceImpl implements ExpenseReportService {
     private void assertViewable(ExpenseReport entity) {
         CurrentUser caller = currentUserService.getCurrentUser();
         if (isPrivilegedReviewer(caller)) {
+            return;
+        }
+        if (teamReportAccess != null && teamReportAccess.isDirectManager(entity, caller.employeeId())) {
             return;
         }
         if (!entity.getEmployeeId().equals(caller.employeeId())) {

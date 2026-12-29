@@ -44,6 +44,21 @@ public class CashAdvanceController {
     private final CashAdvanceService cashAdvanceService;
     private final CurrentUserService currentUserService;
 
+    @Operation(summary = "Calculation preview for a new cash advance request (informational; the server recalculates on save and submit)")
+    @PostMapping("/preview")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<com.expense_management_service.dto.response.CashAdvancePreviewResponse> preview(
+            @Valid @RequestBody com.expense_management_service.dto.request.CashAdvancePreviewRequest request) {
+        return ApiResponse.success(cashAdvanceService.preview(request));
+    }
+
+    @Operation(summary = "The signed-in employee's identity for the request form (read-only)")
+    @GetMapping("/my-profile")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','MANAGER','FINANCE','FINANCE_EXECUTIVE')")
+    public ApiResponse<com.expense_management_service.dto.response.EmployeeProfileResponse> myProfile() {
+        return ApiResponse.success(cashAdvanceService.myProfile());
+    }
+
     @Operation(summary = "Create a cash advance request in DRAFT status")
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
@@ -68,6 +83,14 @@ public class CashAdvanceController {
         return ApiResponse.success(cashAdvanceService.getMyAdvances(currentUserService.getEmployeeId(), status, pageable));
     }
 
+    @Operation(summary = "Employee's other open advances and balances, for the approver's decision")
+    @GetMapping("/{advanceId}/approval-balance")
+    @PreAuthorize("hasAnyRole('ADMIN','MANAGER','FINANCE','FINANCE_EXECUTIVE','GENERAL')")
+    public ApiResponse<com.expense_management_service.dto.response.EmployeeAdvanceBalanceResponse> approvalBalance(
+            @PathVariable UUID advanceId) {
+        return ApiResponse.success(cashAdvanceService.getEmployeeBalanceForApproval(advanceId, currentUserService.getEmployeeId()));
+    }
+
     @Operation(summary = "Get cash advance requests awaiting the authenticated manager's approval")
     @GetMapping("/my-approvals")
     @PreAuthorize("hasAnyRole('ADMIN','MANAGER','FINANCE','FINANCE_EXECUTIVE','GENERAL')")
@@ -79,9 +102,18 @@ public class CashAdvanceController {
 
     @Operation(summary = "Get cash advance details by advance ID")
     @GetMapping("/{advanceId}")
-    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','FINANCE_EXECUTIVE','MANAGER')")
+    // Reporting Managers may open an advance only when it is assigned to them (see CashAdvanceReviewAccess).
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','FINANCE_EXECUTIVE','MANAGER') or (hasRole('REPORTING_MANAGER') and @cashAdvanceReviewAccess.isAssignedApprover(#advanceId))")
     public ApiResponse<CashAdvanceResponse> getById(@PathVariable UUID advanceId) {
         return ApiResponse.success(cashAdvanceService.getById(advanceId));
+    }
+
+    @Operation(summary = "The recorded approval decisions on a cash advance (who approved each level, and when)")
+    @GetMapping("/{advanceId}/approval-trail")
+    @PreAuthorize("hasAnyRole('ADMIN','GENERAL','FINANCE','FINANCE_EXECUTIVE','MANAGER') or (hasRole('REPORTING_MANAGER') and @cashAdvanceReviewAccess.isAssignedApprover(#advanceId))")
+    public ApiResponse<java.util.List<com.expense_management_service.dto.response.CashAdvanceApprovalStepResponse>> getApprovalTrail(
+            @PathVariable UUID advanceId) {
+        return ApiResponse.success(cashAdvanceService.getApprovalTrail(advanceId));
     }
 
     @Operation(summary = "Get cash advances with optional employeeId and status filters")
@@ -106,6 +138,17 @@ public class CashAdvanceController {
     @PreAuthorize("hasAnyRole('ADMIN','MANAGER','FINANCE','FINANCE_EXECUTIVE','GENERAL') or hasAuthority('EXPENSE_APPROVE')")
     public ApiResponse<CashAdvanceResponse> approve(@PathVariable UUID advanceId) {
         return ApiResponse.success("Cash advance approved", cashAdvanceService.approve(advanceId, currentUserService.getEmployeeId()));
+    }
+
+
+    @Operation(summary = "Manager decision on a cash advance: full, reduced, set-off recommendation, defer or reject (Authorized Manager/Delegate/Admin)")
+    @PostMapping("/{advanceId}/manager-decision")
+    // Reporting Managers may decide only on advances assigned to them (see CashAdvanceReviewAccess).
+    @PreAuthorize("hasAnyRole('ADMIN','MANAGER','FINANCE','FINANCE_EXECUTIVE','GENERAL') or hasAuthority('EXPENSE_APPROVE') or (hasRole('REPORTING_MANAGER') and @cashAdvanceReviewAccess.isAssignedApprover(#advanceId))")
+    public ApiResponse<CashAdvanceResponse> managerDecision(
+            @PathVariable UUID advanceId,
+            @RequestBody com.expense_management_service.dto.request.CashAdvanceManagerDecisionRequest request) {
+        return ApiResponse.success("Decision recorded", cashAdvanceService.managerDecision(advanceId, currentUserService.getEmployeeId(), request));
     }
 
     @Operation(summary = "Reject a submitted cash advance request with mandatory reason (Authorized Manager/Delegate/Admin)")

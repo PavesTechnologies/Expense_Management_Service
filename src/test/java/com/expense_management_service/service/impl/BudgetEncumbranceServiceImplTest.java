@@ -99,6 +99,91 @@ class BudgetEncumbranceServiceImplTest {
     }
 
     // ---------------------------------------------------------------------
+    // Company card spend never uses the cost center budget (it has its own card budget)
+    // ---------------------------------------------------------------------
+
+    private ExpenseLineItem cardLineItem(BigDecimal amount) {
+        ExpenseLineItem line = normalLineItem(amount);
+        line.setEmployeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
+        line.setCorporateCard(com.expense_management_service.entity.CorporateCard.builder().cardId(UUID.randomUUID()).build());
+        return line;
+    }
+
+    private CostCenterBudget headerBudget(String available) {
+        CostCenterBudget budget = budgetWith(headerCostCenter, new BigDecimal(available), null);
+        when(costCenterBudgetRepository.findWithLockByCostCenter_CostCenterIdAndFiscalYearIgnoreCase(headerCostCenter.getCostCenterId(), "FY2026"))
+                .thenReturn(Optional.of(budget));
+        when(budgetEncumbranceRepository.findForUpdateByBudget_BudgetIdAndStatus(budget.getBudgetId(), BudgetEncumbranceStatus.ACTIVE))
+                .thenReturn(List.of());
+        return budget;
+    }
+
+    @Test
+    void cardLines_areNotReserved_onlyTheEmployeePaidPartIs() {
+        // 3000 own + 8000 card against 5000: only the 3000 is reserved, so it fits without any reason.
+        report.setExpenseLineItems(List.of(normalLineItem(BigDecimal.valueOf(3000)), cardLineItem(BigDecimal.valueOf(8000))));
+        headerBudget("5000");
+        when(budgetEncumbranceRepository.saveAll(anyList())).thenAnswer(inv -> inv.getArgument(0));
+
+        BudgetEncumbranceOutcome outcome = service.validateAndEncumber(report, 1);
+
+        assertThat(outcome.encumbrances()).singleElement()
+                .satisfies(e -> assertThat(e.amount()).isEqualByComparingTo("3000"));
+        assertThat(outcome.cardOverBudget()).isEmpty();
+    }
+
+    @Test
+    void cardOnlyReport_reservesNothing_andNeverLooksUpTheBudget() {
+        report.setExpenseLineItems(List.of(cardLineItem(BigDecimal.valueOf(40000))));
+
+        BudgetEncumbranceOutcome outcome = service.validateAndEncumber(report, 1);
+
+        assertThat(outcome.encumbrances()).isEmpty();
+        assertThat(outcome.cardOverBudget()).isEmpty();
+        verify(budgetEncumbranceRepository, never()).saveAll(anyList());
+        verify(costCenterBudgetRepository, never()).findWithLockByCostCenter_CostCenterIdAndFiscalYearIgnoreCase(any(), any());
+    }
+
+    @Test
+    void cardSplitLines_areNotReservedEither() {
+        ExpenseLineItem cardSplit = splitLineItem(split(costCenterA, BigDecimal.valueOf(6000)));
+        cardSplit.setCorporateCard(com.expense_management_service.entity.CorporateCard.builder().cardId(UUID.randomUUID()).build());
+        report.setExpenseLineItems(List.of(cardSplit));
+
+        assertThat(service.validateAndEncumber(report, 1).encumbrances()).isEmpty();
+        verify(costCenterBudgetRepository, never()).findWithLockByCostCenter_CostCenterIdAndFiscalYearIgnoreCase(any(), any());
+    }
+
+    @Test
+    void employeePaidShortfall_isRefused_andTheCardOverBudgetFlagNoLongerHelps() {
+        report.setExpenseLineItems(List.of(normalLineItem(BigDecimal.valueOf(7000)), cardLineItem(BigDecimal.valueOf(1000))));
+        headerBudget("5000");
+
+        assertThatThrownBy(() -> service.validateAndEncumber(report, 1, true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Insufficient budget").hasMessageContaining("7,000.00");
+        verify(budgetEncumbranceRepository, never()).saveAll(anyList());
+    }
+
+    @Test
+    void reconcileForCycle_releasesTheCardPartOfAnOlderReservation() {
+        // Reserved before cards moved to their own budget: 11000 = 3000 own + 8000 card. Now only 3000 is needed.
+        report.setExpenseLineItems(List.of(normalLineItem(BigDecimal.valueOf(3000)), cardLineItem(BigDecimal.valueOf(8000))));
+        CostCenterBudget budget = budgetWith(headerCostCenter, BigDecimal.valueOf(5000), null);
+        BudgetEncumbrance existing = BudgetEncumbrance.builder().encumbranceId(UUID.randomUUID()).budget(budget)
+                .costCenter(headerCostCenter).report(report).submissionCycle(1).amount(BigDecimal.valueOf(11000))
+                .status(BudgetEncumbranceStatus.ACTIVE).unbudgeted(false).build();
+        when(budgetEncumbranceRepository.findByReport_ReportIdAndSubmissionCycleAndStatus(reportId, 1, BudgetEncumbranceStatus.ACTIVE))
+                .thenReturn(List.of(existing));
+        when(budgetEncumbranceRepository.saveAll(anyList())).thenAnswer(inv -> inv.getArgument(0));
+
+        assertThat(service.reconcileForCycle(report, 1, false)).isEmpty();
+
+        assertThat(existing.getAmount()).isEqualByComparingTo("3000");
+        assertThat(existing.getStatus()).isEqualTo(BudgetEncumbranceStatus.ACTIVE);
+    }
+
+    // ---------------------------------------------------------------------
     // Normal (non-split) expense - one report-level encumbrance against report.getCostCenter()
     // ---------------------------------------------------------------------
 

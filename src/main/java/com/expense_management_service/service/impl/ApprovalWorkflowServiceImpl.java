@@ -7,6 +7,7 @@ import com.expense_management_service.dto.request.RejectReportRequest;
 import com.expense_management_service.dto.response.ApprovalQueueItemResponse;
 import com.expense_management_service.dto.response.BudgetEncumbranceOutcome;
 import com.expense_management_service.dto.response.BudgetWarning;
+import com.expense_management_service.dto.response.CardOverBudget;
 import com.expense_management_service.dto.response.ApprovalLevelProgressResponse;
 import com.expense_management_service.dto.response.ApprovalStatusResponse;
 import com.expense_management_service.dto.response.CorrectionRequestResponse;
@@ -26,6 +27,7 @@ import com.expense_management_service.entity.ApprovalSplitReview;
 import com.expense_management_service.entity.CostCenter;
 import com.expense_management_service.entity.ExpenseLineItem;
 import com.expense_management_service.entity.ExpenseReport;
+import com.expense_management_service.entity.PolicyViolation;
 import com.expense_management_service.entity.ExpenseSplit;
 import com.expense_management_service.enums.ApproverSourceType;
 import com.expense_management_service.enums.AssignmentStatus;
@@ -44,6 +46,7 @@ import com.expense_management_service.repository.ApprovalLevelInstanceRepository
 import com.expense_management_service.repository.ApprovalLineItemReviewRepository;
 import com.expense_management_service.repository.ApprovalSplitReviewRepository;
 import com.expense_management_service.repository.CashAdvanceAdjustmentRepository;
+import com.expense_management_service.entity.AuditLog;
 import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.repository.ExpenseReportRepository;
 import com.expense_management_service.repository.PolicyViolationRepository;
@@ -91,6 +94,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import java.time.Clock;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.expense_management_service.entity.CashAdvanceRepayment;
@@ -146,6 +150,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private CashAdvanceAdjustmentRepository cashAdvanceAdjustmentRepository;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.repository.AuditLogRepository auditLogRepository;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private CashAdvanceRepository cashAdvanceRepository;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private FinanceVerificationReviewRepository financeVerificationReviewRepository;
@@ -155,12 +161,24 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private FinanceVerificationService financeVerificationService;
+    /** Authorizes policy exceptions when an approver approves every line at once (see bulkApprove). */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private com.expense_management_service.service.PolicyViolationService policyViolationService;
+    /** Tells whether the report's company card spend is over the trip limit (see assertOverLimitReason). */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private com.expense_management_service.service.CorporateCardService corporateCardService;
 
     private final ApprovalFlowResolutionService approvalFlowResolutionService;
     private final ApproverSourceResolver approverSourceResolver;
     private final ChainCorrectnessService chainCorrectnessService;
     private final BudgetEncumbranceService budgetEncumbranceService;
     private final DelegationService delegationService;
+
+    /** A manager may read their direct reports' submitted reports (see TeamReportAccess). Optional so tests can omit it. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.security.TeamReportAccess teamReportAccess;
     private final PolicyEvaluationGateway policyEvaluationGateway;
     private final ApprovalEventPublisher approvalEventPublisher;
     private final SlaPolicyService slaPolicyService;
@@ -175,16 +193,19 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     // ---------------------------------------------------------------------
 
     @Override
-    public ExpenseReportResponse submit(UUID reportId) {
+    public ExpenseReportResponse submit(UUID reportId, String lateSubmissionReason, String overLimitReason, String overBudgetReason) {
         ExpenseReport report = findReport(reportId);
+        String budgetReason = cardOverBudgetReason(report, overBudgetReason);
 
         if (report.getReportStatus() == ReportStatus.AWAITING_CORRECTION) {
-            return resubmitCorrection(report);
+            assertOverLimitReason(report, overLimitReason);
+            return resubmitCorrection(report, budgetReason);
         }
 
         assertDraft(report);
         assertHasLineItems(report);
-        assertWithinSubmissionDeadline(report);
+        assertWithinSubmissionDeadline(report, lateSubmissionReason);
+        assertOverLimitReason(report, overLimitReason);
         if (report.getCostCenter() == null) {
             throw new IllegalArgumentException("Expense report has no cost center assigned");
         }
@@ -199,7 +220,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         ApprovalFlow flow = approvalFlowResolutionService.resolveMatchingFlow(report);
         int cycle = nextSubmissionCycle(reportId);
 
-        logBudgetWarnings(budgetEncumbranceService.validateAndEncumber(report, cycle));
+        logBudgetWarnings(encumber(report, cycle, budgetReason));
         materializeChain(report, flow, cycle);
         chainCorrectnessService.applyCorrectnessPasses(report, cycle);
 
@@ -215,18 +236,24 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         return toResponse(findReport(reportId));
     }
 
+    /** Shortest late-submission reason accepted - enough for a real explanation, same as a Finance override reason. */
+    static final int MIN_LATE_REASON_LENGTH = 10;
+
     /**
      * Submission deadline. Advance-linked reports: advance disbursement date + configured days (no clock until the
      * advance is disbursed). Regular reports: trip end date + configured days. A Finance extension replaces the
      * computed date, and a Finance reopen lifts the check entirely.
+     * <p>
+     * Past the deadline the employee can still submit by giving a reason for the delay: the reason is stored on the
+     * report (approvers see it) and in the audit log. Without a reason the submit is refused.
      */
-    private void assertWithinSubmissionDeadline(ExpenseReport report) {
+    private void assertWithinSubmissionDeadline(ExpenseReport report, String lateSubmissionReason) {
         // Re-checked at submit: the period end may have been saved on an earlier day. Finance extensions and reopens
         // only move the submission deadline, so they never allow a future reporting period.
         ExpenseReportServiceImpl.assertReportingPeriod(report.getReportingPeriodStart(), report.getReportingPeriodEnd(),
                 LocalDate.now(clock));
         CashAdvance advance = report.getCashAdvance();
-        boolean linked = advance != null;
+        boolean linked = CorporateCardServiceImpl.hasCashAdvance(report);
         if (!linked && report.getTripEndDate() == null) {
             throw new BusinessRuleViolationException("Enter the estimated trip end date before submitting this report.");
         }
@@ -245,9 +272,179 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
                 submissionDeadlineDays, today)) {
             LocalDate deadline = SubmissionDeadlinePolicy.effectiveDeadline(report.getTripEndDate(), linked, disbursedOn,
                     extendedUntil, submissionDeadlineDays);
-            throw new BusinessRuleViolationException("The submission deadline for this report was " + deadline
-                    + ". Ask Finance to extend or reopen it before submitting.");
+            String reason = lateSubmissionReason == null ? "" : lateSubmissionReason.trim();
+            if (reason.length() < MIN_LATE_REASON_LENGTH) {
+                throw new BusinessRuleViolationException("The submission deadline for this report was " + deadline
+                        + ". Give a reason for the late submission (at least " + MIN_LATE_REASON_LENGTH
+                        + " characters) to submit it.");
+            }
+            report.setLateSubmissionReason(reason);
+            recordLateSubmission(report, deadline, reason);
         }
+    }
+
+    /** Audit action holding the employee's reason for company card spend over a cost center's budget. */
+    static final String CARD_OVER_BUDGET_REASON_ACTION = "CARD_OVER_BUDGET_REASON";
+
+    /**
+     * The reason to submit with when company card spend takes a cost center over its budget: the one given now, else
+     * the latest one given on an earlier submit of this report; null when there is none (then the budget check stays
+     * strict and asks for one if it is needed). A reason given now must be at least
+     * {@link #MIN_OVER_LIMIT_REASON_LENGTH} characters.
+     */
+    private String cardOverBudgetReason(ExpenseReport report, String overBudgetReason) {
+        String reason = overBudgetReason == null ? "" : overBudgetReason.trim();
+        if (!reason.isEmpty()) {
+            if (reason.length() < MIN_OVER_LIMIT_REASON_LENGTH) {
+                throw new BusinessRuleViolationException("Give a reason for the company card spend over budget of at least "
+                        + MIN_OVER_LIMIT_REASON_LENGTH + " characters.");
+            }
+            return reason;
+        }
+        if (auditLogRepository == null) {
+            return null;
+        }
+        return auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc("ExpenseReport",
+                        CARD_OVER_BUDGET_REASON_ACTION, List.of(report.getReportId())).stream()
+                .map(AuditLog::getReason).filter(r -> r != null && !r.isBlank()).findFirst().orElse(null);
+    }
+
+    /** Reserves the report's budget; with a reason, company card spend may take a cost center over its budget. */
+    private BudgetEncumbranceOutcome encumber(ExpenseReport report, int cycle, String budgetReason) {
+        if (budgetReason == null) {
+            return budgetEncumbranceService.validateAndEncumber(report, cycle);
+        }
+        BudgetEncumbranceOutcome outcome = budgetEncumbranceService.validateAndEncumber(report, cycle, true);
+        recordCardOverBudget(report, budgetReason, outcome == null ? List.of() : outcome.cardOverBudget());
+        return outcome;
+    }
+
+    /** Audit trail (and approvers' view) of company card spend that went over a cost center's budget, with the reason. */
+    private void recordCardOverBudget(ExpenseReport report, String reason, List<CardOverBudget> overBudget) {
+        if (overBudget == null || overBudget.isEmpty()) {
+            return;
+        }
+        String detail = overBudget.stream()
+                .map(o -> o.costCenterCode() + " over by " + o.overBy().setScale(2, java.math.RoundingMode.HALF_UP).toPlainString())
+                .collect(java.util.stream.Collectors.joining("; "));
+        log.warn("Report {}: company card spend over budget accepted with reason ({})", report.getReportId(), detail);
+        approvalEventPublisher.publish("CARD_SPEND_OVER_BUDGET", report.getReportId(), detail);
+        if (auditLogRepository == null) {
+            return;
+        }
+        auditLogRepository.save(AuditLog.builder()
+                .entityName("ExpenseReport")
+                .entityId(report.getReportId())
+                .action(CARD_OVER_BUDGET_REASON_ACTION)
+                .oldValue(detail)
+                .newValue(reason)
+                .performedBy(report.getEmployeeId())
+                .performedAt(LocalDateTime.now())
+                .reason(reason.length() > 500 ? reason.substring(0, 500) : reason)
+                .build());
+    }
+
+    /** Shortest reason accepted for going over a company card's spending limit, same as a late-submission reason. */
+    static final int MIN_OVER_LIMIT_REASON_LENGTH = 10;
+
+    /**
+     * Company card spend over the trip's spending limit never blocks a report (the bank has already paid), but the
+     * employee must say why: the reason is kept in the report's audit trail and shown to every approver and Finance next
+     * to the over-limit banner. A reason given on an earlier submit of the same report is enough; a new one replaces it.
+     */
+    private void assertOverLimitReason(ExpenseReport report, String overLimitReason) {
+        String reason = overLimitReason == null ? "" : overLimitReason.trim();
+        if (corporateCardService == null || !corporateCardService.isOverCardLimit(report.getReportId())) {
+            return;
+        }
+        if (reason.isEmpty() && hasOverLimitReason(report)) {
+            return;
+        }
+        if (reason.length() < MIN_OVER_LIMIT_REASON_LENGTH) {
+            throw new BusinessRuleViolationException("Company card spend on this trip is over its spending limit. Give a reason"
+                    + " for the extra spend (at least " + MIN_OVER_LIMIT_REASON_LENGTH + " characters) to submit the report.");
+        }
+        if (auditLogRepository == null) {
+            return;
+        }
+        auditLogRepository.save(AuditLog.builder()
+                .entityName("ExpenseReport")
+                .entityId(report.getReportId())
+                .action(com.expense_management_service.service.CorporateCardService.OVER_LIMIT_REASON_ACTION)
+                .newValue(reason)
+                .performedBy(report.getEmployeeId())
+                .performedAt(LocalDateTime.now())
+                .reason(reason.length() > 500 ? reason.substring(0, 500) : reason)
+                .build());
+    }
+
+    /** Report statuses in which the owner may still change their over-limit reason: nothing has been decided yet. */
+    static final java.util.Set<ReportStatus> OVER_LIMIT_REASON_EDITABLE = java.util.EnumSet.of(ReportStatus.DRAFT,
+            ReportStatus.PENDING_APPROVAL, ReportStatus.AWAITING_CORRECTION, ReportStatus.QUERY_RAISED, ReportStatus.POLICY_REJECTED);
+
+    @Override
+    public String updateOverLimitReason(UUID reportId, String actingEmployeeId, String overLimitReason) {
+        ExpenseReport report = findReport(reportId);
+        if (!Objects.equals(report.getEmployeeId(), actingEmployeeId)) {
+            throw new AccessDeniedException("Only the report's owner may change the reason for the extra card spend");
+        }
+        if (!OVER_LIMIT_REASON_EDITABLE.contains(report.getReportStatus())) {
+            throw new BusinessRuleViolationException("This report is " + report.getReportStatus()
+                    + ", so the reason for the extra card spend can no longer be changed.");
+        }
+        if (corporateCardService == null || !corporateCardService.isOverCardLimit(reportId)) {
+            throw new BusinessRuleViolationException("Company card spend on this report is within its limit, so no reason is needed.");
+        }
+        String reason = overLimitReason == null ? "" : overLimitReason.trim();
+        if (reason.length() < MIN_OVER_LIMIT_REASON_LENGTH) {
+            throw new BusinessRuleViolationException("Give a reason for the extra spend of at least "
+                    + MIN_OVER_LIMIT_REASON_LENGTH + " characters.");
+        }
+        if (auditLogRepository == null) {
+            throw new IllegalStateException("Audit log is not available");
+        }
+        String previous = auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc("ExpenseReport",
+                        com.expense_management_service.service.CorporateCardService.OVER_LIMIT_REASON_ACTION, List.of(reportId))
+                .stream().map(AuditLog::getNewValue).filter(Objects::nonNull).findFirst().orElse(null);
+        if (reason.equals(previous)) {
+            return reason;
+        }
+        auditLogRepository.save(AuditLog.builder()
+                .entityName("ExpenseReport")
+                .entityId(reportId)
+                .action(com.expense_management_service.service.CorporateCardService.OVER_LIMIT_REASON_ACTION)
+                .oldValue(previous)
+                .newValue(reason)
+                .performedBy(actingEmployeeId)
+                .performedAt(LocalDateTime.now())
+                .reason(reason.length() > 500 ? reason.substring(0, 500) : reason)
+                .build());
+        log.info("Over-limit reason of report {} changed by {}", reportId, actingEmployeeId);
+        return reason;
+    }
+
+    private boolean hasOverLimitReason(ExpenseReport report) {
+        return auditLogRepository != null && !auditLogRepository.findByEntityNameAndActionAndEntityIdInOrderByPerformedAtDesc(
+                "ExpenseReport", com.expense_management_service.service.CorporateCardService.OVER_LIMIT_REASON_ACTION,
+                List.of(report.getReportId())).isEmpty();
+    }
+
+    /** Audit trail for a late submission: who submitted, the missed deadline and the employee's reason. */
+    private void recordLateSubmission(ExpenseReport report, LocalDate deadline, String reason) {
+        approvalEventPublisher.publish("REPORT_SUBMITTED_LATE", report.getReportId(), "deadline=" + deadline);
+        if (auditLogRepository == null) {
+            return;
+        }
+        auditLogRepository.save(AuditLog.builder()
+                .entityName("ExpenseReport")
+                .entityId(report.getReportId())
+                .action("SUBMITTED_LATE")
+                .oldValue("deadline=" + deadline)
+                .newValue("submittedOn=" + LocalDate.now(clock))
+                .performedBy(report.getEmployeeId())
+                .performedAt(LocalDateTime.now())
+                .reason(reason)
+                .build());
     }
 
     /**
@@ -258,7 +455,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
      * full restart back at Manager, since a client-billable flip (for one example) is never a
      * flow-matching criterion at all but must still force re-approval.
      */
-    private ExpenseReportResponse resubmitCorrection(ExpenseReport report) {
+    private ExpenseReportResponse resubmitCorrection(ExpenseReport report, String budgetReason) {
         taxSnapshotService.freezeForSubmission(report);
         PolicyDecision decision = policyEvaluationGateway.evaluate(report);
         if (!decision.allowed()) {
@@ -287,10 +484,10 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
             restart = !sameFlow;
         }
 
-        return restart ? fullRestart(report, rematchedFlow) : resumeInPlace(report, currentCycle);
+        return restart ? fullRestart(report, rematchedFlow, budgetReason) : resumeInPlace(report, currentCycle, budgetReason);
     }
 
-    private ExpenseReportResponse resumeInPlace(ExpenseReport report, int cycle) {
+    private ExpenseReportResponse resumeInPlace(ExpenseReport report, int cycle, String budgetReason) {
         var activeInstance = approvalLevelInstanceRepository
                 .findByReport_ReportIdAndSubmissionCycleAndStatus(report.getReportId(), cycle, LevelInstanceStatus.ACTIVE)
                 .orElseThrow(() -> new IllegalStateException(
@@ -302,7 +499,11 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         // says nothing about whether the underlying splits changed. Must run BEFORE the existing
         // NEEDS_CORRECTION-only reset below, so a review reset here for a material change is not
         // then skipped by that narrower check.
-        budgetEncumbranceService.reconcileForCycle(report, cycle);
+        if (budgetReason == null) {
+            budgetEncumbranceService.reconcileForCycle(report, cycle);
+        } else {
+            recordCardOverBudget(report, budgetReason, budgetEncumbranceService.reconcileForCycle(report, cycle, true));
+        }
         if (activeInstance.getLevelType() == LevelType.APPROVAL) {
             reconcileSplitOwnerApprovals(report, activeInstance);
         }
@@ -332,12 +533,12 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         return toResponse(findReport(report.getReportId()));
     }
 
-    private ExpenseReportResponse fullRestart(ExpenseReport report, ApprovalFlow newFlow) {
+    private ExpenseReportResponse fullRestart(ExpenseReport report, ApprovalFlow newFlow, String budgetReason) {
         int oldCycle = currentSubmissionCycle(report.getReportId());
         cancelAllOpenInstances(report, oldCycle);
 
         int newCycle = oldCycle + 1;
-        logBudgetWarnings(budgetEncumbranceService.validateAndEncumber(report, newCycle));
+        logBudgetWarnings(encumber(report, newCycle, budgetReason));
         materializeChain(report, newFlow, newCycle);
         chainCorrectnessService.applyCorrectnessPasses(report, newCycle);
 
@@ -359,12 +560,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     public ExpenseReportResponse recall(UUID reportId, String actingEmployeeId) {
         ExpenseReport report = findReport(reportId);
         assertOwner(report, actingEmployeeId);
-        if (report.getReportStatus() != ReportStatus.PENDING_APPROVAL && report.getReportStatus() != ReportStatus.AWAITING_CORRECTION) {
-            throw new IllegalArgumentException("Only a report Pending Approval or Awaiting Correction may be recalled");
-        }
-        if (blocksRecall(report)) {
-            throw new IllegalArgumentException(
-                    "Cannot recall - at least one approval level has already completed, or Finance Verification is already active");
+        if (!isWithdrawable(report)) {
+            throw new IllegalArgumentException(withdrawalBlockedMessage(report));
         }
 
         cancelAllOpenInstances(report, currentSubmissionCycle(reportId));
@@ -380,12 +577,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
     public ExpenseReportResponse cancel(UUID reportId, String actingEmployeeId) {
         ExpenseReport report = findReport(reportId);
         assertOwner(report, actingEmployeeId);
-        if (report.getReportStatus() == ReportStatus.APPROVED || report.getReportStatus() == ReportStatus.REJECTED
-                || report.getReportStatus() == ReportStatus.CANCELLED) {
-            throw new IllegalArgumentException("Cannot cancel a report that already reached a final outcome");
-        }
-        if (hasAnyLevelApproved(report)) {
-            throw new IllegalArgumentException("Cannot recall or cancel - at least one approval level has already completed");
+        if (!isCancelEligible(report)) {
+            throw new IllegalArgumentException(withdrawalBlockedMessage(report));
         }
 
         if (report.getReportStatus() != ReportStatus.DRAFT) {
@@ -405,6 +598,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
     @Override
     public ExpenseReportResponse reviewLineItem(UUID reportId, UUID lineItemId, String actingEmployeeId, LineItemReviewRequest request) {
+        assertNotOwnReport(findReport(reportId), actingEmployeeId);
         if (request.decision() == LineItemReviewStatus.PENDING) {
             throw new IllegalArgumentException("decision must be APPROVED or NEEDS_CORRECTION");
         }
@@ -485,6 +679,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
     @Override
     public ExpenseReportResponse reviewSplit(UUID reportId, UUID splitId, String actingEmployeeId, LineItemReviewRequest request) {
+        assertNotOwnReport(findReport(reportId), actingEmployeeId);
         if (request.decision() == LineItemReviewStatus.PENDING) {
             throw new IllegalArgumentException("decision must be APPROVED or NEEDS_CORRECTION");
         }
@@ -552,6 +747,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
     @Override
     public ExpenseReportResponse rejectReport(UUID reportId, String actingEmployeeId, RejectReportRequest request) {
+        assertNotOwnReport(findReport(reportId), actingEmployeeId);
         ExpenseReport report = findReport(reportId);
         int cycle = currentSubmissionCycle(reportId);
         ApprovalLevelInstance activeInstance = approvalLevelInstanceRepository
@@ -620,10 +816,16 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         var pendingReviews = approvalLineItemReviewRepository
                 .findByLevelInstance_InstanceIdAndStatus(instance.getInstanceId(), LineItemReviewStatus.PENDING);
 
+        // Every violation on the report in one query, grouped by line item: it used to be one query per pending
+        // line item plus another for the bulk-approve check below.
+        var reportViolations = policyViolationRepository.findByLineItem_Report_ReportId(report.getReportId());
+        Map<UUID, List<PolicyViolation>> violationsByLineItem = reportViolations.stream()
+                .collect(Collectors.groupingBy(v -> v.getLineItem().getLineItemId()));
+
         List<PendingLineItemResponse> pendingLineItems = pendingReviews.stream()
                 .map(review -> {
                     ExpenseLineItem lineItem = review.getLineItem();
-                    var violations = policyViolationRepository.findByLineItem_LineItemId(lineItem.getLineItemId()).stream()
+                    var violations = violationsByLineItem.getOrDefault(lineItem.getLineItemId(), List.of()).stream()
                             .map(policyViolationMapper::toResponse)
                             .toList();
                     return new PendingLineItemResponse(
@@ -656,7 +858,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
                 })
                 .toList();
 
-        boolean eligibleForBulkApprove = policyViolationRepository.findByLineItem_Report_ReportId(report.getReportId()).isEmpty();
+        boolean eligibleForBulkApprove = reportViolations.isEmpty();
 
         return new ApprovalQueueItemResponse(
                 report.getReportId(), report.getReportNumber(), report.getEmployeeId(), report.getTotalAmount(),
@@ -665,7 +867,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
                 report.getReportStatus() != null ? report.getReportStatus().name() : null,
                 report.getSubmittedAt(),
                 instance.getLevelOrder(), pendingLineItems, pendingSplits, eligibleForBulkApprove,
-                report.getCashAdvance() != null ? report.getCashAdvance().getAdvanceId() : null);
+                report.getCashAdvance() != null ? report.getCashAdvance().getAdvanceId() : null,
+                report.getTitle());
     }
 
     // ---------------------------------------------------------------------
@@ -674,8 +877,29 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
     @Override
     public ExpenseReportResponse bulkApprove(UUID reportId, String actingEmployeeId) {
-        if (!policyViolationRepository.findByLineItem_Report_ReportId(reportId).isEmpty()) {
-            throw new IllegalArgumentException("Report " + reportId + " has policy violations and is not eligible for bulk approval");
+        return bulkApprove(reportId, actingEmployeeId, null);
+    }
+
+    /**
+     * Approves every line at once. Lines with policy violations the approver has not yet authorized need one
+     * justification: it is recorded as the approver's exception on each of those violations (audited, the same as
+     * "Authorize Exception" line by line), and then everything is approved. Without it, the request is refused.
+     */
+    @Override
+    public ExpenseReportResponse bulkApprove(UUID reportId, String actingEmployeeId, String justification) {
+        assertNotOwnReport(findReport(reportId), actingEmployeeId);
+        List<com.expense_management_service.entity.PolicyViolation> open = policyViolationRepository.findByLineItem_Report_ReportId(reportId)
+                .stream().filter(v -> v.getApproverJustifiedAt() == null).toList();
+        if (!open.isEmpty()) {
+            if (justification == null || justification.isBlank() || policyViolationService == null) {
+                throw new IllegalArgumentException("Report " + reportId + " has " + open.size() + " policy violation"
+                        + (open.size() == 1 ? "" : "s") + ". Give a justification to authorize "
+                        + (open.size() == 1 ? "it" : "them") + " and approve every line.");
+            }
+            for (com.expense_management_service.entity.PolicyViolation v : open) {
+                policyViolationService.approveException(reportId, v.getLineItem().getLineItemId(), v.getViolationId(), actingEmployeeId,
+                        new com.expense_management_service.dto.request.ApproverExceptionRequest(justification.trim()));
+            }
         }
 
         int cycle = currentSubmissionCycle(reportId);
@@ -697,7 +921,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
         var pendingReviews = approvalLineItemReviewRepository
                 .findByLevelInstance_InstanceIdAndStatus(activeInstance.getInstanceId(), LineItemReviewStatus.PENDING);
-        if (pendingReviews.stream().anyMatch(r -> !policyViolationRepository.findByLineItem_LineItemId(r.getLineItem().getLineItemId()).isEmpty())) {
+        if (pendingReviews.stream().anyMatch(r -> policyViolationRepository.findByLineItem_LineItemId(r.getLineItem().getLineItemId()).stream()
+                .anyMatch(v -> v.getApproverJustifiedAt() == null))) {
             throw new IllegalArgumentException("Report " + reportId + " has flagged line items and is not eligible for bulk approval");
         }
 
@@ -939,7 +1164,9 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
         Page<ExpenseReport> page = expenseReportRepository
                 .findHistoryForApprover(actingEmployeeId, includeApproved, includeRejected, pageable);
-        return PageResponse.of(page.map(this::toResponse));
+        // Batched: one violations query for the whole page instead of one per report.
+        List<ExpenseReportResponse> content = expenseReportResponseFactory.toResponses(page.getContent());
+        return PageResponse.of(new PageImpl<>(content, pageable, page.getTotalElements()));
     }
 
     // ---------------------------------------------------------------------
@@ -1069,9 +1296,16 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         }
 
         if (approvalAssignmentRepository.findByLevelInstance_InstanceId(savedInstance.getInstanceId()).isEmpty()) {
-            throw new IllegalStateException("Level " + levelOrder + " of flow " + flow.getFlowId()
-                    + " resolved zero approvers - check its approver-source configuration (e.g. a DEPARTMENT_OWNER "
-                    + "with no DepartmentApprover mapping, or a COST_CENTER_OWNER with no owner set)");
+            log.error("Level {} of flow {} resolved zero approvers - check its approver-source configuration "
+                    + "(e.g. REPORTING_MANAGER with no manager in EmployeeCache, a DEPARTMENT_OWNER with no "
+                    + "DepartmentApprover mapping, or a COST_CENTER_OWNER with no owner set)",
+                    levelOrder, flow.getFlowId());
+            boolean reportingManagerLevel = entries.stream()
+                    .anyMatch(e -> e.getSourceType() == ApproverSourceType.REPORTING_MANAGER);
+            throw new BusinessRuleViolationException(reportingManagerLevel
+                    ? "Your reporting manager is not set up, so this report cannot be sent for approval. "
+                      + "Ask HR to add your reporting manager, then submit again."
+                    : "No approver could be found for this report. Please contact the admin to check the approval flow setup.");
         }
     }
 
@@ -1468,7 +1702,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
     private void updateCashAdvanceStatusForReportSubmission(ExpenseReport report) {
         if (cashAdvanceAdjustmentRepository == null || cashAdvanceRepository == null || report == null) return;
-        List<CashAdvanceAdjustment> adjustments = cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId());
+        List<CashAdvanceAdjustment> adjustments = cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId()).stream().filter(CashAdvanceAdjustment::countsForReport)
+                .filter(CashAdvanceAdjustment::isActive).toList();
         if (adjustments == null || adjustments.isEmpty()) return;
         for (CashAdvanceAdjustment adjustment : adjustments) {
             CashAdvance advance = adjustment.getCashAdvance();
@@ -1484,7 +1719,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
     private void updateCashAdvanceStatusForReportReview(ExpenseReport report) {
         if (cashAdvanceAdjustmentRepository == null || cashAdvanceRepository == null || report == null) return;
-        List<CashAdvanceAdjustment> adjustments = cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId());
+        List<CashAdvanceAdjustment> adjustments = cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId()).stream().filter(CashAdvanceAdjustment::countsForReport)
+                .filter(CashAdvanceAdjustment::isActive).toList();
         if (adjustments == null || adjustments.isEmpty()) return;
         for (CashAdvanceAdjustment adjustment : adjustments) {
             CashAdvance advance = adjustment.getCashAdvance();
@@ -1519,11 +1755,13 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         if (advance == null || advance.getDisbursedAt() == null || cashAdvanceAdjustmentRepository == null) {
             return;
         }
-        if (!cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId()).isEmpty()) {
+        if (cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId()).stream().anyMatch(CashAdvanceAdjustment::countsForReport)) {
             return;
         }
-        BigDecimal approved = report.getTotalAmount() != null ? report.getTotalAmount() : BigDecimal.ZERO;
+        // Only what the employee paid is set against the advance; company-card lines never touch it.
+        BigDecimal approved = ReimbursementCalculator.employeePaidGross(expenseReportRepository, report);
         BigDecimal offsetsSoFar = cashAdvanceAdjustmentRepository.findByCashAdvance_AdvanceId(advance.getAdvanceId()).stream()
+                .filter(CashAdvanceAdjustment::isActive)
                 .map(CashAdvanceAdjustment::getAdjustedAmount)
                 .filter(Objects::nonNull)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -1564,9 +1802,12 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
      * computed (always 0) - so approval reset every adjustment to 0 and advances never settled.
      */
     private void processCashAdvanceAdjustmentsForReport(ExpenseReport report) {
-        BigDecimal gross = report.getTotalAmount() != null ? report.getTotalAmount() : BigDecimal.ZERO;
+        // Company-card lines are excluded from what the employee is owed and from every cash advance offset, also on a
+        // report linked to an advance: the card is settled in the corporate card flow (see ReimbursementCalculator).
+        BigDecimal gross = ReimbursementCalculator.employeePaidGross(expenseReportRepository, report);
         List<CashAdvanceAdjustment> adjustments = cashAdvanceAdjustmentRepository == null ? List.of()
-                : cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId());
+                : cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId()).stream().filter(CashAdvanceAdjustment::countsForReport)
+                        .filter(CashAdvanceAdjustment::isActive).toList();
         if (adjustments == null) {
             adjustments = List.of();
         }
@@ -1585,7 +1826,8 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
             }
             remaining = remaining.subtract(applied);
         }
-        report.setReimbursableAmount(ReimbursementCalculator.reimbursable(gross, adjustments));
+        // Under the write-off threshold nothing is paid: the amount becomes zero, so the report settles with no payment.
+        report.setReimbursableAmount(ReimbursementCalculator.payable(ReimbursementCalculator.reimbursable(gross, adjustments)));
         expenseReportRepository.save(report);
         if (cashAdvanceRepository == null) return;
 
@@ -1596,6 +1838,7 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
 
             List<CashAdvanceAdjustment> allAdjustments = cashAdvanceAdjustmentRepository.findByCashAdvance_AdvanceId(advance.getAdvanceId());
             BigDecimal totalAdjusted = allAdjustments.stream()
+                    .filter(CashAdvanceAdjustment::isActive)
                     .map(a -> a.getAdjustedAmount() != null ? a.getAdjustedAmount() : java.math.BigDecimal.ZERO)
                     .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add);
 
@@ -1735,52 +1978,66 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         }
     }
 
+    /** Self-approval guard (confirmed requirement): nobody may review, approve, reject or bulk-approve their own report. */
+    private void assertNotOwnReport(ExpenseReport report, String actingEmployeeId) {
+        if (Objects.equals(report.getEmployeeId(), actingEmployeeId)) {
+            throw new AccessDeniedException("You cannot review or approve your own expense report");
+        }
+    }
+
     private void assertOwner(ExpenseReport report, String actingEmployeeId) {
         if (!Objects.equals(report.getEmployeeId(), actingEmployeeId)) {
             throw new AccessDeniedException("Only the report's owner may recall or cancel it");
         }
     }
 
-    /** Recall/Cancel's one unified restriction (§6): blocked once any level has already approved. Shared with §status's canRecall/canCancel so the two never drift apart. */
-    private boolean hasAnyLevelApproved(ExpenseReport report) {
-        if (report.getReportStatus() == ReportStatus.DRAFT) {
-            return false;
-        }
-        int cycle = currentSubmissionCycle(report.getReportId());
-        return approvalLevelInstanceRepository
-                .findByReport_ReportIdAndSubmissionCycleOrderByLevelOrderAsc(report.getReportId(), cycle)
-                .stream().anyMatch(i -> i.getStatus() == LevelInstanceStatus.COMPLETED);
+    /**
+     * Employee withdrawal rule (Stage 1, S1-02 to S1-05, client-confirmed): a submitted report may be
+     * withdrawn only while it is PENDING_APPROVAL and no approver has taken any action on it in the
+     * current cycle. Recall (back to DRAFT) and cancel (to CANCELLED) share this one restriction.
+     * Once an approver has approved, flagged for correction or rejected a line, or split-reviewed,
+     * the employee must use the correction and resubmission process instead.
+     */
+    private boolean isWithdrawable(ExpenseReport report) {
+        return report.getReportStatus() == ReportStatus.PENDING_APPROVAL && !hasAnyApproverAction(report);
     }
 
+    /** Recall eligibility is the shared withdrawal rule. */
     private boolean isRecallEligible(ExpenseReport report) {
-        boolean statusOk = report.getReportStatus() == ReportStatus.PENDING_APPROVAL || report.getReportStatus() == ReportStatus.AWAITING_CORRECTION;
-        return statusOk && !blocksRecall(report);
+        return isWithdrawable(report);
     }
 
     /**
-     * Recall's restriction (§6), extended for Finance Verification (spec §40): blocked once any
-     * level has completed (unchanged), OR once a FINANCE_VERIFICATION level has ever gone ACTIVE in
-     * the current cycle - "managerial/business justification has already progressed into financial
-     * verification," so recall should not be able to undo that even while the report is currently
-     * AWAITING_CORRECTION from a Finance query. Cancel is deliberately NOT subject to this extra
-     * check (spec §40: cancel remains a permitted withdrawal) - see {@link #hasAnyLevelApproved}.
+     * Cancel eligibility is the shared withdrawal rule for a submitted report. A DRAFT has never been
+     * submitted, so it may still be cancelled (existing behaviour; the employee may also delete it).
      */
-    private boolean blocksRecall(ExpenseReport report) {
-        if (report.getReportStatus() == ReportStatus.DRAFT) {
-            return false;
-        }
+    private boolean isCancelEligible(ExpenseReport report) {
+        return report.getReportStatus() == ReportStatus.DRAFT || isWithdrawable(report);
+    }
+
+    /** True once any approver has acted in the current cycle: a level completed, a line reviewed, or a split reviewed. */
+    private boolean hasAnyApproverAction(ExpenseReport report) {
         int cycle = currentSubmissionCycle(report.getReportId());
         return approvalLevelInstanceRepository
                 .findByReport_ReportIdAndSubmissionCycleOrderByLevelOrderAsc(report.getReportId(), cycle)
                 .stream()
-                .anyMatch(i -> i.getStatus() == LevelInstanceStatus.COMPLETED
-                        || (i.getLevelType() == LevelType.FINANCE_VERIFICATION && i.getStatus() == LevelInstanceStatus.ACTIVE));
+                .anyMatch(instance -> instance.getStatus() == LevelInstanceStatus.COMPLETED
+                        || approvalLineItemReviewRepository.findByLevelInstance_InstanceId(instance.getInstanceId()).stream()
+                                .anyMatch(review -> review.getStatus() != LineItemReviewStatus.PENDING)
+                        || approvalAssignmentRepository.findByLevelInstance_InstanceId(instance.getInstanceId()).stream()
+                                .flatMap(assignment -> approvalSplitReviewRepository
+                                        .findByAssignment_AssignmentId(assignment.getAssignmentId()).stream())
+                                .anyMatch(split -> split.getStatus() != LineItemReviewStatus.PENDING));
     }
 
-    private boolean isCancelEligible(ExpenseReport report) {
-        boolean statusOk = report.getReportStatus() != ReportStatus.APPROVED && report.getReportStatus() != ReportStatus.REJECTED
-                && report.getReportStatus() != ReportStatus.CANCELLED;
-        return statusOk && !hasAnyLevelApproved(report);
+    /** The message shown when a withdrawal or cancellation is refused. */
+    private String withdrawalBlockedMessage(ExpenseReport report) {
+        if (report.getReportStatus() == ReportStatus.PENDING_APPROVAL
+                || report.getReportStatus() == ReportStatus.AWAITING_CORRECTION) {
+            return "This report has already been reviewed by an approver, so it can no longer be withdrawn or cancelled. "
+                    + "Correct the flagged lines and resubmit instead.";
+        }
+        return "A report in status " + report.getReportStatus() + " cannot be withdrawn or cancelled.";
     }
 
     private void assertCanViewLineItemReviews(ExpenseReport report, String actingEmployeeId) {
@@ -1790,6 +2047,9 @@ public class ApprovalWorkflowServiceImpl implements ApprovalWorkflowService {
         boolean everAssigned = approvalAssignmentRepository.findByLevelInstance_Report_ReportId(report.getReportId())
                 .stream()
                 .anyMatch(a -> delegationService.canAct(actingEmployeeId, a.getApproverId()));
+        if (!everAssigned && teamReportAccess != null && teamReportAccess.isDirectManager(report, actingEmployeeId)) {
+            return;
+        }
         if (!everAssigned) {
             throw new AccessDeniedException("You may not view this report's approval history");
         }

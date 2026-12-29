@@ -75,8 +75,8 @@ public class NotificationServiceImpl implements NotificationService {
                 .category(d.category())
                 .eventType(d.eventType())
                 .notificationType(d.eventType())
-                .title(d.title())
-                .message(d.message())
+                .title(fit(d.title(), TEXT_COLUMN_MAX))
+                .message(fitBytes(d.message(), MESSAGE_COLUMN_MAX_BYTES))
                 .reportId(d.reportId())
                 .reportNumber(d.reportNumber())
                 .actorName(d.actorName())
@@ -86,6 +86,54 @@ public class NotificationServiceImpl implements NotificationService {
                 .actionLabel(d.actionLabel())
                 .link(d.link())
                 .sentAt(LocalDateTime.now());
+    }
+
+    /**
+     * Longest title/message stored. The entity maps message as TEXT, but Flyway is disabled and the shared DB still
+     * has the original VARCHAR(255) columns, so a longer text fails the insert and rolls back the whole workflow
+     * action (e.g. issuing a card). Cut long text at a word boundary with an ellipsis instead.
+     */
+    static final int TEXT_COLUMN_MAX = 255;
+
+    static String fit(String text, int max) {
+        if (text == null || text.length() <= max) return text;
+        int cut = text.lastIndexOf(' ', max - 1);
+        if (cut < max / 2) cut = max - 1;
+        return text.substring(0, cut).stripTrailing() + "\u2026";
+    }
+
+    /**
+     * {@code notification.message} on the shared DB is a TINYTEXT: at most 255 <em>bytes</em>, not characters. In
+     * utf8mb4, characters such as "•" (masked card numbers), "·" and "–" take 3 bytes, so a message
+     * under 255 characters can still be too long ("Data too long for column 'message'").
+     */
+    static final int MESSAGE_COLUMN_MAX_BYTES = 255;
+
+    private static final String ELLIPSIS = "\u2026";
+
+    /**
+     * {@code text} cut so its UTF-8 form fits in {@code maxBytes}: at a word boundary when one is in the second half,
+     * with an ellipsis. Never splits a character.
+     */
+    static String fitBytes(String text, int maxBytes) {
+        if (text == null || utf8Length(text) <= maxBytes) return text;
+        int budget = maxBytes - utf8Length(ELLIPSIS);
+        int end = 0;
+        int used = 0;
+        while (end < text.length()) {
+            int cp = text.codePointAt(end);
+            int size = utf8Length(new String(Character.toChars(cp)));
+            if (used + size > budget) break;
+            used += size;
+            end += Character.charCount(cp);
+        }
+        int cut = text.lastIndexOf(' ', end);
+        if (cut < end / 2) cut = end;
+        return text.substring(0, cut).stripTrailing() + ELLIPSIS;
+    }
+
+    private static int utf8Length(String text) {
+        return text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
     }
 
     /** The push goes out only once the notification row is committed, so a client refetch finds it. */
@@ -115,7 +163,7 @@ public class NotificationServiceImpl implements NotificationService {
     @Transactional(readOnly = true)
     public PageResponse<NotificationResponse> search(String readFilter, NotificationCategory category, String eventType,
                                                      LocalDate from, LocalDate to, String q, int page, int size) {
-        String me = currentUserService.getEmployeeId();
+        String me = reader();
         Set<String> roles = teamRoles();
         String filter = readFilter == null ? "all" : readFilter.toLowerCase(Locale.ROOT);
         if (!Set.of("all", "read", "unread").contains(filter)) {
@@ -139,12 +187,12 @@ public class NotificationServiceImpl implements NotificationService {
     @Override
     @Transactional(readOnly = true)
     public long unreadCount() {
-        return notificationRepository.countUnread(currentUserService.getEmployeeId(), teamRoles());
+        return notificationRepository.countUnread(reader(), teamRoles());
     }
 
     @Override
     public void markRead(UUID notificationId) {
-        String me = currentUserService.getEmployeeId();
+        String me = reader();
         Notification n = notificationRepository.findById(notificationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Notification not found with id: " + notificationId));
         if (n.getEmployeeId() != null) {
@@ -161,13 +209,21 @@ public class NotificationServiceImpl implements NotificationService {
 
     @Override
     public int markAllRead() {
-        String me = currentUserService.getEmployeeId();
+        String me = reader();
         int personal = notificationRepository.markAllPersonalRead(me);
         LocalDateTime now = LocalDateTime.now();
         List<NotificationRead> team = notificationRepository.findUnreadTeamIds(me, teamRoles()).stream()
                 .map(id -> new NotificationRead(id, me, now)).toList();
         notificationReadRepository.saveAll(team);
         return personal + team.size();
+    }
+
+    /**
+     * Who is reading: the employee ID, or (for accounts whose token carries none, e.g. some Finance logins) the email
+     * the actor ID falls back to. Read receipts on team notifications are keyed by it, so it must never be null.
+     */
+    private String reader() {
+        return currentUserService.getActorId();
     }
 
     /** The caller's team inboxes, from their JWT roles (SUPER_ADMIN reads the ADMIN inbox). */

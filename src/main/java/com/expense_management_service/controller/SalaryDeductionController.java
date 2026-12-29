@@ -44,7 +44,19 @@ public class SalaryDeductionController {
     public ApiResponse<SalaryDeductionResponse> create(@PathVariable UUID advanceId,
                                                        @RequestBody SalaryDeductionCreateRequest request) {
         return ApiResponse.success("Salary deduction request created",
-                salaryDeductionService.create(advanceId, request.amount(), request.payrollMonth()));
+                salaryDeductionService.create(advanceId, request.amount(), request.payrollMonth(), request.amountChangeReason()));
+    }
+
+    /**
+     * Company card requests only: Finance bypasses (part of) the salary deduction of the spend above the card limit, with
+     * a reason. Without an amount, the whole amount that can be settled now is bypassed.
+     */
+    @PostMapping("/cash-advances/{advanceId}/bypass")
+    public ApiResponse<com.expense_management_service.dto.response.CardDeductionBypassResponse> bypassCardDeduction(
+            @PathVariable UUID advanceId,
+            @RequestBody com.expense_management_service.dto.request.CardDeductionBypassRequest request) {
+        return ApiResponse.success("Salary deduction bypassed",
+                salaryDeductionService.bypassCardDeduction(advanceId, request.amount(), request.reason()));
     }
 
     @PostMapping("/{requestId}/retry-email")

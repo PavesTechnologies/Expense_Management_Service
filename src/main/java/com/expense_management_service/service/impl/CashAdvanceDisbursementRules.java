@@ -18,6 +18,15 @@ public final class CashAdvanceDisbursementRules {
     public static final String CASH = "CASH";
     public static final String BANK_TRANSFER = "BANK_TRANSFER";
     public static final String UPI = "UPI";
+    /**
+     * Legacy mode only: older advances were recorded as paid "by company card". It is still recognised so those rows
+     * can be read and displayed, but {@link #validate} refuses it for any new disbursement or repayment, because company
+     * cards are issued and settled in the corporate card flow, never as a cash advance payout.
+     */
+    public static final String COMPANY_CARD = "COMPANY_CARD";
+
+    static final String COMPANY_CARD_NOT_ALLOWED = "Company cards are issued through Corporate Cards, not as a cash "
+            + "advance payout. Record this cash advance as paid by cash, bank transfer or UPI.";
 
     public static final long MAX_PROOF_BYTES = 10L * 1024 * 1024;
 
@@ -32,13 +41,17 @@ public final class CashAdvanceDisbursementRules {
     private CashAdvanceDisbursementRules() {
     }
 
-    /** Normalised mode (upper case), or throws when the mode is missing or unknown. */
+    /**
+     * Normalised mode (upper case), or throws when the mode is missing or unknown. COMPANY_CARD is still recognised here
+     * (legacy rows); {@link #validate} refuses it for new payments.
+     */
     public static String normalizedMode(String mode) {
         if (isBlank(mode)) {
             throw new IllegalArgumentException("Select how the payment was made.");
         }
         String normalized = mode.trim().toUpperCase(Locale.ROOT);
-        if (!CASH.equals(normalized) && !BANK_TRANSFER.equals(normalized) && !UPI.equals(normalized)) {
+        if (!CASH.equals(normalized) && !BANK_TRANSFER.equals(normalized) && !UPI.equals(normalized)
+                && !COMPANY_CARD.equals(normalized)) {
             throw new IllegalArgumentException("Unknown disbursement mode: " + mode);
         }
         return normalized;
@@ -63,6 +76,8 @@ public final class CashAdvanceDisbursementRules {
                 }
                 requireText(disbursement.transferDetails(), "Enter the transfer details (bank and beneficiary account).");
             }
+            // Company cards belong to the corporate card flow: never a new cash advance payment (legacy rows stay readable).
+            case COMPANY_CARD -> throw new IllegalArgumentException(COMPANY_CARD_NOT_ALLOWED);
             case UPI -> {
                 requireText(disbursement.upiTransactionId(), "Enter the UPI transaction ID.");
                 if (isBlank(disbursement.payeeUpiId()) || !UPI_ID.matcher(disbursement.payeeUpiId().trim()).matches()) {
@@ -86,7 +101,8 @@ public final class CashAdvanceDisbursementRules {
         return PROOF_EXTENSIONS.get(file.getContentType().toLowerCase(Locale.ROOT));
     }
 
-    private static void validateProof(MultipartFile file, String label) {
+    /** Checks an uploaded proof file: present, PDF/JPG/PNG, at most 10 MB. Shared by cash advances and report payments. */
+    public static void validateProof(MultipartFile file, String label) {
         if (file == null || file.isEmpty()) {
             throw new IllegalArgumentException("Upload the " + label + ".");
         }

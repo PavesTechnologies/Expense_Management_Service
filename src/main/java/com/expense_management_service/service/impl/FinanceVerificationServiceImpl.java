@@ -235,7 +235,11 @@ public class FinanceVerificationServiceImpl implements FinanceVerificationServic
                 report.getCostCenter() != null ? report.getCostCenter().getCostCenterName() : null,
                 report.getReportStatus() != null ? report.getReportStatus().name() : null,
                 report.getSubmittedAt(),
-                instance.getLevelOrder(), pendingLineItems);
+                instance.getLevelOrder(), pendingLineItems,
+                report.getCashAdvance() != null ? report.getCashAdvance().getAdvanceId() : null,
+                report.getTitle(),
+                report.getReimbursableAmount(),
+                report.getLateSubmissionReason());
     }
 
     /** Expense GL and, for recoverable tax, the tax code's input tax GL - split as the tax journal posts it. */
@@ -323,7 +327,14 @@ public class FinanceVerificationServiceImpl implements FinanceVerificationServic
                 representative != null ? representative.getComment() : null,
                 report.getPaymentRoutingStatus() != null ? report.getPaymentRoutingStatus().name() : null,
                 report.getPaymentCompletedAt(),
-                report.getInvoiceHandoffStatus() != null ? report.getInvoiceHandoffStatus().name() : null);
+                report.getInvoiceHandoffStatus() != null ? report.getInvoiceHandoffStatus().name() : null,
+                report.getCashAdvance() != null ? report.getCashAdvance().getAdvanceId() : null,
+                report.getTitle(),
+                report.getSubmittedAt(),
+                report.getReimbursableAmount(),
+                // Only once AP has confirmed the payment, the same rule as the report's own payment confirmation.
+                report.getPaymentRoutingStatus() == com.expense_management_service.enums.PaymentRoutingStatus.PAYMENT_COMPLETED
+                        ? report.getPaidAmount() : null);
     }
 
     /**
@@ -337,6 +348,10 @@ public class FinanceVerificationServiceImpl implements FinanceVerificationServic
      */
     private FinanceActionContext resolveContext(UUID reportId, UUID lineItemId, String actingEmployeeId) {
         ExpenseReport report = findReport(reportId);
+        // Self-approval guard (confirmed requirement): Finance may not verify a report it submitted itself.
+        if (report.getEmployeeId() != null && report.getEmployeeId().equals(actingEmployeeId)) {
+            throw new org.springframework.security.access.AccessDeniedException("You cannot verify your own expense report");
+        }
         if (report.getReportStatus() != ReportStatus.PENDING_FINANCE_VERIFICATION) {
             throw new IllegalArgumentException(
                     "Report " + reportId + " has no Finance Verification level currently active");

@@ -61,6 +61,17 @@ public class CashAdvanceUtilizationCalculator {
     private final CashAdvanceAdjustmentRepository cashAdvanceAdjustmentRepository;
     private final CashAdvanceRepaymentRepository cashAdvanceRepaymentRepository;
 
+    /** Optional so tests that build the calculator directly still work; without it a card request owes nothing. */
+    private CardAdvanceSpend cardSpend;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCardSpend(CardAdvanceSpend cardSpend) {
+        this.cardSpend = cardSpend;
+    }
+
+    /** Payment method of a repayment that records Finance bypassing a company card salary deduction. */
+    public static final String BYPASS_METHOD = "BYPASSED";
+
     public CashAdvanceUtilizationResponse calculate(CashAdvance advance) {
         UUID advanceId = advance.getAdvanceId();
 
@@ -76,6 +87,8 @@ public class CashAdvanceUtilizationCalculator {
         BigDecimal returned = BigDecimal.ZERO;
         BigDecimal pending = BigDecimal.ZERO;
         BigDecimal reimbursementOwed = BigDecimal.ZERO;
+        BigDecimal inApproval = BigDecimal.ZERO;
+        boolean cardRequest = CorporateCardServiceImpl.isCardAdvance(advance);
 
         for (ExpenseReport report : reports) {
             UUID reportId = report.getReportId();
@@ -86,6 +99,11 @@ public class CashAdvanceUtilizationCalculator {
             BigDecimal reportClaimed = BigDecimal.ZERO;
 
             for (ExpenseLineItem line : lines) {
+                // On a cash advance, company-card lines were paid by the company (corporate card flow): they are never
+                // spent from the advance, so they neither use it nor hold its balance while in approval.
+                if (!cardRequest && line.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD) {
+                    continue;
+                }
                 BigDecimal amount = lineAmount(line);
                 List<Receipt> receipts = receiptsByLine.getOrDefault(line.getLineItemId(), List.of());
                 String verification = verificationStatus(reviewsByLine.getOrDefault(line.getLineItemId(), List.of()));
@@ -109,23 +127,41 @@ public class CashAdvanceUtilizationCalculator {
                     report.getReportStatus() != null ? report.getReportStatus().name() : null,
                     reportClaimed,
                     reservedByReport.getOrDefault(reportId, BigDecimal.ZERO)));
-            reimbursementOwed = reimbursementOwed.add(CashAdvanceBalanceRules.reimbursementStillOwed(report));
+            // A report still in approval owes nothing yet: its reimbursable amount is the gross claim until approval
+            // sets it to what the advance does not absorb. Its claim is held against the advance instead.
+            if (isOpen(report)) {
+                inApproval = inApproval.add(reportClaimed);
+            } else {
+                reimbursementOwed = reimbursementOwed.add(CashAdvanceBalanceRules.reimbursementStillOwed(report));
+            }
         }
 
         List<CashAdvanceAdjustment> adjustments = cashAdvanceAdjustmentRepository.findByCashAdvance_AdvanceId(advanceId);
         List<CashAdvanceRepayment> repayments = cashAdvanceRepaymentRepository.findByCashAdvance_AdvanceId(advanceId);
 
-        BigDecimal approvedUtilization = sum(adjustments.stream().map(CashAdvanceAdjustment::getAdjustedAmount));
+        BigDecimal approvedUtilization = sum(adjustments.stream().filter(a -> a.isActive()).map(CashAdvanceAdjustment::getAdjustedAmount));
         BigDecimal totalRepaid = sum(repayments.stream().map(CashAdvanceRepayment::getAmount));
         BigDecimal submittedReservations = reservedByReport.values().stream()
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
 
         BigDecimal advanceAmount = nz(advance.getAmount());
-        // The outstanding figure comes from the records. The stored balance is only compared with it.
-        BigDecimal outstanding = CashAdvanceBalanceRules.ledgerBalance(advance, approvedUtilization, totalRepaid);
+        boolean isCard = cardRequest;
+        CardAdvanceSpend.Figures cardFigures = isCard && cardSpend != null ? cardSpend.figures(advance) : CardAdvanceSpend.Figures.NONE;
+        // The outstanding figure comes from the records. The stored balance is only compared with it. A card request owes
+        // only its spend above the accepted limit (see CardAdvanceSpend), never the unused limit.
+        BigDecimal outstanding = isCard
+                ? cardFigures.excess().subtract(totalRepaid).max(BigDecimal.ZERO)
+                : CashAdvanceBalanceRules.ledgerBalance(advance, approvedUtilization, totalRepaid);
         boolean balanceConsistent = outstanding.compareTo(nz(advance.getOutstandingBalance())) == 0;
 
         boolean closed = CLOSED.equalsIgnoreCase(advance.getStatus());
+        // Expenses in approval will be set against the advance when approved, so that part of the balance is held for
+        // them. Only the rest can be settled now. On a card request the spend in approval can still be rejected, so
+        // nothing is settled until the trip's reports are final.
+        BigDecimal settleable = closed ? BigDecimal.ZERO
+                : isCard ? (inApproval.signum() > 0 ? BigDecimal.ZERO : outstanding)
+                : outstanding.subtract(inApproval).max(BigDecimal.ZERO);
+        CashAdvanceUtilizationResponse.CardSettlement card = isCard ? cardSettlement(cardFigures, repayments) : null;
 
         return new CashAdvanceUtilizationResponse(
                 advanceId,
@@ -142,11 +178,33 @@ public class CashAdvanceUtilizationCalculator {
                 outstanding,
                 balanceConsistent,
                 advance.getStatus(),
-                closureStatus(closed, outstanding),
+                closureStatus(closed, outstanding, settleable),
                 closed,
                 reimbursementOwed,
                 linkedReports,
-                categories.values().stream().map(CategoryAccumulator::toResponse).toList());
+                categories.values().stream().map(CategoryAccumulator::toResponse).toList(),
+                inApproval,
+                settleable,
+                card);
+    }
+
+    /** The card part of a card request's settlement: limit, spend, excess, and how the excess was cleared. */
+    private static CashAdvanceUtilizationResponse.CardSettlement cardSettlement(CardAdvanceSpend.Figures f,
+                                                                              List<CashAdvanceRepayment> repayments) {
+        List<CashAdvanceUtilizationResponse.CardBypass> bypasses = repayments.stream()
+                .filter(CashAdvanceUtilizationCalculator::isBypass)
+                .map(r -> new CashAdvanceUtilizationResponse.CardBypass(r.getRepaymentId(), r.getAmount(), r.getNotes(),
+                        r.getRepaidBy(), r.getRepaidAt()))
+                .toList();
+        BigDecimal bypassed = sum(bypasses.stream().map(CashAdvanceUtilizationResponse.CardBypass::amount));
+        BigDecimal recovered = sum(repayments.stream().filter(r -> !isBypass(r)).map(CashAdvanceRepayment::getAmount));
+        return new CashAdvanceUtilizationResponse.CardSettlement(f.accepted(), f.spent(), f.excess(), recovered, bypassed,
+                f.cardGiven(), f.cardReturned(), bypasses);
+    }
+
+    /** True for a repayment that records Finance bypassing the salary deduction of a card request. */
+    public static boolean isBypass(CashAdvanceRepayment r) {
+        return BYPASS_METHOD.equalsIgnoreCase(r.getPaymentMethod());
     }
 
     // ------------------------------------------------------------ helpers
@@ -164,11 +222,19 @@ public class CashAdvanceUtilizationCalculator {
     private Map<UUID, List<Receipt>> receiptsByLine(UUID reportId) {
         Map<UUID, List<Receipt>> byLine = new HashMap<>();
         for (Receipt receipt : receiptRepository.findByReport_ReportId(reportId)) {
-            if (receipt.getLineItem() != null) {
-                byLine.computeIfAbsent(receipt.getLineItem().getLineItemId(), k -> new ArrayList<>()).add(receipt);
+            if (receipt.getLineItem() == null || isRejectedLateReceipt(receipt)) {
+                // A late receipt Finance rejected is not proof of the expense, so it neither counts as a receipt
+                // nor is linked as one.
+                continue;
             }
+            byLine.computeIfAbsent(receipt.getLineItem().getLineItemId(), k -> new ArrayList<>()).add(receipt);
         }
         return byLine;
+    }
+
+    private static boolean isRejectedLateReceipt(Receipt receipt) {
+        return Receipt.ATTACHMENT_LATE.equals(receipt.getAttachmentKind())
+                && Receipt.VERIFICATION_REJECTED.equals(receipt.getVerificationStatus());
     }
 
     private Map<UUID, List<ApprovalLineItemReview>> reviewsByLine(UUID reportId) {
@@ -201,13 +267,19 @@ public class CashAdvanceUtilizationCalculator {
         return nz(line.getBaseAmount() != null ? line.getBaseAmount() : line.getAmount());
     }
 
-    static String closureStatus(boolean closed, BigDecimal outstanding) {
+    /** True for a linked report whose expenses are not final yet (draft, in approval, sent back). */
+    static boolean isOpen(ExpenseReport report) {
+        return report.getReportStatus() != null
+                && CashAdvanceSettlementReadiness.OPEN_REPORT_STATUSES.contains(report.getReportStatus());
+    }
+
+    static String closureStatus(boolean closed, BigDecimal outstanding, BigDecimal settleable) {
         if (closed) {
             return CLOSED;
         }
         int sign = outstanding.signum();
         if (sign > 0) {
-            return "REPAYMENT_DUE";
+            return settleable.signum() > 0 ? "REPAYMENT_DUE" : "AWAITING_EXPENSE_APPROVAL";
         }
         if (sign < 0) {
             return "REIMBURSEMENT_DUE";

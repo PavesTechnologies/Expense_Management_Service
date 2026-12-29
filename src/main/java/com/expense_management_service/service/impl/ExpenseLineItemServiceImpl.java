@@ -85,9 +85,14 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
     private final PolicyViolationMapper policyViolationMapper;
     private final ApprovalAssignmentRepository approvalAssignmentRepository;
     private final DelegationService delegationService;
+
+    /** A manager may read their direct reports' submitted reports (see TeamReportAccess). Optional so tests can omit it. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.expense_management_service.security.TeamReportAccess teamReportAccess;
     private final ExpenseSplitService expenseSplitService;
     private final TaxSnapshotService taxSnapshotService;
     private final SubmittedLineItemRemover submittedLineItemRemover;
+    private final ReceiptReuseGuard receiptReuseGuard;
 
     /**
      * The organization's single accounting/base currency (e.g. "INR") — every line item's
@@ -97,6 +102,13 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
      */
     @Value("${exchange.rate.base-currency}")
     private String baseCurrencyCode;
+
+    /**
+     * Corporate card rules for COMPANY_CARD lines. Optional so unit tests that build this service by hand keep working;
+     * always present in the application.
+     */
+    @Autowired(required = false)
+    private com.expense_management_service.service.CorporateCardService corporateCardService;
 
     /** The business clock: real time in the business zone, or the development override. Tests replace it. */
     @Autowired
@@ -132,6 +144,8 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         entity.setCategory(category);
         entity.setLineStatus(STATUS_ACTIVE);
         applyRelations(entity, request);
+        assertBillNotClaimedOnSupplementary(report, entity);
+        applyCorporateCard(entity, report, request, null);
         applyCurrencyConversion(entity);
         applyTaxSnapshot(entity, request, null);
 
@@ -162,9 +176,15 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         var previousTax = taxSnapshotService.describe(entity);
         boolean keepFinanceTax = keepsFinanceAdjustedTax(entity, request, category);
         BigDecimal financeTaxAmount = entity.getTaxAmount();
+        UUID previousCardId = entity.getCorporateCard() != null ? entity.getCorporateCard().getCardId() : null;
+        List<Object> previousBill = billKey(entity);
         expenseLineItemMapper.updateEntity(entity, request);
         entity.setCategory(category);
         applyRelations(entity, request);
+        if (!previousBill.equals(billKey(entity))) {
+            assertBillNotClaimedOnSupplementary(report, entity);
+        }
+        applyCorporateCard(entity, report, request, previousCardId);
         applyCurrencyConversion(entity);
         if (keepFinanceTax) {
             // Finance corrected this line's tax and the employee changed nothing it depends on:
@@ -187,6 +207,73 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         recalculateReportTotal(report);
         log.info("Updated line item {} on expense report {}", lineItemId, reportId);
         return toResponse(saved);
+    }
+
+    /**
+     * Policy preview for the line-item form ("over limit", "receipt required", ... before saving).
+     * Builds a throwaway, never-persisted line item from the form and runs the same
+     * {@link PolicyEvaluator} that {@link #refreshPolicyViolations} uses on save, so the preview and
+     * the stored result can't disagree. Read-only transaction: nothing here is flushed.
+     * <p>
+     * Fail-open like the save path: a missing exchange rate leaves {@code baseAmount} unset (the
+     * evaluator then compares the raw amount), and any evaluation failure yields no warnings rather
+     * than an error the employee can't act on — the authoritative check still runs on save.
+     */
+    @Override
+    @Transactional(readOnly = true)
+    public List<com.expense_management_service.dto.response.PolicyWarningResponse> previewPolicy(
+            UUID reportId, com.expense_management_service.dto.request.PolicyPreviewRequest request) {
+        ExpenseReport report = findReport(reportId);
+        assertOwnerOrAdmin(report);
+
+        ExpenseCategory category = findCategory(request.categoryId());
+        Currency currency = currencyRepository.findById(request.currencyId())
+                .orElseThrow(() -> new ResourceNotFoundException("Currency not found with id: " + request.currencyId()));
+
+        ExpenseLineItem existing = request.lineItemId() != null ? findLineItem(reportId, request.lineItemId()) : null;
+
+        ExpenseLineItem draft = ExpenseLineItem.builder()
+                .lineItemId(request.lineItemId())
+                .report(report)
+                .category(category)
+                .currency(currency)
+                .expenseDate(request.expenseDate())
+                .merchantName(request.merchantName() != null ? request.merchantName().trim() : null)
+                .description(request.description())
+                .amount(request.amount())
+                .build();
+        if (existing != null) {
+            draft.getReceipts().addAll(existing.getReceipts());
+        }
+        if (Boolean.TRUE.equals(request.receiptAttached()) && draft.getReceipts().isEmpty()) {
+            // Only the presence of a receipt matters to the evaluator; the file itself is checked on save.
+            draft.getReceipts().add(new com.expense_management_service.entity.Receipt());
+        }
+
+        if (request.expenseDate() != null) {
+            try {
+                applyCurrencyConversion(draft);
+            } catch (BusinessRuleViolationException ex) {
+                draft.setBaseAmount(null);
+            }
+        }
+
+        boolean privileged = isPrivilegedViewer(currentUserService.getCurrentUser());
+        try {
+            return policyEvaluator.evaluate(draft).stream()
+                    .map(policyViolationMapper::toResponse)
+                    .map(response -> PolicyViolationServiceImpl.redactIfNeeded(response, privileged))
+                    .toList();
+        } catch (Exception ex) {
+            log.warn("Policy preview failed for report {} - returning no warnings", reportId, ex);
+            return List.of();
+        }
+    }
+
+    private boolean isPrivilegedViewer(CurrentUser caller) {
+        return hasRole(caller, RoleConstants.ADMIN) || hasRole(caller, RoleConstants.FINANCE)
+                || hasRole(caller, RoleConstants.MANAGER) || hasRole(caller, RoleConstants.FINANCE_EXECUTIVE)
+                || hasRole(caller, RoleConstants.AP_EXECUTIVE);
     }
 
     @Override
@@ -229,6 +316,29 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
         return LocalDate.now(clock);
     }
 
+    /**
+     * A COMPANY_CARD line must name a card the report owner held on the expense date; any other payment method carries
+     * no card. Checked against the report owner, so an Admin editing the line is held to the same rule.
+     */
+    private void applyCorporateCard(ExpenseLineItem entity, ExpenseReport report, ExpenseLineItemRequest request, UUID previousCardId) {
+        if (corporateCardService == null) {
+            return;
+        }
+        entity.setCorporateCard(corporateCardService.resolveCardForLine(report, report.getEmployeeId(),
+                request.employeePaymentMethod(), request.corporateCardId(), request.expenseDate(), previousCardId));
+        // A card line is always billed to the card's cost center, whatever the request sent: a named card bills the
+        // holder's home cost center; a pooled card its own one, else the trip's. Only when none can be worked out does
+        // the chosen cost center stand. (A split line keeps its splits until they are removed.)
+        if (entity.getCorporateCard() != null
+                && (entity.getExpenseSplits() == null || entity.getExpenseSplits().isEmpty())) {
+            CostCenter cardCostCenter = corporateCardService.defaultCostCenterForLine(entity.getCorporateCard(), report,
+                    report.getEmployeeId(), request.expenseDate());
+            if (cardCostCenter != null) {
+                entity.setCostCenter(cardCostCenter);
+            }
+        }
+    }
+
     private void applyRelations(ExpenseLineItem entity, ExpenseLineItemRequest request) {
         entity.setCurrency(findActiveCurrency(request.currencyId()));
 
@@ -241,6 +351,10 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
             // Internal expense: preserve the original lenient behavior exactly — project is
             // optional, no PMS/RMS calls, no unnecessary requirements imposed.
             UUID projectId = request.projectId();
+            // Stage 1 (S1-14): a line with no project of its own inherits the report's default project.
+            if (projectId == null && entity.getReport() != null && entity.getReport().getProjectId() != null) {
+                projectId = entity.getReport().getProjectId();
+            }
             entity.setProject(projectId == null ? null : findProject(projectId));
             entity.setResolvedClientId(null);
             entity.setResolvedClientName(null);
@@ -401,6 +515,14 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
      * persisted/merged by the caller), so mutating its status here is enough — Hibernate's dirty
      * checking flushes it at transaction commit without a second explicit save.
      */
+    @Override
+    public void refreshPolicy(UUID lineItemId) {
+        ExpenseLineItem lineItem = expenseLineItemRepository.findById(lineItemId)
+                .orElseThrow(() -> new ResourceNotFoundException("ExpenseLineItem not found with id: " + lineItemId));
+        refreshPolicyViolations(lineItem);
+        expenseLineItemRepository.save(lineItem);
+    }
+
     private void refreshPolicyViolations(ExpenseLineItem lineItem) {
         try {
             List<PolicyViolation> existing = policyViolationRepository.findByLineItem_LineItemId(lineItem.getLineItemId());
@@ -487,6 +609,20 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
                 previousTax, baseScale);
     }
 
+    /** The same bill can't be both an expense on the report and on one of its supplementary claims. */
+    private void assertBillNotClaimedOnSupplementary(ExpenseReport report, ExpenseLineItem line) {
+        receiptReuseGuard.assertBillNotOnASupplementaryClaim(report, line.getExpenseDate(),
+                line.getCategory() != null ? line.getCategory().getCategoryId() : null, line.getAmount(),
+                line.getCurrency() != null ? line.getCurrency().getCurrencyCode() : null, line.getMerchantName());
+    }
+
+    /** What identifies the bill: an edit that leaves these unchanged is not re-checked. */
+    private static List<Object> billKey(ExpenseLineItem line) {
+        return java.util.Arrays.asList(line.getExpenseDate(), line.getCategory() != null ? line.getCategory().getCategoryId() : null,
+                line.getAmount() != null ? line.getAmount().stripTrailingZeros() : null,
+                line.getCurrency() != null ? line.getCurrency().getCurrencyId() : null, line.getMerchantName());
+    }
+
     private void assertTaxAmountValid(BigDecimal amount, BigDecimal taxAmount) {
         if (taxAmount == null) {
             return;
@@ -503,9 +639,12 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
     private void recalculateReportTotal(ExpenseReport report) {
         BigDecimal total = expenseLineItemRepository.sumBaseAmountByReportId(report.getReportId());
         report.setTotalAmount(total);
+        // Company-card lines were paid by the company, so they never enter the employee's reimbursable amount and never
+        // count against a cash advance, linked or not (corporate card flow is separate).
+        BigDecimal reimbursableGross = ReimbursementCalculator.employeePaidGross(expenseReportRepository, report);
         // Gross less cash advance adjustments (BR-TAX-013). Policy-based non-reimbursable portions
         // (e.g. personal-use exclusions) are a later Policy Management concern.
-        report.setReimbursableAmount(ReimbursementCalculator.reimbursable(total, report.getCashAdvanceAdjustments()));
+        report.setReimbursableAmount(ReimbursementCalculator.reimbursable(reimbursableGross, report.getCashAdvanceAdjustments()));
         expenseReportRepository.save(report);
     }
 
@@ -528,6 +667,9 @@ public class ExpenseLineItemServiceImpl implements ExpenseLineItemService {
             return;
         }
         if (isAssignedApproverOrDelegate(report, caller.employeeId())) {
+            return;
+        }
+        if (teamReportAccess != null && teamReportAccess.isDirectManager(report, caller.employeeId())) {
             return;
         }
         if (!report.getEmployeeId().equals(caller.employeeId())) {

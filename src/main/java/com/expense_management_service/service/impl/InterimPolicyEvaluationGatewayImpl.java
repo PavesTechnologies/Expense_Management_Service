@@ -3,7 +3,9 @@ package com.expense_management_service.service.impl;
 import com.expense_management_service.entity.ExpenseLineItem;
 import com.expense_management_service.entity.ExpenseReport;
 import com.expense_management_service.entity.PolicyViolation;
+import com.expense_management_service.enums.ReportStatus;
 import com.expense_management_service.mapper.PolicyViolationMapper;
+import com.expense_management_service.repository.ExpenseLineItemRepository;
 import com.expense_management_service.repository.PolicyViolationRepository;
 import com.expense_management_service.service.CrossDepartmentAllocationService;
 import com.expense_management_service.service.PolicyDecision;
@@ -49,6 +51,18 @@ public class InterimPolicyEvaluationGatewayImpl implements PolicyEvaluationGatew
     private final PolicyViolationMapper policyViolationMapper;
     private final ReceiptDuplicateService receiptDuplicateService;
     private final CrossDepartmentAllocationService crossDepartmentAllocationService;
+    private final ExpenseLineItemRepository expenseLineItemRepository;
+
+    /** Client-billable lines that have no client to bill - the only project/client requirement on submission. */
+    static List<String> billableLinesWithoutClient(ExpenseReport report) {
+        if (report.getExpenseLineItems() == null) {
+            return List.of();
+        }
+        return report.getExpenseLineItems().stream()
+                .filter(line -> Boolean.TRUE.equals(line.getClientBillable()) && line.getResolvedClientId() == null)
+                .map(InterimPolicyEvaluationGatewayImpl::lineLabel)
+                .toList();
+    }
 
     @Override
     public PolicyDecision evaluate(ExpenseReport report) {
@@ -62,6 +76,55 @@ public class InterimPolicyEvaluationGatewayImpl implements PolicyEvaluationGatew
             return new PolicyDecision(false, display, duplicateReceiptReason(duplicates));
         }
 
+        // A report can mix billable and non-billable expenses, and a fully non-billable report needs no project or
+        // client. Only a client-billable expense must name the client it will be billed to.
+        List<String> billableWithoutClient = billableLinesWithoutClient(report);
+        if (!billableWithoutClient.isEmpty()) {
+            return new PolicyDecision(false, display, "Choose the client for each client-billable expense before submitting: "
+                    + String.join("; ", billableWithoutClient));
+        }
+
+        // Stage 1 (S1-11): every line must say how the employee paid.
+        List<String> missingPaymentMethod = report.getExpenseLineItems().stream()
+                .filter(line -> line.getEmployeePaymentMethod() == null)
+                .map(line -> lineLabel(line))
+                .toList();
+        if (!missingPaymentMethod.isEmpty()) {
+            return new PolicyDecision(false, display, "Choose how you paid for each expense before submitting: "
+                    + String.join("; ", missingPaymentMethod));
+        }
+
+        // Corporate cards: a company-card line must say which card was used (lines saved before cards were tracked).
+        List<String> companyCardWithoutCard = report.getExpenseLineItems().stream()
+                .filter(line -> line.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
+                .filter(line -> line.getCorporateCard() == null)
+                .map(line -> lineLabel(line))
+                .toList();
+        if (!companyCardWithoutCard.isEmpty()) {
+            return new PolicyDecision(false, display, "Choose which company card you used on: "
+                    + String.join("; ", companyCardWithoutCard));
+        }
+
+        // Stage 1 (S1-13): 'Other' needs a written explanation, which is the line description.
+        List<String> otherWithoutExplanation = report.getExpenseLineItems().stream()
+                .filter(line -> line.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.OTHER)
+                .filter(line -> line.getDescription() == null || line.getDescription().isBlank())
+                .map(line -> lineLabel(line))
+                .toList();
+        if (!otherWithoutExplanation.isEmpty()) {
+            return new PolicyDecision(false, display, "Explain the payment method 'Other' in the description of: "
+                    + String.join("; ", otherWithoutExplanation));
+        }
+
+        // Receipts do not block submission: a report with line items may be submitted whatever their category. A missing
+        // receipt still shows as a policy warning for the approver and Finance to judge.
+
+        List<String> claimedElsewhere = duplicateClaimsOnOtherReports(report);
+        if (!claimedElsewhere.isEmpty()) {
+            return new PolicyDecision(false, display, "These expenses are already claimed on another expense report and cannot be claimed twice: "
+                    + String.join("; ", claimedElsewhere));
+        }
+
         List<String> missingAllocationReasons = crossDepartmentAllocationService.findLinesMissingReason(report);
         if (!missingAllocationReasons.isEmpty()) {
             return new PolicyDecision(false, display, String.join(" ", missingAllocationReasons));
@@ -69,6 +132,8 @@ public class InterimPolicyEvaluationGatewayImpl implements PolicyEvaluationGatew
 
         List<String> unexplained = policyViolationRepository.findByLineItem_Report_ReportId(report.getReportId()).stream()
                 .filter(violation -> !violation.isJustified())
+                // A missing-receipt warning cannot be justified by the employee, so it never blocks submission.
+                .filter(violation -> violation.getRuleType() != com.expense_management_service.enums.PolicyRuleType.RECEIPT_REQUIRED)
                 .map(violation -> violation.getMessage() != null ? violation.getMessage() : String.valueOf(violation.getRuleType()))
                 .toList();
         if (unexplained.isEmpty()) {
@@ -76,6 +141,28 @@ public class InterimPolicyEvaluationGatewayImpl implements PolicyEvaluationGatew
         }
         return new PolicyDecision(false, display, "Explain each policy violation before submitting ("
                 + unexplained.size() + " without a justification): " + String.join("; ", unexplained));
+    }
+
+    /** A short label for a line in a submission message: its category (or merchant) and date. */
+    private static String lineLabel(ExpenseLineItem line) {
+        String name = line.getCategory() != null ? line.getCategory().getCategoryName()
+                : (line.getMerchantName() != null ? line.getMerchantName() : "expense");
+        return name + " on " + line.getExpenseDate();
+    }
+
+
+    /** Confirmed requirement: the same expense may not be claimed on two reports (same employee, merchant, date, amount, currency). */
+    private List<String> duplicateClaimsOnOtherReports(ExpenseReport report) {
+        String employeeId = report.getEmployeeId();
+        List<ReportStatus> notAClaim = List.of(ReportStatus.DRAFT, ReportStatus.CANCELLED, ReportStatus.REJECTED);
+        return report.getExpenseLineItems().stream()
+                .filter(line -> line.getMerchantName() != null && !line.getMerchantName().isBlank()
+                        && line.getAmount() != null && line.getCurrency() != null && line.getExpenseDate() != null)
+                .filter(line -> !expenseLineItemRepository.findActiveClaimsDuplicating(employeeId, report.getReportId(),
+                        line.getMerchantName(), line.getExpenseDate(), line.getAmount(), line.getCurrency().getCurrencyId(),
+                        notAClaim).isEmpty())
+                .map(line -> line.getMerchantName() + " on " + line.getExpenseDate() + " for " + line.getAmount())
+                .toList();
     }
 
     private List<PolicyViolation> refreshViolations(ExpenseReport report) {
@@ -108,6 +195,8 @@ public class InterimPolicyEvaluationGatewayImpl implements PolicyEvaluationGatew
 
                 policyViolationRepository.deleteAll(existing);
                 all.addAll(policyViolationRepository.saveAll(recomputed));
+                // Keep the line's status in step with what was just recomputed, so a stale BLOCKED cannot outlive its violation.
+                lineItem.setLineStatus(PolicyViolation.blocksLineItem(recomputed) ? "BLOCKED" : "ACTIVE");
             }
             return all;
         } catch (Exception ex) {

@@ -2,7 +2,10 @@ package com.expense_management_service.service.impl;
 
 import com.expense_management_service.common.exception.BusinessRuleViolationException;
 import com.expense_management_service.common.exception.ResourceNotFoundException;
+import com.expense_management_service.dto.response.CardDeductionBypassResponse;
 import com.expense_management_service.dto.response.PayrollMonthOption;
+import com.expense_management_service.entity.CashAdvanceRepayment;
+import com.expense_management_service.repository.CashAdvanceRepaymentRepository;
 import com.expense_management_service.dto.response.SalaryDeductionResponse;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CashAdvanceRecoveryCase;
@@ -10,6 +13,7 @@ import com.expense_management_service.entity.OutboundEmail;
 import com.expense_management_service.entity.SalaryDeductionRequest;
 import com.expense_management_service.integration.ums.UmsClient;
 import com.expense_management_service.integration.ums.dto.UmsUserResponse;
+import com.expense_management_service.repository.CashAdvanceAdjustmentRepository;
 import com.expense_management_service.repository.CashAdvanceRecoveryCaseRepository;
 import com.expense_management_service.repository.CashAdvanceRepository;
 import com.expense_management_service.repository.SalaryDeductionRequestRepository;
@@ -59,7 +63,9 @@ public class SalaryDeductionService {
     static final Set<String> RECOVERABLE_STATUSES = Set.of(
             "DISBURSED", "IN_PROGRESS", "RECONCILIATION_PENDING", "SUBMITTED_FOR_REVIEW", "UNDER_REVIEW",
             "SETTLEMENT_PENDING", "EXPENSE_SUBMITTED", "EXPENSE_VERIFIED", "ADJUSTED", "PARTIALLY_SETTLED",
-            "PARTIALLY_ADJUSTED", "OVERDUE");
+            "PARTIALLY_ADJUSTED", "OVERDUE",
+            // A company card request owes back its spend above the card limit; it is settled like a cash advance.
+            CorporateCardServiceImpl.CARD_ISSUED);
 
     private static final List<String> OPEN_RECOVERY_STATUSES =
             List.of(CashAdvanceRecoveryCase.NOTICE_SENT, CashAdvanceRecoveryCase.SENT_TO_PAYROLL);
@@ -74,8 +80,21 @@ public class SalaryDeductionService {
     private final PolicySettingsService policy;
     private final UmsClient umsClient;
     private final CurrentUserService currentUserService;
+    private final CashAdvanceAdjustmentRepository adjustmentRepository;
 
     /** The payroll component Payroll adds to the payslip for this recovery. Configurable; must exist in payroll. */
+    /** Optional so unit tests that build this service directly still work; without it the report check is skipped. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private CashAdvanceSettlementReadiness settlementReadiness;
+
+    /** Records Finance's bypass of a card request's deduction. Optional for the same reason as settlementReadiness. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private CashAdvanceRepaymentRepository repaymentRepository;
+
+    /** Keeps installment plans in step with their requests. Optional for the same reason as settlementReadiness. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SalaryDeductionPlanTracker planTracker;
+
     @Value("${expense.payroll.deduction-component:Cash Advance Recovery}")
     private String deductionComponent = "Cash Advance Recovery";
 
@@ -105,7 +124,7 @@ public class SalaryDeductionService {
     // ------------------------------------------------------------------ create
 
     @Transactional
-    public SalaryDeductionResponse create(UUID advanceId, BigDecimal amount, String payrollMonth) {
+    public SalaryDeductionResponse create(UUID advanceId, BigDecimal amount, String payrollMonth, String amountChangeReason) {
         String actor = requireFinance();
         LocalDate today = LocalDate.now();
 
@@ -117,12 +136,30 @@ public class SalaryDeductionService {
         if (!RECOVERABLE_STATUSES.contains(status)) {
             throw new BusinessRuleViolationException("Salary deduction is not available for an advance in status " + advance.getStatus() + ".");
         }
-        BigDecimal balance = CashAdvancePayrollPosting.currentBalance(advance);
+        BigDecimal balance = payrollPosting.currentBalance(advance);
         if (balance.signum() <= 0) {
             throw new BusinessRuleViolationException("This advance has no outstanding balance to recover.");
         }
+        // Settling pays off the balance through payroll, which closes the advance. An advance with no expense linked
+        // has nothing to reconcile against, so it stays open until an expense is linked. An expense still in approval
+        // counts: only the part of the balance it does not cover can be deducted now (see CashAdvanceSettlementReadiness).
+        var utilization = settlementReadiness != null ? settlementReadiness.utilization(advance) : null;
+        if (utilization != null) {
+            settlementReadiness.assertHasLinkedExpense(utilization, "settling it");
+            settlementReadiness.assertCardReturned(advance, "settling this advance");
+        } else {
+            boolean hasLinkedExpense = adjustmentRepository.findByCashAdvance_AdvanceId(advanceId).stream()
+                    .anyMatch(a -> a.isActive());
+            if (!hasLinkedExpense) {
+                throw new BusinessRuleViolationException("Link at least one expense to this advance before settling it. "
+                        + "Without a linked expense, the advance cannot be closed.");
+            }
+        }
         int decimals = CashAdvancePayrollPosting.decimals(advance);
         requireAmount(amount, balance, decimals, false);
+        if (utilization != null) {
+            settlementReadiness.assertWithinSettleable(utilization, amount, "deducted from salary");
+        }
         YearMonth month = payrollMonths.requireEligible(payrollMonth, today);
 
         for (SalaryDeductionRequest existing : requestRepository.findByAdvance_AdvanceIdOrderByRequestedAtDesc(advanceId)) {
@@ -135,16 +172,24 @@ public class SalaryDeductionService {
             throw new BusinessRuleViolationException("An automated refund notice or payroll recovery case is open for this advance. "
                     + "Resolve it first: cancel the notice, or record Payroll's result for the case.");
         }
+        if (planTracker != null && planTracker.hasActivePlan(advanceId)) {
+            throw new BusinessRuleViolationException("An installment plan is recovering this advance. Its monthly deductions are raised "
+                    + "automatically; cancel the plan first to request a single deduction.");
+        }
         String payrollEmail = policy.payrollReportEmail();
         if (payrollEmail == null || payrollEmail.isBlank()) {
             throw new BusinessRuleViolationException("No payroll email is configured. Set the salary recovery report email in Settings first.");
         }
+        // The screen proposes the full amount that can be settled now. Any other amount needs Finance's reason.
+        BigDecimal fullAmount = utilization != null ? balance.min(settlementReadiness.settleable(advance)) : balance;
+        String changeReason = requireAmountChangeReason(amount, fullAmount, amountChangeReason);
 
         SalaryDeductionRequest request = requestRepository.save(SalaryDeductionRequest.builder()
                 .payrollRequestId(newPayrollRequestId(today))
                 .advance(advance)
                 .employeeId(advance.getEmployeeId())
                 .requestedAmount(amount)
+                .amountChangeReason(changeReason)
                 .payrollMonth(month.toString())
                 .status(SalaryDeductionRequest.PENDING_SEND)
                 .requestedBy(actor)
@@ -160,7 +205,8 @@ public class SalaryDeductionService {
 
         balanceLedger.recordChange("SalaryDeductionRequest", request.getSalaryDeductionRequestId(), "SALARY_DEDUCTION_REQUESTED",
                 null, "Status: PENDING_SEND, Amount: " + amount.toPlainString() + ", Payroll month: " + month,
-                actor, "Requested " + amount.toPlainString() + " for payroll " + month + " (" + request.getPayrollRequestId() + ")");
+                actor, "Requested " + amount.toPlainString() + " for payroll " + month + " (" + request.getPayrollRequestId() + ")"
+                        + (changeReason == null ? "" : ". Amount changed from " + fullAmount.toPlainString() + ": " + changeReason));
         return toResponse(request, advance);
     }
 
@@ -195,6 +241,78 @@ public class SalaryDeductionService {
         balanceLedger.recordChange("SalaryDeductionRequest", request.getSalaryDeductionRequestId(), "SALARY_DEDUCTION_REQUESTED",
                 null, "Status: PENDING_SEND, Amount: " + amount.toPlainString() + ", Payroll month: " + request.getPayrollMonth(),
                 SYSTEM_ACTOR, "Automatic: payment not received by the due time (recovery case " + recoveryCaseId + ")");
+        return Optional.of(request);
+    }
+
+    /**
+     * The amount that can be recovered from salary now: the balance, less any part an expense still in approval will
+     * cover (the same figure {@link #create} proposes). Never negative. Does not throw: the plan run uses it to cap a month.
+     */
+    BigDecimal recoverableNow(CashAdvance advance) {
+        BigDecimal balance = payrollPosting.currentBalance(advance).max(BigDecimal.ZERO);
+        if (settlementReadiness == null) {
+            return balance;
+        }
+        try {
+            return balance.min(settlementReadiness.settleable(advance)).max(BigDecimal.ZERO);
+        } catch (RuntimeException e) {
+            return balance;
+        }
+    }
+
+    /**
+     * The checks {@link #create} makes before any deduction: recoverable status, at least one linked expense, and any
+     * company card given for the trip already returned.
+     */
+    void assertCanDeduct(CashAdvance advance) {
+        if (!RECOVERABLE_STATUSES.contains(upper(advance.getStatus()))) {
+            throw new BusinessRuleViolationException("Salary deduction is not available for an advance in status " + advance.getStatus() + ".");
+        }
+        var utilization = settlementReadiness != null ? settlementReadiness.utilization(advance) : null;
+        if (utilization != null) {
+            settlementReadiness.assertHasLinkedExpense(utilization, "settling it");
+            settlementReadiness.assertCardReturned(advance, "settling this advance");
+        } else if (adjustmentRepository.findByCashAdvance_AdvanceId(advance.getAdvanceId()).stream().noneMatch(a -> a.isActive())) {
+            throw new BusinessRuleViolationException("Link at least one expense to this advance before settling it. "
+                    + "Without a linked expense, the advance cannot be closed.");
+        }
+    }
+
+    /** True while a request for the advance is waiting for Payroll (or cancelled after Payroll may have acted). */
+    boolean hasOpenRequest(UUID advanceId) {
+        return requestRepository.findByAdvance_AdvanceIdOrderByRequestedAtDesc(advanceId).stream().anyMatch(SalaryDeductionRequest::isOpen);
+    }
+
+    /**
+     * Raises one installment's request: the same request and email as a single deduction, for the given month.
+     * The caller holds the advance lock and has capped {@code amount} at what is recoverable now. Empty when no payroll
+     * address is configured, so the installment stays scheduled for the next run.
+     */
+    Optional<SalaryDeductionRequest> initiateForInstallment(CashAdvance advance, BigDecimal amount, YearMonth month,
+                                                            LocalDate today, String actor, String note) {
+        String payrollEmail = policy.payrollReportEmail();
+        if (payrollEmail == null || payrollEmail.isBlank() || amount == null || amount.signum() <= 0) {
+            return Optional.empty();
+        }
+        SalaryDeductionRequest request = requestRepository.save(SalaryDeductionRequest.builder()
+                .payrollRequestId(newPayrollRequestId(today))
+                .advance(advance)
+                .employeeId(advance.getEmployeeId())
+                .requestedAmount(amount)
+                .payrollMonth(month.toString())
+                .status(SalaryDeductionRequest.PENDING_SEND)
+                .requestedBy(actor)
+                .requestedAt(LocalDateTime.now())
+                .sentToPayroll(false)
+                .outcomeRecorded(false)
+                .build());
+        OutboundEmail email = emailOutbox.enqueue(payrollEmail, requestSubject(request), requestBody(request, advance),
+                EMAIL_REQUEST, request.getPayrollRequestId());
+        request.setOutboundEmailId(email.getOutboundEmailId());
+        requestRepository.save(request);
+        balanceLedger.recordChange("SalaryDeductionRequest", request.getSalaryDeductionRequestId(), "SALARY_DEDUCTION_REQUESTED",
+                null, "Status: PENDING_SEND, Amount: " + amount.toPlainString() + ", Payroll month: " + month,
+                actor, note);
         return Optional.of(request);
     }
 
@@ -275,7 +393,92 @@ public class SalaryDeductionService {
         balanceLedger.recordChange("SalaryDeductionRequest", request.getSalaryDeductionRequestId(), "SALARY_DEDUCTION_CANCELLED",
                 "Status: " + previousStatus, "Status: CANCELLED, sent to payroll: " + request.isSentToPayroll(),
                 actor, cleanReason);
+        if (planTracker != null) {
+            planTracker.onCancelled(request, advance, actor);
+        }
         return toResponse(request, advance);
+    }
+
+    // ------------------------------------------------------------------ bypass (company card requests only)
+
+    /** Shortest reason accepted for a bypass: it is the audit record of why the employee was not charged. */
+    static final int MIN_BYPASS_REASON_LENGTH = 10;
+
+    /**
+     * Finance decides not to deduct (part of) a company card request's excess spend from salary. The bypass is recorded as
+     * a settlement entry ({@link CashAdvanceUtilizationCalculator#BYPASS_METHOD}) with the reason, so it clears that much
+     * of the balance like a deduction would, and the request closes when nothing is owed. Only for card requests: a cash
+     * advance's balance is cash the employee holds and is always recovered.
+     */
+    @Transactional
+    public CardDeductionBypassResponse bypassCardDeduction(UUID advanceId, BigDecimal amount, String reason) {
+        String actor = requireFinance();
+        CashAdvance advance = cashAdvanceRepository.findByIdForUpdate(advanceId)
+                .orElseThrow(() -> new ResourceNotFoundException("Cash advance not found: " + advanceId));
+        if (!CorporateCardServiceImpl.isCardAdvance(advance)) {
+            throw new BusinessRuleViolationException("A salary deduction can be bypassed only on a company card request. "
+                    + "A cash advance balance is recovered from the employee.");
+        }
+        String cleanReason = blank(reason);
+        if (cleanReason == null || cleanReason.length() < MIN_BYPASS_REASON_LENGTH) {
+            throw new BusinessRuleViolationException("Enter the reason for bypassing the salary deduction (at least "
+                    + MIN_BYPASS_REASON_LENGTH + " characters).");
+        }
+        if (cleanReason.length() > 500) {
+            throw new BusinessRuleViolationException("The bypass reason must be 500 characters or fewer.");
+        }
+        if (repaymentRepository == null) {
+            throw new IllegalStateException("Bypass is not available: no repayment repository.");
+        }
+        BigDecimal balance = payrollPosting.currentBalance(advance);
+        if (balance.signum() <= 0) {
+            throw new BusinessRuleViolationException("Nothing is owed on this company card request: its spend is within the card limit.");
+        }
+        var utilization = settlementReadiness != null ? settlementReadiness.utilization(advance) : null;
+        if (settlementReadiness != null) {
+            settlementReadiness.assertCardReturned(advance, "bypassing the deduction");
+        }
+        BigDecimal settleNow = utilization != null ? balance.min(settlementReadiness.settleable(advance)) : balance;
+        BigDecimal bypass = amount != null ? amount : settleNow;
+        int decimals = CashAdvancePayrollPosting.decimals(advance);
+        requireAmount(bypass, balance, decimals, false);
+        if (utilization != null) {
+            settlementReadiness.assertWithinSettleable(utilization, bypass, "bypassed");
+        }
+        for (SalaryDeductionRequest existing : requestRepository.findByAdvance_AdvanceIdOrderByRequestedAtDesc(advanceId)) {
+            if (existing.isOpen()) {
+                throw new BusinessRuleViolationException("Salary deduction " + existing.getPayrollRequestId()
+                        + " is still open for this card request. Cancel it, or record Payroll's result, before bypassing.");
+            }
+        }
+        if (planTracker != null && planTracker.hasActivePlan(advanceId)) {
+            throw new BusinessRuleViolationException("An installment plan is recovering this card request. Cancel the plan first.");
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        CashAdvanceRepayment saved = repaymentRepository.save(CashAdvanceRepayment.builder()
+                .cashAdvance(advance)
+                .amount(bypass)
+                .paymentMethod(CashAdvanceUtilizationCalculator.BYPASS_METHOD)
+                .paymentMode(CashAdvanceUtilizationCalculator.BYPASS_METHOD)
+                .repaidBy(actor)
+                .repaidAt(now)
+                .notes(cleanReason)
+                .confirmationNote(cleanReason)
+                .build());
+
+        BigDecimal newBalance = CashAdvanceBalanceRules.requireNonNegative(balance.subtract(bypass), decimals);
+        String oldStatus = advance.getStatus();
+        String newStatus = balanceLedger.statusFor(advance, newBalance, decimals);
+        advance.setOutstandingBalance(newBalance);
+        advance.setStatus(newStatus);
+        CashAdvanceBalanceRules.stampSettlement(advance, newStatus, actor);
+        cashAdvanceRepository.save(advance);
+        balanceLedger.recordChange("CashAdvance", advance.getAdvanceId(), "CARD_DEDUCTION_BYPASSED",
+                "Balance: " + balance + ", Status: " + oldStatus, "Balance: " + newBalance + ", Status: " + newStatus,
+                actor, "Salary deduction of " + bypass.toPlainString() + " bypassed: " + cleanReason);
+        return new CardDeductionBypassResponse(advance.getAdvanceId(), saved.getRepaymentId(), bypass, cleanReason, actor, now,
+                newBalance, newStatus);
     }
 
     // ------------------------------------------------------------------ Payroll result
@@ -308,7 +511,7 @@ public class SalaryDeductionService {
                     + status + ").");
         }
 
-        BigDecimal balance = CashAdvancePayrollPosting.currentBalance(advance);
+        BigDecimal balance = payrollPosting.currentBalance(advance);
         requireAmount(actualAmount, balance, CashAdvancePayrollPosting.decimals(advance), true);
         if (actualAmount.compareTo(request.getRequestedAmount()) > 0) {
             throw new BusinessRuleViolationException("The actual deduction cannot exceed the requested amount ("
@@ -369,6 +572,10 @@ public class SalaryDeductionService {
                         + ", shortfall: " + shortfall.toPlainString(),
                 actor, "Payroll result for " + request.getPayrollRequestId());
         sendResultConfirmation(request, advance, actualAmount, actor);
+        if (planTracker != null) {
+            // After the posting above, so the plan sees the balance the result left.
+            planTracker.onResult(request, advance, actualAmount, actor);
+        }
         return toResponse(request, advance);
     }
 
@@ -444,7 +651,7 @@ public class SalaryDeductionService {
     /** The body Payroll works from. Built from stored data only; nothing here is an authorization ID. */
     private String requestBody(SalaryDeductionRequest request, CashAdvance advance) {
         return SalaryDeductionEmailTemplate.requestBody(request, advance, employeeName(request.getEmployeeId()),
-                CashAdvancePayrollPosting.currentBalance(advance), deductionComponent);
+                payrollPosting.currentBalance(advance), deductionComponent);
     }
 
     private String employeeName(String employeeId) {
@@ -493,6 +700,7 @@ public class SalaryDeductionService {
                 request.getEmployeeId(),
                 request.getRequestedAmount(),
                 request.getPayrollMonth(),
+                request.getAmountChangeReason(),
                 request.getStatus(),
                 request.isOpen(),
                 emailStatus,
@@ -513,7 +721,7 @@ public class SalaryDeductionService {
                 request.getEvidenceNote(),
                 request.getConfirmedAt(),
                 request.getConfirmedBy(),
-                CashAdvancePayrollPosting.currentBalance(advance),
+                payrollPosting.currentBalance(advance),
                 pendingSend && "FAILED".equals(emailStatus),
                 pendingSend || SalaryDeductionRequest.SENT_TO_PAYROLL.equals(request.getStatus()),
                 (SalaryDeductionRequest.SENT_TO_PAYROLL.equals(request.getStatus()) || cancelledAfterSend)
@@ -546,6 +754,25 @@ public class SalaryDeductionService {
 
     private static String blank(String value) {
         return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    /**
+     * Returns the cleaned reason when the amount differs from the full amount, or null when the full amount was
+     * requested (any reason sent is then ignored). Package-private for tests.
+     */
+    static String requireAmountChangeReason(BigDecimal amount, BigDecimal fullAmount, String reason) {
+        if (amount.compareTo(fullAmount) == 0) {
+            return null;
+        }
+        String cleaned = blank(reason);
+        if (cleaned == null) {
+            throw new BusinessRuleViolationException("Enter the reason for deducting " + amount.toPlainString()
+                    + " instead of the full " + fullAmount.toPlainString() + ".");
+        }
+        if (cleaned.length() > 500) {
+            throw new BusinessRuleViolationException("The reason for changing the amount must be 500 characters or fewer.");
+        }
+        return cleaned;
     }
 
     private static String requireReason(String reason) {

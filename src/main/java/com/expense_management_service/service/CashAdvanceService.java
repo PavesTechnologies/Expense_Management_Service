@@ -23,6 +23,9 @@ public interface CashAdvanceService {
 
     CashAdvanceResponse getById(UUID advanceId);
 
+    /** The decisions taken on the advance's latest submission, oldest first. */
+    List<com.expense_management_service.dto.response.CashAdvanceApprovalStepResponse> getApprovalTrail(UUID advanceId);
+
     List<CashAdvanceResponse> getAll();
 
     Page<CashAdvanceResponse> getMyAdvances(String employeeId, String status, Pageable pageable);
@@ -35,7 +38,12 @@ public interface CashAdvanceService {
 
     CashAdvanceResponse approve(UUID advanceId, String approverId);
 
+    com.expense_management_service.dto.response.EmployeeAdvanceBalanceResponse getEmployeeBalanceForApproval(UUID advanceId, String approverId);
+
     CashAdvanceResponse reject(UUID advanceId, String approverId, String reason);
+
+    /** The manager's decision: full, reduced, set-off recommendation, defer or reject. */
+    CashAdvanceResponse managerDecision(UUID advanceId, String approverId, com.expense_management_service.dto.request.CashAdvanceManagerDecisionRequest request);
 
     CashAdvanceResponse disburse(UUID advanceId, String financeUserId, CashAdvanceDisbursement disbursement);
 
@@ -56,6 +64,14 @@ public interface CashAdvanceService {
     CashAdvanceResponse cancel(UUID advanceId);
 
     void delete(UUID advanceId);
+
+
+    /** Calculation preview for a new request. Calculated on the server from the ledger; the employee's input is not trusted. */
+    com.expense_management_service.dto.response.CashAdvancePreviewResponse preview(
+            com.expense_management_service.dto.request.CashAdvancePreviewRequest request);
+
+    /** The signed-in employee's identity for the request form. Read-only. */
+    com.expense_management_service.dto.response.EmployeeProfileResponse myProfile();
 }
 
 

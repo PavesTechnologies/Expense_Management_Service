@@ -54,11 +54,36 @@ public class ApPaymentController {
     }
 
     /** AP confirms the actual payment - reference, method, date and amount are required. */
-    @PostMapping("/{reportId}/complete")
-    public ApiResponse<ExpenseReportResponse> markPaymentCompleted(@PathVariable UUID reportId,
-                                                                   @Valid @RequestBody CompletePaymentRequest request) {
+    /** Confirms a payment. The proof of payment is required; the payment is not recorded without it. */
+    @PostMapping(value = "/{reportId}/complete", consumes = org.springframework.http.MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ApiResponse<ExpenseReportResponse> markPaymentCompleted(
+            @PathVariable UUID reportId,
+            @Valid @org.springframework.web.bind.annotation.RequestPart("request") CompletePaymentRequest request,
+            @org.springframework.web.bind.annotation.RequestPart("paymentProof") org.springframework.web.multipart.MultipartFile paymentProof) {
         return ApiResponse.success("Payment marked as completed",
-                apPaymentService.markPaymentCompleted(reportId, request, currentUserService.getEmployeeId()));
+                apPaymentService.markPaymentCompletedWithProof(reportId, request, paymentProof, currentUserService.getEmployeeId()));
+    }
+
+    /** The proof of payment attached when this report's payment was confirmed. */
+    @GetMapping("/{reportId}/payment-proof")
+    public org.springframework.http.ResponseEntity<org.springframework.core.io.Resource> paymentProof(@PathVariable UUID reportId) {
+        var proof = apPaymentService.paymentProof(reportId);
+        return org.springframework.http.ResponseEntity.ok()
+                .contentType(org.springframework.http.MediaType.parseMediaType(proof.contentType()))
+                .header(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION,
+                        org.springframework.http.ContentDisposition.inline().filename(proof.fileName()).build().toString())
+                .body(new org.springframework.core.io.InputStreamResource(proof.content()));
+    }
+
+    /**
+     * AP records one bank payment covering several reports (Decision 3). The total must equal the sum of the allocations,
+     * and each allocation must fit the report's remaining payable amount. The bank reference must be new.
+     */
+    @PostMapping("/batches")
+    public ApiResponse<com.expense_management_service.dto.response.ApPaymentBatchResponse> recordBatchPayment(
+            @RequestBody com.expense_management_service.dto.request.ApPaymentBatchRequest request) {
+        return ApiResponse.success("Batch payment recorded",
+                apPaymentService.recordBatchPayment(request, currentUserService.getEmployeeId()));
     }
 
     /** History tabs (Payment Completed / Handoff Failed) - APPROVED_FOR_PAYMENT is not a valid value here, use {@link #getApQueue}. */

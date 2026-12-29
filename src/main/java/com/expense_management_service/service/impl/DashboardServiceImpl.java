@@ -245,6 +245,13 @@ public class DashboardServiceImpl implements DashboardService {
         BigDecimal[] flToSendAp = {BigDecimal.ZERO, BigDecimal.ZERO};
         BigDecimal[] flPendingAp = {BigDecimal.ZERO, BigDecimal.ZERO};
         BigDecimal[] flPaid = {BigDecimal.ZERO, BigDecimal.ZERO};
+        // The supplementary (late bill) part of each flow's figures above, shown on its own: claimed, approved, paid
+        // to the bank, and approved but not paid yet (with AP or about to be sent).
+        BigDecimal[] suClaimed = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] suApproved = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] suPaid = {BigDecimal.ZERO, BigDecimal.ZERO};
+        BigDecimal[] suPending = {BigDecimal.ZERO, BigDecimal.ZERO};
+        long[] suCount = {0, 0};
         BigDecimal erCompanyCard = BigDecimal.ZERO;
         BigDecimal erNoPaymentDue = BigDecimal.ZERO;
         for (ExpenseReport r : reports) {
@@ -306,19 +313,26 @@ public class DashboardServiceImpl implements DashboardService {
             int f = onAdvance ? ADVANCE : DIRECT;
             flClaimed[f] = flClaimed[f].add(owed);
             claimed = claimed.add(owed);
+            suClaimed[f] = suClaimed[f].add(owed);
+            suCount[f]++;
             if (!LATE_BILL_APPROVED.contains(status)) continue;
             BigDecimal offset = nz(c.getAdvanceOffsetAmount()).min(owed);
             flApproved[f] = flApproved[f].add(owed);
+            suApproved[f] = suApproved[f].add(owed);
             flOffset[f] = flOffset[f].add(offset);
             erCompanyCard = erCompanyCard.add(c.companyCardAmount());
             com.expense_management_service.entity.SupplementaryPayment p = lateBillPayments.get(c.getClaimId());
             if (p != null && com.expense_management_service.entity.SupplementaryPayment.PAID.equals(p.getStatus())) {
                 flPaid[f] = flPaid[f].add(nz(p.getAmount()));
+                suPaid[f] = suPaid[f].add(nz(p.getAmount()));
             } else if (p != null) {
                 flPendingAp[f] = flPendingAp[f].add(nz(p.getAmount()));
+                suPending[f] = suPending[f].add(nz(p.getAmount()));
             } else {
                 // Approved, payment not requested yet (only for a moment, inside Finance's approval).
-                flToSendAp[f] = flToSendAp[f].add(owed.subtract(offset).max(BigDecimal.ZERO));
+                BigDecimal toSend = owed.subtract(offset).max(BigDecimal.ZERO);
+                flToSendAp[f] = flToSendAp[f].add(toSend);
+                suPending[f] = suPending[f].add(toSend);
             }
         }
 
@@ -384,7 +398,17 @@ public class DashboardServiceImpl implements DashboardService {
             kpis.add(new Kpi(px + "ToSendAp", "Not yet with AP", flToSendAp[f], "money", "Approved, waiting to be sent to AP", "gray"));
             kpis.add(new Kpi(px + "PendingAp", "Waiting for AP", flPendingAp[f], "money", "Sent to AP, not paid yet", flPendingAp[f].signum() > 0 ? "amber" : "gray"));
             kpis.add(new Kpi(px + "Paid", "Paid to your bank", flPaid[f], "money", "Already paid", "emerald"));
+            // Supplementary claims: already counted in the figures above; these say how much of each is late bills.
+            kpis.add(new Kpi(px + "SuppClaimed", "Supplementary claimed", suClaimed[f], "money",
+                    suCount[f] + " supplementary claim(s), included in Claimed", "indigo"));
+            kpis.add(new Kpi(px + "SuppApproved", "Supplementary approved", suApproved[f], "money",
+                    "Included in Approved", "blue"));
+            kpis.add(new Kpi(px + "SuppPaid", "Supplementary paid", suPaid[f], "money", "Included in Paid to your bank", "emerald"));
+            kpis.add(new Kpi(px + "SuppPending", "Supplementary not paid yet", suPending[f], "money",
+                    "Approved, waiting for AP; included in the pending figures", suPending[f].signum() > 0 ? "amber" : "gray"));
         }
+        kpis.add(new Kpi("erSuppApproved", "Supplementary approved", suApproved[DIRECT].add(suApproved[ADVANCE]), "money",
+                suCount[DIRECT] + suCount[ADVANCE] + " supplementary claim(s); included in Approved", "blue"));
 
         // Every report the employee can still follow is in exactly one step, so the steps add up to their reports.
         // "Settled" ends a report that was fully covered by an advance (nothing to pay). "action" (sent back to the

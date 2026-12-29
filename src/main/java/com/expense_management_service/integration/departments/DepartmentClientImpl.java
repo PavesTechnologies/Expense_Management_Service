@@ -21,10 +21,19 @@ public class DepartmentClientImpl implements DepartmentClient {
 
     private final RestClient employeeOnboardingRestClient;
 
+    /**
+     * <b>The trailing slash is required.</b> Employee Onboarding answers
+     * {@code /ems/masters/departments} with a {@code 307} to
+     * {@code /ems/masters/departments/} on its own internal host, and the JDK HTTP client
+     * strips the {@code Authorization} header when a redirect crosses to a different origin
+     * — so the followed request arrived unauthenticated and EOS replied
+     * {@code 401 "Missing or invalid Authorization header"}. Requesting the canonical path
+     * directly means there is no redirect to lose the token on.
+     */
     @Override
     public List<DepartmentResponse> getAllDepartments() {
         DepartmentResponse[] departments = employeeOnboardingRestClient.get()
-                .uri("/ems/masters/departments")
+                .uri("/ems/masters/departments/")
                 .retrieve()
                 .body(DepartmentResponse[].class);
         return departments == null ? List.of() : List.of(departments);

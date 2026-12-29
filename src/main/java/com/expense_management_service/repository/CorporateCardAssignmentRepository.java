@@ -35,4 +35,8 @@ public interface CorporateCardAssignmentRepository extends JpaRepository<Corpora
     /** Every card given for any of these cash advances' trips (one query for a whole list of advances). */
     @EntityGraph(attributePaths = {"card", "card.currency"})
     List<CorporateCardAssignment> findByTripCashAdvanceIdIn(Collection<UUID> tripCashAdvanceIds);
+
+    List<CorporateCardAssignment> findByCardRequestIdOrderByAssignedFromDescAssignedAtDesc(UUID cardRequestId);
+
+    List<CorporateCardAssignment> findByCardRequestIdIn(Collection<UUID> cardRequestIds);
 }

@@ -283,7 +283,7 @@ public class CashAdvanceCarryForwardService {
      * balance only through a Cash Advance + Outstanding rollover, so the cash an employee asked for is never cut silently.
      */
     public void applyReadyForDestination(CashAdvance destination) {
-        if (!enabled || destination.getEmployeeId() == null
+        if (!enabled || destination.getEmployeeId() == null || CorporateCardServiceImpl.isCardAdvance(destination)
                 || !"SET_OFF".equalsIgnoreCase(destination.getRecommendedTreatment())) {
             return;
         }
@@ -294,6 +294,7 @@ public class CashAdvanceCarryForwardService {
         for (CashAdvance source : cashAdvanceRepository
                 .findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(destination.getEmployeeId())) {
             if (source.getAdvanceId().equals(destination.getAdvanceId()) || !currency.equals(currencyCode(source))
+                    || CorporateCardServiceImpl.isCardAdvance(source)
                     || (namedSource != null && !namedSource.equalsIgnoreCase(source.getAdvanceId().toString()))) {
                 continue;
             }
@@ -343,6 +344,8 @@ public class CashAdvanceCarryForwardService {
             return already;
         }
         CashAdvance source = lockAdvance(UUID.fromString(destination.getRecommendedSourceAdvanceId()));
+        assertNotCardAdvance(source);
+        assertNotCardAdvance(destination);
         if (!source.getEmployeeId().equals(destination.getEmployeeId()) || !currencyCode(source).equals(currencyCode(destination))) {
             throw new BusinessRuleViolationException("The set-off source must be the same employee's advance in the same currency.");
         }
@@ -448,6 +451,7 @@ public class CashAdvanceCarryForwardService {
     @Transactional
     public BigDecimal applyHeldCarryForward(CashAdvance destination, String approver, BigDecimal limit) {
         requireEnabled();
+        assertNotCardAdvance(destination);
         if (destination.getDisbursedAt() != null) {
             throw new BusinessRuleViolationException("The request has already been disbursed, so it cannot take a carry-forward.");
         }
@@ -460,7 +464,8 @@ public class CashAdvanceCarryForwardService {
         List<CashAdvance> sources = new java.util.ArrayList<>();
         for (CashAdvance source : cashAdvanceRepository
                 .findByEmployeeIdAndCarryForwardReadyAmountIsNotNullOrderByCreatedAtAsc(destination.getEmployeeId())) {
-            if (!source.getAdvanceId().equals(destination.getAdvanceId()) && currency.equals(currencyCode(source))) {
+            if (!source.getAdvanceId().equals(destination.getAdvanceId()) && currency.equals(currencyCode(source))
+                    && !CorporateCardServiceImpl.isCardAdvance(source)) {
                 sources.add(source);
             }
         }
@@ -516,6 +521,8 @@ public class CashAdvanceCarryForwardService {
      */
     private void takeHeld(CashAdvance source, CashAdvance destination, BigDecimal amount, String actor, String reason,
                           String idempotencyKey) {
+        assertNotCardAdvance(source);
+        assertNotCardAdvance(destination);
         if (CashAdvanceBalanceRules.carriedIn(destination).add(amount).compareTo(destination.getAmount()) > 0) {
             throw new BusinessRuleViolationException("Carried-in balance would exceed the receiving advance's amount of "
                     + destination.getAmount() + ".");
@@ -778,6 +785,7 @@ public class CashAdvanceCarryForwardService {
     public BigDecimal applyRollover(CashAdvance destination, BigDecimal rolloverAmount, BigDecimal cashAmount,
                                     OverdueException overdue, String approver, String reason, boolean financeExecutive) {
         requireEnabled();
+        assertNotCardAdvance(destination);
         if (approver == null || approver.isBlank()) {
             throw new BusinessRuleViolationException("A Finance approver is required to authorise a rollover.");
         }
@@ -818,7 +826,8 @@ public class CashAdvanceCarryForwardService {
         }
         List<CashAdvance> candidates = new java.util.ArrayList<>();
         for (CashAdvance advance : byId.values()) {
-            if (advance.getAdvanceId().equals(destination.getAdvanceId()) || !currency.equals(currencyCode(advance))) {
+            if (advance.getAdvanceId().equals(destination.getAdvanceId()) || !currency.equals(currencyCode(advance))
+                    || CorporateCardServiceImpl.isCardAdvance(advance)) {
                 continue;
             }
             if (held(advance).signum() > 0 || balanceMayRoll(advance, overdue)) {
@@ -1105,7 +1114,18 @@ public class CashAdvanceCarryForwardService {
         }
     }
 
+    static final String CARD_NOT_CARRYABLE = "A company card request is settled in Corporate Cards, so it can never give or "
+            + "receive a carried-forward cash advance balance.";
+
+    /** Card money never moves through a cash advance carry-forward (legacy card requests stored as advances included). */
+    private static void assertNotCardAdvance(CashAdvance advance) {
+        if (CorporateCardServiceImpl.isCardAdvance(advance)) {
+            throw new BusinessRuleViolationException(CARD_NOT_CARRYABLE);
+        }
+    }
+
     private void assertSourceCanGiveBalance(CashAdvance source) {
+        assertNotCardAdvance(source);
         String status = source.getStatus() == null ? "" : source.getStatus().toUpperCase(Locale.ROOT);
         if ("OVERDUE".equals(status)) {
             throw new BusinessRuleViolationException("An overdue advance cannot be carried forward. Resolve the overdue status first.");
@@ -1120,6 +1140,7 @@ public class CashAdvanceCarryForwardService {
 
     /** Approved and not yet disbursed. Settled, closed and disbursed advances are refused. */
     private void assertDestinationEligible(CashAdvance destination) {
+        assertNotCardAdvance(destination);
         String status = destination.getStatus() == null ? "" : destination.getStatus().toUpperCase(Locale.ROOT);
         if (destination.getDisbursedAt() != null || !"APPROVED".equals(status)) {
             throw new BusinessRuleViolationException("The destination advance must be approved and not yet disbursed. Current status: "

@@ -88,6 +88,7 @@ public class CashAdvanceUtilizationCalculator {
         BigDecimal pending = BigDecimal.ZERO;
         BigDecimal reimbursementOwed = BigDecimal.ZERO;
         BigDecimal inApproval = BigDecimal.ZERO;
+        boolean cardRequest = CorporateCardServiceImpl.isCardAdvance(advance);
 
         for (ExpenseReport report : reports) {
             UUID reportId = report.getReportId();
@@ -98,6 +99,11 @@ public class CashAdvanceUtilizationCalculator {
             BigDecimal reportClaimed = BigDecimal.ZERO;
 
             for (ExpenseLineItem line : lines) {
+                // On a cash advance, company-card lines were paid by the company (corporate card flow): they are never
+                // spent from the advance, so they neither use it nor hold its balance while in approval.
+                if (!cardRequest && line.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD) {
+                    continue;
+                }
                 BigDecimal amount = lineAmount(line);
                 List<Receipt> receipts = receiptsByLine.getOrDefault(line.getLineItemId(), List.of());
                 String verification = verificationStatus(reviewsByLine.getOrDefault(line.getLineItemId(), List.of()));
@@ -139,7 +145,7 @@ public class CashAdvanceUtilizationCalculator {
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
 
         BigDecimal advanceAmount = nz(advance.getAmount());
-        boolean isCard = CorporateCardServiceImpl.isCardAdvance(advance);
+        boolean isCard = cardRequest;
         CardAdvanceSpend.Figures cardFigures = isCard && cardSpend != null ? cardSpend.figures(advance) : CardAdvanceSpend.Figures.NONE;
         // The outstanding figure comes from the records. The stored balance is only compared with it. A card request owes
         // only its spend above the accepted limit (see CardAdvanceSpend), never the unused limit.

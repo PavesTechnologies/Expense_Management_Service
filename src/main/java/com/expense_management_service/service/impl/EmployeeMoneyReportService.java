@@ -107,9 +107,9 @@ public class EmployeeMoneyReportService {
         // [claimed, tax, recoverable tax] per submit day, for the timeline.
         Map<LocalDate, BigDecimal[]> claimedOn = new HashMap<>();
         for (ExpenseReport r : reports) {
-            BigDecimal[] t = lines.getOrDefault(r.getReportId(), new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO});
-            acc(byEmployee, r.getEmployeeId()).addReport(r, t[0], t[1], t[2], t[3]);
-            costCenterAcc(byCostCenter, costCenters, r.getCostCenter()).addReport(r, t[0], t[1], t[2], t[3]);
+            BigDecimal[] t = lines.getOrDefault(r.getReportId(), new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO});
+            acc(byEmployee, r.getEmployeeId()).addReport(r, t[0], t[1], t[2], t[3], t[4]);
+            costCenterAcc(byCostCenter, costCenters, r.getCostCenter()).addReport(r, t[0], t[1], t[2], t[3], t[4]);
             if (r.getReportStatus() != ReportStatus.CANCELLED) {
                 LocalDateTime at = r.getSubmittedAt() != null ? r.getSubmittedAt() : r.getCreatedAt();
                 if (at != null) claimedOn.merge(at.toLocalDate(), new BigDecimal[]{t[0], t[1], t[2]}, EmployeeMoneyReportService::addAll);
@@ -311,12 +311,14 @@ public class EmployeeMoneyReportService {
         for (Object[] row : em.createQuery("""
                         select l.report.reportId, sum(l.baseAmount), sum(coalesce(l.baseTaxAmount, 0)),
                                sum(coalesce(l.baseRecoverableTaxAmount, 0)),
-                               sum(case when l.taxValidationStatus in :verified then coalesce(l.baseRecoverableTaxAmount, 0) else 0 end)
+                               sum(case when l.taxValidationStatus in :verified then coalesce(l.baseRecoverableTaxAmount, 0) else 0 end),
+                               sum(case when l.employeePaymentMethod = :card then coalesce(l.baseAmount, 0) else 0 end)
                         from ExpenseLineItem l where l.report.reportId in :ids group by l.report.reportId
                         """, Object[].class).setParameter("ids", Set.copyOf(reportIds))
                 .setParameter("verified", EnumSet.of(TaxValidationStatus.FINANCE_VERIFIED, TaxValidationStatus.FINANCE_ADJUSTED))
+                .setParameter("card", com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
                 .getResultList()) {
-            out.put((UUID) row[0], new BigDecimal[]{nz(row[1]), nz(row[2]), nz(row[3]), nz(row[4])});
+            out.put((UUID) row[0], new BigDecimal[]{nz(row[1]), nz(row[2]), nz(row[3]), nz(row[4]), nz(row[5])});
         }
         return out;
     }
@@ -364,7 +366,7 @@ public class EmployeeMoneyReportService {
                 used = BigDecimal.ZERO, salary = BigDecimal.ZERO, refunded = BigDecimal.ZERO,
                 carriedOut = BigDecimal.ZERO, outstanding = BigDecimal.ZERO;
         BigDecimal claimed = BigDecimal.ZERO, inApproval = BigDecimal.ZERO, sentBack = BigDecimal.ZERO,
-                rejected = BigDecimal.ZERO, approvedClaims = BigDecimal.ZERO, covered = BigDecimal.ZERO,
+                rejected = BigDecimal.ZERO, approvedClaims = BigDecimal.ZERO, covered = BigDecimal.ZERO, companyCard = BigDecimal.ZERO,
                 noPayment = BigDecimal.ZERO, paid = BigDecimal.ZERO, due = BigDecimal.ZERO;
         BigDecimal tax = BigDecimal.ZERO, recoverable = BigDecimal.ZERO, verifiedRecoverable = BigDecimal.ZERO;
 
@@ -377,6 +379,15 @@ public class EmployeeMoneyReportService {
         }
 
         void addReport(ExpenseReport r, BigDecimal gross, BigDecimal lineTax, BigDecimal lineRecoverable, BigDecimal lineVerifiedRecoverable) {
+            addReport(r, gross, lineTax, lineRecoverable, lineVerifiedRecoverable, BigDecimal.ZERO);
+        }
+
+        /**
+         * {@code cardAmount}: the report's company-card lines. They were paid by the company (corporate card flow), so
+         * they are reported as {@code companyCard}, never as covered by advance, no payment due, paid or due.
+         */
+        void addReport(ExpenseReport r, BigDecimal gross, BigDecimal lineTax, BigDecimal lineRecoverable, BigDecimal lineVerifiedRecoverable,
+                       BigDecimal cardAmount) {
             ReportStatus s = r.getReportStatus();
             if (s == ReportStatus.CANCELLED) return;
             reportCount++;
@@ -389,9 +400,12 @@ public class EmployeeMoneyReportService {
                 case REJECTED -> rejected = rejected.add(gross);
                 case APPROVED, REIMBURSED, CLOSED -> {
                     approvedClaims = approvedClaims.add(gross);
-                    BigDecimal owed = r.getReimbursableAmount() == null ? gross
-                            : r.getReimbursableAmount().min(gross).max(BigDecimal.ZERO);
-                    BigDecimal notPayable = gross.subtract(owed);
+                    BigDecimal card = (cardAmount == null ? BigDecimal.ZERO : cardAmount).min(gross).max(BigDecimal.ZERO);
+                    companyCard = companyCard.add(card);
+                    BigDecimal employeePaid = gross.subtract(card);
+                    BigDecimal owed = r.getReimbursableAmount() == null ? employeePaid
+                            : r.getReimbursableAmount().min(employeePaid).max(BigDecimal.ZERO);
+                    BigDecimal notPayable = employeePaid.subtract(owed);
                     if (CorporateCardServiceImpl.hasCashAdvance(r)) covered = covered.add(notPayable); else noPayment = noPayment.add(notPayable);
                     boolean completed = s == ReportStatus.REIMBURSED || r.getPaymentRoutingStatus() == PaymentRoutingStatus.PAYMENT_COMPLETED;
                     BigDecimal paidPart = completed ? owed
@@ -474,7 +488,7 @@ public class EmployeeMoneyReportService {
             outstanding = outstanding.add(o.outstanding);
             claimed = claimed.add(o.claimed); inApproval = inApproval.add(o.inApproval); sentBack = sentBack.add(o.sentBack);
             rejected = rejected.add(o.rejected); approvedClaims = approvedClaims.add(o.approvedClaims);
-            covered = covered.add(o.covered); noPayment = noPayment.add(o.noPayment); paid = paid.add(o.paid); due = due.add(o.due);
+            covered = covered.add(o.covered); companyCard = companyCard.add(o.companyCard); noPayment = noPayment.add(o.noPayment); paid = paid.add(o.paid); due = due.add(o.due);
             tax = tax.add(o.tax); recoverable = recoverable.add(o.recoverable); verifiedRecoverable = verifiedRecoverable.add(o.verifiedRecoverable);
         }
 
@@ -482,7 +496,8 @@ public class EmployeeMoneyReportService {
             return new Group(key, departmentKey, name, employeeCount,
                     new Advances(advanceCount, requested, pendingApproval, approved, approvedNotPaid, paidOut, carriedIn,
                             used, salary, refunded, carriedOut, outstanding),
-                    new Expenses(reportCount, claimed, inApproval, sentBack, rejected, approvedClaims, covered, noPayment, paid, due),
+                    new Expenses(reportCount, claimed, inApproval, sentBack, rejected, approvedClaims, covered, noPayment, paid, due,
+                            companyCard),
                     new Tax(tax, recoverable, tax.subtract(recoverable).max(BigDecimal.ZERO), verifiedRecoverable),
                     budget);
         }

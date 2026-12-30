@@ -32,6 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -121,6 +122,19 @@ class TaxCalculationServiceImplTest {
         assertThat(r.taxAmount()).isEqualByComparingTo("15.26");
         assertThat(r.taxableAmount()).isEqualByComparingTo("84.74");
         assertThat(r.taxableAmount().add(r.taxAmount())).isEqualByComparingTo("100.00");
+    }
+
+    @Test
+    void zeroTax_withNoCodeChosen_isNoTax_categoryDefaultNotApplied() {
+        Result r = service.calculate(new Input(new BigDecimal("1250.00"), 2, date, categoryId, null,
+                BigDecimal.ZERO, TaxTreatment.INCLUSIVE));
+
+        assertThat(r.taxCode()).isNull();
+        assertThat(r.taxAmount()).isEqualByComparingTo("0.00");
+        assertThat(r.taxableAmount()).isEqualByComparingTo("1250.00");
+        assertThat(r.source()).isEqualTo(TaxSource.NONE);
+        assertThat(r.status()).isEqualTo(TaxValidationStatus.NOT_APPLICABLE);
+        verifyNoInteractions(mappingService);
     }
 
     @Test

@@ -107,6 +107,13 @@ public class CorporateCardMapper {
     public CorporateCardAssignmentResponse toAssignmentResponse(CorporateCardAssignment a, String employeeName,
                                                                 CorporateCardTripResponse trip, LocalDate today,
                                                                 List<CorporateCardUsageResponse> usage) {
+        return toAssignmentResponse(a, employeeName, trip, today, usage, null);
+    }
+
+    public CorporateCardAssignmentResponse toAssignmentResponse(CorporateCardAssignment a, String employeeName,
+                                                                CorporateCardTripResponse trip, LocalDate today,
+                                                                List<CorporateCardUsageResponse> usage,
+                                                                com.expense_management_service.dto.response.CorporateCardRecoveryResponse recovery) {
         return new CorporateCardAssignmentResponse(
                 a.getAssignmentId(),
                 a.getCard().getCardId(),
@@ -129,7 +136,8 @@ public class CorporateCardMapper {
                 a.getSpendLimit(),
                 usage == null ? null : usage.stream()
                         .map(u -> u.amount() == null ? java.math.BigDecimal.ZERO : u.amount())
-                        .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add));
+                        .reduce(java.math.BigDecimal.ZERO, java.math.BigDecimal::add),
+                recovery);
     }
 
     public EmployeeCorporateCardResponse toEmployeeResponse(CorporateCardAssignment a, boolean selectable) {

@@ -97,7 +97,8 @@ public class ExpenseReportMapper {
                 toPaymentConfirmation(entity),
                 entity.getProjectId(),
                 entity.getClientId(),
-                entity.getLateSubmissionReason()
+                entity.getLateSubmissionReason(),
+                entity.getCashAdvance() != null ? entity.getCashAdvance().getRequestType() : null
         );
     }
 

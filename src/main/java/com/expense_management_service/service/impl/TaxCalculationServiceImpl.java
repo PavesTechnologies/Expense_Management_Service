@@ -49,7 +49,10 @@ public class TaxCalculationServiceImpl implements TaxCalculationService {
         if (entered != null && entered.signum() < 0) {
             throw new IllegalArgumentException("Tax cannot be negative");
         }
-        TaxCode code = resolveTaxCode(input.categoryId(), input.taxCodeId(), input.expenseDate()).orElse(null);
+        // Zero tax with no code chosen means the bill has no tax: the category's default code does not apply.
+        boolean noTaxOnBill = entered != null && entered.signum() == 0 && input.taxCodeId() == null;
+        TaxCode code = noTaxOnBill ? null
+                : resolveTaxCode(input.categoryId(), input.taxCodeId(), input.expenseDate()).orElse(null);
 
         if (code == null) {
             BigDecimal tax = entered == null ? BigDecimal.ZERO.setScale(scale) : entered;

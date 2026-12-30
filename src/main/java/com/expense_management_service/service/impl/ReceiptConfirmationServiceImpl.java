@@ -287,9 +287,10 @@ public class ReceiptConfirmationServiceImpl implements ReceiptConfirmationServic
             }
         }
         receipt.setLineItem(lineItem);
-        // Keep the line's side in step too: the policy re-check reads lineItem.getReceipts(). (Only add here -
-        // removing from that collection would delete the receipt row, as it has orphanRemoval.)
-        if (!lineItem.getReceipts().contains(receipt)) {
+        // Keep the line's in-memory receipts in step, so the policy re-check the caller runs next sees this receipt.
+        // Only add: the collection has orphanRemoval, so removing an entry would delete that receipt.
+        if (lineItem.getReceipts() != null && lineItem.getReceipts().stream()
+                .noneMatch(r -> r.getReceiptId() != null && r.getReceiptId().equals(receipt.getReceiptId()))) {
             lineItem.getReceipts().add(receipt);
         }
     }

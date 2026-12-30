@@ -65,6 +65,21 @@ class CashAdvanceSettlementReadinessTest {
     }
 
     @Test
+    void aCardTripWithApprovedCardSpend_countsAsLinked() {
+        // INR 2,500 spent on a INR 2,000 card, report approved: no cash adjustment exists, but the card spend is linked.
+        var card = new CashAdvanceUtilizationResponse.CardSettlement(new BigDecimal("2000"), new BigDecimal("2500"),
+                new BigDecimal("500"), BigDecimal.ZERO, BigDecimal.ZERO, true, true, List.of());
+        var u = new CashAdvanceUtilizationResponse(UUID.randomUUID(), "INR", new BigDecimal("2000"),
+                new BigDecimal("2500"), new BigDecimal("2500"), BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
+                BigDecimal.ZERO, BigDecimal.ZERO, 0, new BigDecimal("500"), true, "IN_PROGRESS",
+                "REPAYMENT_DUE", false, BigDecimal.ZERO,
+                List.of(new LinkedReport(UUID.randomUUID(), "EXP-1", "APPROVED", new BigDecimal("2500"), BigDecimal.ZERO)),
+                List.of(), BigDecimal.ZERO, new BigDecimal("500"), card);
+
+        assertThatCode(() -> readiness.assertHasLinkedExpense(u, "settling it")).doesNotThrowAnyException();
+    }
+
+    @Test
     void noExpenseAtAll_isRefused() {
         assertThatThrownBy(() -> readiness.assertHasLinkedExpense(utilization("0", "0", "4000"), "settling it"))
                 .hasMessageContaining("Link at least one expense to this advance before settling it");

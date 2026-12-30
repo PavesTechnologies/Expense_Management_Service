@@ -36,6 +36,8 @@ public record CorporateCardAssignmentResponse(
         java.math.BigDecimal spendLimit,
         /** Charged on the card during this period (base currency); null when not computed. */
         java.math.BigDecimal spent,
+        /** Spend above the limit and how it was recovered (salary deduction, waiver); null when not linked to a card request. */
+        CorporateCardRecoveryResponse recovery,
         /** Set only on the assign response: how the new limit sits against the cost center's card budget (warn only). */
         String budgetWarning
 ) {
@@ -46,16 +48,17 @@ public record CorporateCardAssignmentResponse(
                                            String unassignedBy, LocalDateTime unassignedAt, String unassignReason,
                                            CorporateCardTripResponse trip, LocalDate expectedReturnDate,
                                            boolean overdue, List<CorporateCardUsageResponse> usage,
-                                           java.math.BigDecimal spendLimit, java.math.BigDecimal spent) {
+                                           java.math.BigDecimal spendLimit, java.math.BigDecimal spent,
+                                           CorporateCardRecoveryResponse recovery) {
         this(assignmentId, cardId, cardLabel, employeeId, employeeName, assignedFrom, assignedTo, current, assignedBy,
                 assignedAt, notes, unassignedBy, unassignedAt, unassignReason, trip, expectedReturnDate, overdue,
-                usage, spendLimit, spent, null);
+                usage, spendLimit, spent, recovery, null);
     }
 
     public CorporateCardAssignmentResponse withBudgetWarning(String warning) {
         return new CorporateCardAssignmentResponse(assignmentId, cardId, cardLabel, employeeId, employeeName, assignedFrom,
                 assignedTo, current, assignedBy, assignedAt, notes, unassignedBy, unassignedAt, unassignReason, trip,
-                expectedReturnDate, overdue, usage, spendLimit, spent, warning);
+                expectedReturnDate, overdue, usage, spendLimit, spent, recovery, warning);
     }
 
     /** The form without spend figures. */
@@ -67,6 +70,6 @@ public record CorporateCardAssignmentResponse(
                                            boolean overdue, List<CorporateCardUsageResponse> usage) {
         this(assignmentId, cardId, cardLabel, employeeId, employeeName, assignedFrom, assignedTo, current, assignedBy,
                 assignedAt, notes, unassignedBy, unassignedAt, unassignReason, trip, expectedReturnDate, overdue,
-                usage, null, null, null);
+                usage, null, null, null, null);
     }
 }

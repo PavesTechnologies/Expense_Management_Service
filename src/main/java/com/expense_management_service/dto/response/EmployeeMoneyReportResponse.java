@@ -43,7 +43,12 @@ public record EmployeeMoneyReportResponse(
      * WEEK (Monday to Sunday) or MONTH, chosen from the length of the range so the chart has a readable number of points.
      */
     public record Point(String period, String label, String granularity, BigDecimal advancesPaidOut, BigDecimal expensesClaimed,
-                        BigDecimal tax, BigDecimal recoverableTax) {
+                        BigDecimal tax, BigDecimal recoverableTax, BigDecimal supplementaryClaimed, BigDecimal cardSpent) {
+
+        public Point(String period, String label, String granularity, BigDecimal advancesPaidOut, BigDecimal expensesClaimed,
+                     BigDecimal tax, BigDecimal recoverableTax) {
+            this(period, label, granularity, advancesPaidOut, expensesClaimed, tax, recoverableTax, BigDecimal.ZERO, BigDecimal.ZERO);
+        }
     }
 
     /**
@@ -56,7 +61,36 @@ public record EmployeeMoneyReportResponse(
      * @param budget        departments and total only; null for employees and when no budget is set
      */
     public record Group(String key, String departmentKey, String name, long employeeCount,
-                        Advances advances, Expenses expenses, Tax tax, Budget budget) {
+                        Advances advances, Expenses expenses, Tax tax, Budget budget,
+                        Supplementary supplementary, Cards cards) {
+
+        public Group(String key, String departmentKey, String name, long employeeCount,
+                     Advances advances, Expenses expenses, Tax tax, Budget budget) {
+            this(key, departmentKey, name, employeeCount, advances, expenses, tax, budget, null, null);
+        }
+    }
+
+    /**
+     * Supplementary claims (late extra expenses on an earlier report), apart from the reports' own lines: each claim counts
+     * once, here, never in {@link Expenses}. claimed = inApproval + rejected + approved; approved = setOffAgainstAdvance + paid + due.
+     */
+    public record Supplementary(long count, BigDecimal claimed, BigDecimal inApproval, BigDecimal rejected, BigDecimal approved,
+                                BigDecimal setOffAgainstAdvance, BigDecimal paid, BigDecimal due) {
+    }
+
+    /**
+     * Corporate cards: an entirely separate flow on its own card budget, never in {@link Expenses} or the cost center budget.
+     *
+     * @param requests      card requests raised in the range (not withdrawn)
+     * @param requested     amount asked for on them
+     * @param approvedLimit limits Finance approved on them
+     * @param spent         lines paid with a company card on submitted reports in the range
+     * @param overspend     spent above the approved limit, on the requests
+     * @param recovered     of that, recovered (salary, repayment or approved by Finance)
+     * @param overspendOpen overspend still to recover
+     */
+    public record Cards(long requests, BigDecimal requested, BigDecimal approvedLimit, BigDecimal spent, BigDecimal overspend,
+                        BigDecimal recovered, BigDecimal overspendOpen) {
     }
 
     /**
@@ -79,8 +113,8 @@ public record EmployeeMoneyReportResponse(
     }
 
     /**
-     * Expense claims (submitted reports, line-item totals). claimed = inApproval + sentBack + rejected + approved;
-     * approved = coveredByAdvance + noPaymentDue + paid + due.
+     * Expense claims paid by the employee (submitted reports, line-item totals without the company-card lines).
+     * claimed = inApproval + sentBack + rejected + approved; approved = coveredByAdvance + noPaymentDue + paid + due.
      *
      * @param inApproval       with a manager or Finance
      * @param sentBack         returned to the employee to correct
@@ -88,10 +122,13 @@ public record EmployeeMoneyReportResponse(
      * @param noPaymentDue     approved with nothing reimbursable and no advance involved
      * @param paid             paid to the employee
      * @param due              approved, still owed to the employee
+     * @param companyCard      for reference only, not part of claimed or approved: approved lines paid with a company card.
+     *                         They belong to the corporate card flow ({@link Cards#spent()}), are never reimbursed and never
+     *                         set against a cash advance
      */
     public record Expenses(long reportCount, BigDecimal claimed, BigDecimal inApproval, BigDecimal sentBack,
                            BigDecimal rejected, BigDecimal approved, BigDecimal coveredByAdvance, BigDecimal noPaymentDue,
-                           BigDecimal paid, BigDecimal due) {
+                           BigDecimal paid, BigDecimal due, BigDecimal companyCard) {
     }
 
     /**

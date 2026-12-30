@@ -1,9 +1,12 @@
 package com.expense_management_service.service.impl;
 
 import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.Group;
+import com.expense_management_service.entity.CardRequest;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CashAdvanceRepayment;
 import com.expense_management_service.entity.ExpenseReport;
+import com.expense_management_service.entity.SupplementaryExpenseClaim;
+import com.expense_management_service.enums.CardRequestStatus;
 import com.expense_management_service.enums.PaymentRoutingStatus;
 import com.expense_management_service.enums.ReportStatus;
 import org.junit.jupiter.api.Test;
@@ -107,6 +110,48 @@ class EmployeeMoneyReportServiceTest {
         dept.merge(a);
         dept.merge(b);
         eq("929", dept.toGroup("dept", null, null, 2, null).expenses().paid());
+    }
+
+    @Test
+    void everyRupeeInOneFlow_cardLinesOutOfClaims_supplementaryAndCardsOnTheirOwn() {
+        var acc = new EmployeeMoneyReportService.Acc("INR");
+        // A report of 8,566 with 4,700 paid on the company card: 3,866 is the employee's claim, 4,700 is card spend.
+        acc.addReport(report(ReportStatus.APPROVED, PaymentRoutingStatus.PAYMENT_COMPLETED, "3866", "3866", false),
+                bd("8566"), bd("0"), bd("0"), bd("0"), bd("4700"));
+        acc.addSupplementary(SupplementaryExpenseClaim.builder().claimId(UUID.randomUUID()).status("SETTLED")
+                .totalAmount(bd("1101")).advanceOffsetAmount(bd("294")).build(), bd("807"));
+        acc.addSupplementary(SupplementaryExpenseClaim.builder().claimId(UUID.randomUUID()).status("PENDING_FINANCE")
+                .totalAmount(bd("200")).build(), null);
+        acc.addSupplementary(SupplementaryExpenseClaim.builder().claimId(UUID.randomUUID()).status("CANCELLED")
+                .totalAmount(bd("999")).build(), null);
+        acc.addCardRequest(CardRequest.builder().status(CardRequestStatus.CLOSED).amountRequested(bd("5000"))
+                .approvedLimit(bd("4000")).overspendAmount(bd("700")).recoveredAmount(bd("500")).build());
+        acc.addCardRequest(CardRequest.builder().status(CardRequestStatus.CANCELLED).amountRequested(bd("9000")).build());
+
+        Group g = acc.toGroup("5100014", "dept", "Sindhu", 1, null);
+        eq("3866", g.expenses().claimed());
+        eq("3866", g.expenses().approved());
+        eq("3866", g.expenses().paid());
+        eq("4700", g.expenses().companyCard()); // reference only
+        eq("4700", g.cards().spent());
+        assertEquals(1, g.cards().requests());
+        eq("5000", g.cards().requested());
+        eq("4000", g.cards().approvedLimit());
+        eq("200", g.cards().overspendOpen());
+        assertEquals(2, g.supplementary().count());
+        eq("1301", g.supplementary().claimed());
+        eq("200", g.supplementary().inApproval());
+        eq("1101", g.supplementary().approved());
+        eq("294", g.supplementary().setOffAgainstAdvance());
+        eq("807", g.supplementary().paid());
+        eq("0", g.supplementary().due());
+
+        var dept = new EmployeeMoneyReportService.Acc("INR");
+        dept.merge(acc);
+        dept.merge(acc);
+        Group d = dept.toGroup("dept", null, null, 2, null);
+        eq("9400", d.cards().spent());
+        eq("2602", d.supplementary().claimed());
     }
 
     @Test

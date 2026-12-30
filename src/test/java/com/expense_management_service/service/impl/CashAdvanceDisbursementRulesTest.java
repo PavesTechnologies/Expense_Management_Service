@@ -105,4 +105,13 @@ class CashAdvanceDisbursementRulesTest {
     void mode_isCaseInsensitive() {
         assertEquals("CASH", CashAdvanceDisbursementRules.normalizedMode(" cash "));
     }
+
+    /** Company cards are issued through Corporate Cards: a new cash advance payout (or repayment) by card is refused. */
+    @Test
+    void companyCard_isRefusedForNewPayments_butStillRecognisedForOldRows() {
+        CashAdvanceDisbursement card = new CashAdvanceDisbursement("COMPANY_CARD", null, null, "TXN-1", TODAY,
+                "Corporate Visa 4242", null, null, null, null);
+        assertEquals(CashAdvanceDisbursementRules.COMPANY_CARD_NOT_ALLOWED, message(card));
+        assertEquals("COMPANY_CARD", CashAdvanceDisbursementRules.normalizedMode("company_card"));
+    }
 }

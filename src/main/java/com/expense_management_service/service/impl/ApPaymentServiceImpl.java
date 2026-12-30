@@ -105,7 +105,7 @@ public class ApPaymentServiceImpl implements ApPaymentService {
     private ApPaymentQueueItemResponse toQueueItem(ExpenseReport report) {
         BigDecimal owed = amountOwed(report);
         ReimbursementCalculator.PaymentBreakdown why = ReimbursementCalculator.breakdown(report.getTotalAmount(),
-                report.getExpenseLineItems(), report.getCashAdvanceAdjustments(), owed, CorporateCardServiceImpl.hasCashAdvance(report));
+                report.getExpenseLineItems(), report.getCashAdvanceAdjustments(), owed);
         return new ApPaymentQueueItemResponse(
                 report.getReportId(), report.getReportNumber(), report.getEmployeeId(), report.getTitle(),
                 report.getTotalAmount(), baseCurrencyCode,
@@ -467,7 +467,8 @@ public class ApPaymentServiceImpl implements ApPaymentService {
         int cycle = approvalWorkflowService.getCurrentSubmissionCycle(report.getReportId());
         boolean consumedViaEncumbrances = budgetEncumbranceService.consumeActiveForReport(report.getReportId(), cycle);
         if (!consumedViaEncumbrances) {
-            consumeAcrossCostCenters(report, report.getTotalAmount());
+            // Company card lines are left out: they use the separate card budget, not the cost center budget.
+            consumeAcrossCostCenters(report, ReportCostCenterShares.costCenterBudgetTotal(report));
         }
     }
 

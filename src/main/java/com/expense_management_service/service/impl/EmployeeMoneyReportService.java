@@ -3,11 +3,14 @@ package com.expense_management_service.service.impl;
 import com.expense_management_service.dto.response.EmployeeMoneyReportResponse;
 import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.Advances;
 import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.Budget;
+import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.Cards;
+import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.Supplementary;
 import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.Expenses;
 import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.Group;
 import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.Point;
 import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.Tax;
 import com.expense_management_service.dto.response.EmployeeMoneyReportResponse.TaxReview;
+import com.expense_management_service.entity.CardRequest;
 import com.expense_management_service.entity.CashAdvance;
 import com.expense_management_service.entity.CashAdvanceAdjustment;
 import com.expense_management_service.entity.CashAdvanceRepayment;
@@ -15,6 +18,8 @@ import com.expense_management_service.entity.CostCenter;
 import com.expense_management_service.entity.CostCenterBudget;
 import com.expense_management_service.entity.EmployeeCache;
 import com.expense_management_service.entity.ExpenseReport;
+import com.expense_management_service.entity.SupplementaryExpenseClaim;
+import com.expense_management_service.enums.CardRequestStatus;
 import com.expense_management_service.enums.BudgetEncumbranceStatus;
 import com.expense_management_service.enums.PaymentRoutingStatus;
 import com.expense_management_service.enums.ReportStatus;
@@ -68,6 +73,8 @@ import java.util.stream.Stream;
 @RequiredArgsConstructor
 @Transactional(readOnly = true)
 public class EmployeeMoneyReportService {
+    // Each rupee is in exactly one flow: direct expenses (employee-paid report lines), supplementary claims, cash
+    // advances, or corporate cards (company-card lines and card requests).
 
     static final String UNASSIGNED = "unassigned";
     static final String TOTAL = "total";
@@ -76,6 +83,10 @@ public class EmployeeMoneyReportService {
             "PENDING_MANAGER_APPROVAL", "PENDING_COST_CENTER_APPROVAL", "PENDING_COST_CENTER", "PENDING_FINANCE_APPROVAL",
             "PENDING_FINANCE");
     private static final Set<String> NOT_LIVE_ADVANCE = Set.of("DRAFT", "REJECTED", "CANCELLED");
+    private static final Set<String> SUPP_IN_APPROVAL = Set.of(SupplementaryExpenseClaim.PENDING_MANAGER,
+            SupplementaryExpenseClaim.PENDING_FINANCE, SupplementaryExpenseClaim.CLARIFICATION_REQUIRED);
+    private static final Set<String> SUPP_REJECTED = Set.of(SupplementaryExpenseClaim.MANAGER_REJECTED,
+            SupplementaryExpenseClaim.FINANCE_REJECTED);
 
     @PersistenceContext
     private EntityManager em;
@@ -104,16 +115,47 @@ public class EmployeeMoneyReportService {
         Map<UUID, BigDecimal[]> lines = lineTotals(reports.stream().map(ExpenseReport::getReportId).toList());
         Map<String, Acc> byCostCenter = new LinkedHashMap<>();
         Map<String, CostCenter> costCenters = new HashMap<>();
-        // [claimed, tax, recoverable tax] per submit day, for the timeline.
+        // [claimed, tax, recoverable tax] per submit day, for the timeline; company-card spend on its own.
         Map<LocalDate, BigDecimal[]> claimedOn = new HashMap<>();
+        Map<LocalDate, BigDecimal> cardOn = new HashMap<>();
         for (ExpenseReport r : reports) {
-            BigDecimal[] t = lines.getOrDefault(r.getReportId(), new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO});
-            acc(byEmployee, r.getEmployeeId()).addReport(r, t[0], t[1], t[2], t[3]);
-            costCenterAcc(byCostCenter, costCenters, r.getCostCenter()).addReport(r, t[0], t[1], t[2], t[3]);
+            BigDecimal[] t = lines.getOrDefault(r.getReportId(), new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO});
+            acc(byEmployee, r.getEmployeeId()).addReport(r, t[0], t[1], t[2], t[3], t[4]);
+            costCenterAcc(byCostCenter, costCenters, r.getCostCenter()).addReport(r, t[0], t[1], t[2], t[3], t[4]);
             if (r.getReportStatus() != ReportStatus.CANCELLED) {
                 LocalDateTime at = r.getSubmittedAt() != null ? r.getSubmittedAt() : r.getCreatedAt();
-                if (at != null) claimedOn.merge(at.toLocalDate(), new BigDecimal[]{t[0], t[1], t[2]}, EmployeeMoneyReportService::addAll);
+                if (at != null) {
+                    BigDecimal card = t[4].min(t[0]).max(BigDecimal.ZERO);
+                    claimedOn.merge(at.toLocalDate(), new BigDecimal[]{t[0].subtract(card), t[1], t[2]}, EmployeeMoneyReportService::addAll);
+                    if (card.signum() > 0) cardOn.merge(at.toLocalDate(), card, BigDecimal::add);
+                }
             }
+        }
+
+        // ---- supplementary claims (submitted, not withdrawn), on the original report's cost center
+        Map<UUID, BigDecimal> suppPaid = new HashMap<>();
+        for (Object[] row : em.createQuery("select p.claim.claimId, p.amount from SupplementaryPayment p where p.status = 'PAID'",
+                Object[].class).getResultList()) {
+            suppPaid.merge((UUID) row[0], nz(row[1]), BigDecimal::add);
+        }
+        Map<LocalDate, BigDecimal> suppOn = new HashMap<>();
+        for (SupplementaryExpenseClaim c : em.createQuery(
+                        "select c from SupplementaryExpenseClaim c where c.status not in :skip", SupplementaryExpenseClaim.class)
+                .setParameter("skip", Set.of(SupplementaryExpenseClaim.DRAFT, SupplementaryExpenseClaim.CANCELLED)).getResultList()) {
+            LocalDateTime at = c.getSubmittedAt() != null ? c.getSubmittedAt() : c.getCreatedAt();
+            if (!inRange(at, start, end)) continue;
+            BigDecimal paidAmt = suppPaid.get(c.getClaimId());
+            acc(byEmployee, c.getEmployeeId()).addSupplementary(c, paidAmt);
+            costCenterAcc(byCostCenter, costCenters, c.getOriginal() == null ? null : c.getOriginal().getCostCenter()).addSupplementary(c, paidAmt);
+            if (at != null) suppOn.merge(at.toLocalDate(), nz(c.getTotalAmount()), BigDecimal::add);
+        }
+
+        // ---- corporate card requests (not withdrawn): their own flow and budget
+        for (CardRequest r : em.createQuery("select r from CardRequest r where r.status <> :cancelled", CardRequest.class)
+                .setParameter("cancelled", CardRequestStatus.CANCELLED).getResultList()) {
+            if (!inRange(r.getCreatedAt(), start, end)) continue;
+            acc(byEmployee, r.getEmployeeId()).addCardRequest(r);
+            costCenterAcc(byCostCenter, costCenters, r.getCostCenter()).addCardRequest(r);
         }
 
         // ---- cash advances (every live one), with their adjustments, repayments and balance
@@ -180,7 +222,8 @@ public class EmployeeMoneyReportService {
             BudgetAcc b = budgets.get(dept);
             departmentRows.add(a.toGroup(dept, null, null, employees, b == null ? null : b.toBudget()));
         }
-        Comparator<Group> bySpend = Comparator.comparing((Group g) -> g.expenses().claimed().add(g.advances().paidOut())).reversed();
+        Comparator<Group> bySpend = Comparator.comparing((Group g) -> g.expenses().claimed().add(g.advances().paidOut())
+                .add(g.supplementary().claimed()).add(g.cards().spent())).reversed();
         departmentRows.sort(bySpend);
         employeeRows.sort(bySpend);
 
@@ -200,7 +243,7 @@ public class EmployeeMoneyReportService {
                 (Group g) -> g.budget() == null ? BigDecimal.ZERO : g.budget().budget(), Comparator.reverseOrder()));
 
         LocalDate today = LocalDate.now();
-        List<Point> timeline = timeline(from, to == null || to.isAfter(today) ? today : to, paidOutOn, claimedOn);
+        List<Point> timeline = timeline(from, to == null || to.isAfter(today) ? today : to, paidOutOn, claimedOn, suppOn, cardOn);
 
         return new EmployeeMoneyReportResponse(baseCurrencyCode, fiscalYear, from, to,
                 total.toGroup(TOTAL, null, null, employeeRows.size(), totalBudget.count == 0 ? null : totalBudget.toBudget()),
@@ -231,8 +274,15 @@ public class EmployeeMoneyReportService {
      * present so the lines are continuous. Up to 31 days: per day; up to 120 days: per week (Monday start); else per month.
      */
     static List<Point> timeline(LocalDate from, LocalDate to, Map<LocalDate, BigDecimal> paidOut, Map<LocalDate, BigDecimal[]> claimed) {
+        return timeline(from, to, paidOut, claimed, Map.of(), Map.of());
+    }
+
+    /** As above, with supplementary claims (by submit day) and company-card spend (by report submit day) as their own series. */
+    static List<Point> timeline(LocalDate from, LocalDate to, Map<LocalDate, BigDecimal> paidOut, Map<LocalDate, BigDecimal[]> claimed,
+                                Map<LocalDate, BigDecimal> supplementary, Map<LocalDate, BigDecimal> card) {
         LocalDate first = from != null ? from
-                : Stream.concat(paidOut.keySet().stream(), claimed.keySet().stream()).min(Comparator.naturalOrder()).orElse(to);
+                : Stream.of(paidOut.keySet(), claimed.keySet(), supplementary.keySet(), card.keySet()).flatMap(Set::stream)
+                .min(Comparator.naturalOrder()).orElse(to);
         if (first.isAfter(to)) first = to;
         long days = ChronoUnit.DAYS.between(first, to) + 1;
         String granularity = days <= 31 ? "DAY" : days <= 120 ? "WEEK" : "MONTH";
@@ -241,7 +291,7 @@ public class EmployeeMoneyReportService {
 
         TreeMap<LocalDate, BigDecimal[]> buckets = new TreeMap<>();
         for (LocalDate d = bucketOf(first, granularity); !d.isAfter(to); d = next(d, granularity)) {
-            buckets.put(d, new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO});
+            buckets.put(d, new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO});
         }
         final LocalDate lo = first;
         paidOut.forEach((d, v) -> {
@@ -255,10 +305,16 @@ public class EmployeeMoneyReportService {
                 b[3] = b[3].add(v[2]);
             }
         });
+        supplementary.forEach((d, v) -> {
+            if (!d.isBefore(lo) && !d.isAfter(to)) { BigDecimal[] b = buckets.get(bucketOf(d, granularity)); b[4] = b[4].add(v); }
+        });
+        card.forEach((d, v) -> {
+            if (!d.isBefore(lo) && !d.isAfter(to)) { BigDecimal[] b = buckets.get(bucketOf(d, granularity)); b[5] = b[5].add(v); }
+        });
 
         List<Point> out = new ArrayList<>();
         buckets.forEach((d, v) -> out.add(new Point(d.toString(),
-                "MONTH".equals(granularity) ? d.format(monthFmt) : d.format(dayFmt), granularity, v[0], v[1], v[2], v[3])));
+                "MONTH".equals(granularity) ? d.format(monthFmt) : d.format(dayFmt), granularity, v[0], v[1], v[2], v[3], v[4], v[5])));
         return out;
     }
 
@@ -311,12 +367,14 @@ public class EmployeeMoneyReportService {
         for (Object[] row : em.createQuery("""
                         select l.report.reportId, sum(l.baseAmount), sum(coalesce(l.baseTaxAmount, 0)),
                                sum(coalesce(l.baseRecoverableTaxAmount, 0)),
-                               sum(case when l.taxValidationStatus in :verified then coalesce(l.baseRecoverableTaxAmount, 0) else 0 end)
+                               sum(case when l.taxValidationStatus in :verified then coalesce(l.baseRecoverableTaxAmount, 0) else 0 end),
+                               sum(case when l.employeePaymentMethod = :card or l.corporateCard is not null then coalesce(l.baseAmount, 0) else 0 end)
                         from ExpenseLineItem l where l.report.reportId in :ids group by l.report.reportId
                         """, Object[].class).setParameter("ids", Set.copyOf(reportIds))
                 .setParameter("verified", EnumSet.of(TaxValidationStatus.FINANCE_VERIFIED, TaxValidationStatus.FINANCE_ADJUSTED))
+                .setParameter("card", com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
                 .getResultList()) {
-            out.put((UUID) row[0], new BigDecimal[]{nz(row[1]), nz(row[2]), nz(row[3]), nz(row[4])});
+            out.put((UUID) row[0], new BigDecimal[]{nz(row[1]), nz(row[2]), nz(row[3]), nz(row[4]), nz(row[5])});
         }
         return out;
     }
@@ -364,9 +422,14 @@ public class EmployeeMoneyReportService {
                 used = BigDecimal.ZERO, salary = BigDecimal.ZERO, refunded = BigDecimal.ZERO,
                 carriedOut = BigDecimal.ZERO, outstanding = BigDecimal.ZERO;
         BigDecimal claimed = BigDecimal.ZERO, inApproval = BigDecimal.ZERO, sentBack = BigDecimal.ZERO,
-                rejected = BigDecimal.ZERO, approvedClaims = BigDecimal.ZERO, covered = BigDecimal.ZERO,
+                rejected = BigDecimal.ZERO, approvedClaims = BigDecimal.ZERO, covered = BigDecimal.ZERO, companyCard = BigDecimal.ZERO,
                 noPayment = BigDecimal.ZERO, paid = BigDecimal.ZERO, due = BigDecimal.ZERO;
         BigDecimal tax = BigDecimal.ZERO, recoverable = BigDecimal.ZERO, verifiedRecoverable = BigDecimal.ZERO;
+        long suppCount, cardRequests;
+        BigDecimal suppClaimed = BigDecimal.ZERO, suppInApproval = BigDecimal.ZERO, suppRejected = BigDecimal.ZERO,
+                suppApproved = BigDecimal.ZERO, suppSetOff = BigDecimal.ZERO, suppPaid = BigDecimal.ZERO;
+        BigDecimal cardRequested = BigDecimal.ZERO, cardLimit = BigDecimal.ZERO, cardSpent = BigDecimal.ZERO,
+                cardOverspend = BigDecimal.ZERO, cardRecovered = BigDecimal.ZERO, cardOverspendOpen = BigDecimal.ZERO;
 
         Acc(String baseCurrency) {
             this.baseCurrency = baseCurrency;
@@ -377,21 +440,35 @@ public class EmployeeMoneyReportService {
         }
 
         void addReport(ExpenseReport r, BigDecimal gross, BigDecimal lineTax, BigDecimal lineRecoverable, BigDecimal lineVerifiedRecoverable) {
+            addReport(r, gross, lineTax, lineRecoverable, lineVerifiedRecoverable, BigDecimal.ZERO);
+        }
+
+        /**
+         * {@code cardAmount}: the report's company-card lines. They were paid by the company: they are card spend
+         * (corporate card flow) and never part of claimed, approved, covered by advance, no payment due, paid or due.
+         * Every other rupee of the report is in exactly one of the claim buckets.
+         */
+        void addReport(ExpenseReport r, BigDecimal gross, BigDecimal lineTax, BigDecimal lineRecoverable, BigDecimal lineVerifiedRecoverable,
+                       BigDecimal cardAmount) {
             ReportStatus s = r.getReportStatus();
             if (s == ReportStatus.CANCELLED) return;
             reportCount++;
-            claimed = claimed.add(gross);
+            BigDecimal card = (cardAmount == null ? BigDecimal.ZERO : cardAmount).min(gross).max(BigDecimal.ZERO);
+            cardSpent = cardSpent.add(card);
+            BigDecimal employeePaid = gross.subtract(card);
+            claimed = claimed.add(employeePaid);
             tax = tax.add(lineTax);
             recoverable = recoverable.add(lineRecoverable);
             verifiedRecoverable = verifiedRecoverable.add(lineVerifiedRecoverable);
             switch (s) {
-                case AWAITING_CORRECTION, QUERY_RAISED, POLICY_REJECTED -> sentBack = sentBack.add(gross);
-                case REJECTED -> rejected = rejected.add(gross);
+                case AWAITING_CORRECTION, QUERY_RAISED, POLICY_REJECTED -> sentBack = sentBack.add(employeePaid);
+                case REJECTED -> rejected = rejected.add(employeePaid);
                 case APPROVED, REIMBURSED, CLOSED -> {
-                    approvedClaims = approvedClaims.add(gross);
-                    BigDecimal owed = r.getReimbursableAmount() == null ? gross
-                            : r.getReimbursableAmount().min(gross).max(BigDecimal.ZERO);
-                    BigDecimal notPayable = gross.subtract(owed);
+                    approvedClaims = approvedClaims.add(employeePaid);
+                    companyCard = companyCard.add(card);
+                    BigDecimal owed = r.getReimbursableAmount() == null ? employeePaid
+                            : r.getReimbursableAmount().min(employeePaid).max(BigDecimal.ZERO);
+                    BigDecimal notPayable = employeePaid.subtract(owed);
                     if (CorporateCardServiceImpl.hasCashAdvance(r)) covered = covered.add(notPayable); else noPayment = noPayment.add(notPayable);
                     boolean completed = s == ReportStatus.REIMBURSED || r.getPaymentRoutingStatus() == PaymentRoutingStatus.PAYMENT_COMPLETED;
                     BigDecimal paidPart = completed ? owed
@@ -400,8 +477,36 @@ public class EmployeeMoneyReportService {
                     due = due.add(owed.subtract(paidPart));
                 }
                 // PENDING_APPROVAL, SUBMITTED, PENDING_FINANCE_VERIFICATION and anything added later: still in approval.
-                default -> inApproval = inApproval.add(gross);
+                default -> inApproval = inApproval.add(employeePaid);
             }
+        }
+
+        /** One supplementary claim; {@code paidAmount} is what its PAID payment paid out (null when none). */
+        void addSupplementary(SupplementaryExpenseClaim c, BigDecimal paidAmount) {
+            String status = c.getStatus() == null ? "" : c.getStatus();
+            if (SupplementaryExpenseClaim.DRAFT.equals(status) || SupplementaryExpenseClaim.CANCELLED.equals(status)) return;
+            BigDecimal amount = nz(c.getTotalAmount());
+            suppCount++;
+            suppClaimed = suppClaimed.add(amount);
+            if (SUPP_IN_APPROVAL.contains(status)) suppInApproval = suppInApproval.add(amount);
+            else if (SUPP_REJECTED.contains(status)) suppRejected = suppRejected.add(amount);
+            else {
+                suppApproved = suppApproved.add(amount);
+                BigDecimal setOff = nz(c.getAdvanceOffsetAmount()).min(amount).max(BigDecimal.ZERO);
+                suppSetOff = suppSetOff.add(setOff);
+                suppPaid = suppPaid.add(nz(paidAmount).min(amount.subtract(setOff)).max(BigDecimal.ZERO));
+            }
+        }
+
+        /** One company card request: asked for, limit approved, and its overspend (card spend comes from the reports). */
+        void addCardRequest(CardRequest r) {
+            if (r.getStatus() == CardRequestStatus.CANCELLED) return;
+            cardRequests++;
+            cardRequested = cardRequested.add(nz(r.getAmountRequested()));
+            cardLimit = cardLimit.add(nz(r.getApprovedLimit()));
+            cardOverspend = cardOverspend.add(nz(r.getOverspendAmount()));
+            cardRecovered = cardRecovered.add(nz(r.getRecoveredAmount()).min(nz(r.getOverspendAmount())));
+            cardOverspendOpen = cardOverspendOpen.add(r.outstandingOverspend());
         }
 
         void addAdvance(CashAdvance a, List<CashAdvanceAdjustment> adjustments, List<CashAdvanceRepayment> repayments, BigDecimal owed) {
@@ -474,17 +579,27 @@ public class EmployeeMoneyReportService {
             outstanding = outstanding.add(o.outstanding);
             claimed = claimed.add(o.claimed); inApproval = inApproval.add(o.inApproval); sentBack = sentBack.add(o.sentBack);
             rejected = rejected.add(o.rejected); approvedClaims = approvedClaims.add(o.approvedClaims);
-            covered = covered.add(o.covered); noPayment = noPayment.add(o.noPayment); paid = paid.add(o.paid); due = due.add(o.due);
+            covered = covered.add(o.covered); companyCard = companyCard.add(o.companyCard); noPayment = noPayment.add(o.noPayment); paid = paid.add(o.paid); due = due.add(o.due);
             tax = tax.add(o.tax); recoverable = recoverable.add(o.recoverable); verifiedRecoverable = verifiedRecoverable.add(o.verifiedRecoverable);
+            suppCount += o.suppCount; suppClaimed = suppClaimed.add(o.suppClaimed); suppInApproval = suppInApproval.add(o.suppInApproval);
+            suppRejected = suppRejected.add(o.suppRejected); suppApproved = suppApproved.add(o.suppApproved);
+            suppSetOff = suppSetOff.add(o.suppSetOff); suppPaid = suppPaid.add(o.suppPaid);
+            cardRequests += o.cardRequests; cardRequested = cardRequested.add(o.cardRequested); cardLimit = cardLimit.add(o.cardLimit);
+            cardSpent = cardSpent.add(o.cardSpent); cardOverspend = cardOverspend.add(o.cardOverspend);
+            cardRecovered = cardRecovered.add(o.cardRecovered); cardOverspendOpen = cardOverspendOpen.add(o.cardOverspendOpen);
         }
 
         Group toGroup(String key, String departmentKey, String name, long employeeCount, Budget budget) {
             return new Group(key, departmentKey, name, employeeCount,
                     new Advances(advanceCount, requested, pendingApproval, approved, approvedNotPaid, paidOut, carriedIn,
                             used, salary, refunded, carriedOut, outstanding),
-                    new Expenses(reportCount, claimed, inApproval, sentBack, rejected, approvedClaims, covered, noPayment, paid, due),
+                    new Expenses(reportCount, claimed, inApproval, sentBack, rejected, approvedClaims, covered, noPayment, paid, due,
+                            companyCard),
                     new Tax(tax, recoverable, tax.subtract(recoverable).max(BigDecimal.ZERO), verifiedRecoverable),
-                    budget);
+                    budget,
+                    new Supplementary(suppCount, suppClaimed, suppInApproval, suppRejected, suppApproved, suppSetOff, suppPaid,
+                            suppApproved.subtract(suppSetOff).subtract(suppPaid).max(BigDecimal.ZERO)),
+                    new Cards(cardRequests, cardRequested, cardLimit, cardSpent, cardOverspend, cardRecovered, cardOverspendOpen));
         }
     }
 

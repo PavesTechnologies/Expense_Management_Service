@@ -6,11 +6,13 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * One cost center budget divided into company cards, liquid cash and a reserve, with what each part has used.
+ * One cost center budget divided into liquid cash and a reserve, with what each part has used. The cost center budget
+ * covers only cash advances and direct expenses: company cards have a separate card budget
+ * ({@link CardBudgetResponse}), so there is no CARDS bucket and {@code cards} is always empty (kept for compatibility).
  *
  * @param pool         the amount being divided: budget plus any rollover from the previous year
  * @param defaultSplit true when no split was saved for this budget and the company default is shown
- * @param cards        the cost center's active cards: the cards share is handed out as their credit limits
+ * @param cards        always empty: card limits are tracked on the card budget (kept so older clients still parse)
  */
 public record BudgetAllocationResponse(
         UUID budgetId,
@@ -26,7 +28,8 @@ public record BudgetAllocationResponse(
         LocalDateTime updatedAt
 ) {
 
-    /** Part keys, in display order. */
+    /** Part keys, in display order. CARDS is no longer produced (cards use the card budget). */
+    @Deprecated
     public static final String CARDS = "CARDS";
     public static final String LIQUID_CASH = "LIQUID_CASH";
     public static final String RESERVE = "RESERVE";
@@ -67,7 +70,7 @@ public record BudgetAllocationResponse(
                             BigDecimal spent, BigDecimal remaining, BigDecimal usedPercent, String status) {
     }
 
-    /** The company default split, in percent. */
+    /** The company default split, in percent. {@code cardsPercent} is legacy: it is folded into liquid cash. */
     public record DefaultSplit(BigDecimal cardsPercent, BigDecimal liquidCashPercent, BigDecimal reservePercent) {
     }
 }

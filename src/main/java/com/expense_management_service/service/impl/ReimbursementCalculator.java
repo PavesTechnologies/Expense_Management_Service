@@ -31,15 +31,25 @@ final class ReimbursementCalculator {
     }
 
     /**
-     * The gross a report's reimbursement and advance offset start from. On a report linked to a cash advance every line
-     * counts, company-card lines included: what the employee spent on the trip is set against the advance, and what goes
-     * past it is paid to the employee. Without an advance, company-card lines were paid by the company and are left out.
+     * The gross a report's reimbursement and advance offset start from: what the employee paid. Company-card lines were
+     * paid by the company and belong to the corporate card flow, so they are never reimbursed and never set against a
+     * cash advance, whether or not the report is linked to one. A null employee-paid sum (no repository result) falls
+     * back to the total.
      */
-    static BigDecimal grossForReport(boolean linkedToAdvance, BigDecimal total, BigDecimal totalWithoutCompanyCard) {
-        if (linkedToAdvance || totalWithoutCompanyCard == null) {
+    static BigDecimal grossForReport(BigDecimal total, BigDecimal totalWithoutCompanyCard) {
+        if (totalWithoutCompanyCard == null) {
             return total != null ? total : BigDecimal.ZERO;
         }
         return totalWithoutCompanyCard;
+    }
+
+    /** The employee-paid gross of a report (every line except company-card lines), base currency. */
+    static BigDecimal employeePaidGross(com.expense_management_service.repository.ExpenseReportRepository repository,
+                                        com.expense_management_service.entity.ExpenseReport report) {
+        BigDecimal withoutCard = repository == null || report.getReportId() == null ? null
+                : repository.sumReimbursableBaseAmount(report.getReportId(),
+                        com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD);
+        return grossForReport(report.getTotalAmount(), withoutCard);
     }
 
     static BigDecimal reimbursable(BigDecimal gross, Collection<CashAdvanceAdjustment> adjustments) {
@@ -61,17 +71,14 @@ final class ReimbursementCalculator {
                             BigDecimal writtenOff, BigDecimal other, BigDecimal toPay) {
     }
 
+    /**
+     * Company-card lines are always set apart (also on a report linked to a cash advance): they were paid by the
+     * company and never count against the advance or the reimbursement.
+     */
     static PaymentBreakdown breakdown(BigDecimal claimed, Collection<ExpenseLineItem> lines,
                                       Collection<CashAdvanceAdjustment> adjustments, BigDecimal toPay) {
-        return breakdown(claimed, lines, adjustments, toPay, false);
-    }
-
-    /** {@code linkedToAdvance}: company-card lines count against the advance (see grossForReport), so none is set apart. */
-    static PaymentBreakdown breakdown(BigDecimal claimed, Collection<ExpenseLineItem> lines,
-                                      Collection<CashAdvanceAdjustment> adjustments, BigDecimal toPay,
-                                      boolean linkedToAdvance) {
         BigDecimal gross = claimed != null ? claimed : BigDecimal.ZERO;
-        java.util.List<ExpenseLineItem> card = lines == null || linkedToAdvance ? java.util.List.of() : lines.stream()
+        java.util.List<ExpenseLineItem> card = lines == null ? java.util.List.of() : lines.stream()
                 .filter(l -> l.getEmployeePaymentMethod() == com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD)
                 .toList();
         BigDecimal companyCard = sum(card, ExpenseLineItem::getBaseAmount);

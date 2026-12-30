@@ -1905,4 +1905,84 @@ class ApprovalWorkflowServiceImplTest {
         assertThat(savedReviews).allMatch(r -> r.getStatus() == LineItemReviewStatus.APPROVED);
         assertThat(savedSplitReviews).allMatch(r -> r.getStatus() == LineItemReviewStatus.PENDING);
     }
+
+    // ---------------------------------------------------------------- company-card lines never touch a cash advance
+
+    /**
+     * Approves a report linked to a disbursed 5,000 advance and returns the offsets saved. {@code employeePaid} is what
+     * the repository reports for the non-card lines; the report total also holds {@code card} on the company card.
+     */
+    private List<com.expense_management_service.entity.CashAdvanceAdjustment> approveLinkedReport(
+            ExpenseReport report, String employeePaid) {
+        com.expense_management_service.entity.Currency inr = com.expense_management_service.entity.Currency.builder()
+                .currencyCode("INR").currencyName("Rupee").decimalPlaces(2).build();
+        com.expense_management_service.entity.CashAdvance advance = com.expense_management_service.entity.CashAdvance.builder()
+                .advanceId(UUID.randomUUID()).employeeId(submitterId).amount(new java.math.BigDecimal("5000"))
+                .currency(inr).status("DISBURSED").requestType("NEW_ADVANCE")
+                .disbursedAt(java.time.LocalDateTime.now().minusDays(3)).build();
+        report.setCashAdvance(advance);
+
+        com.expense_management_service.repository.CashAdvanceAdjustmentRepository adjustments =
+                org.mockito.Mockito.mock(com.expense_management_service.repository.CashAdvanceAdjustmentRepository.class);
+        com.expense_management_service.repository.CashAdvanceRepository advances =
+                org.mockito.Mockito.mock(com.expense_management_service.repository.CashAdvanceRepository.class);
+        List<com.expense_management_service.entity.CashAdvanceAdjustment> saved = new ArrayList<>();
+        when(adjustments.save(any())).thenAnswer(inv -> {
+            com.expense_management_service.entity.CashAdvanceAdjustment a = inv.getArgument(0);
+            if (!saved.contains(a)) saved.add(a);
+            return a;
+        });
+        when(adjustments.findByReport_ReportId(report.getReportId())).thenAnswer(inv -> new ArrayList<>(saved));
+        when(adjustments.findByCashAdvance_AdvanceId(advance.getAdvanceId())).thenAnswer(inv -> new ArrayList<>(saved));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "cashAdvanceAdjustmentRepository", adjustments);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "cashAdvanceRepository", advances);
+        when(expenseReportRepository.sumReimbursableBaseAmount(report.getReportId(),
+                com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD))
+                .thenReturn(new java.math.BigDecimal(employeePaid));
+        when(expenseReportRepository.save(any(ExpenseReport.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "completeReport", report);
+        return saved;
+    }
+
+    private ExpenseReport linkedReport(String cardAmount, String cashAmount) {
+        List<ExpenseLineItem> lines = new ArrayList<>();
+        java.math.BigDecimal total = java.math.BigDecimal.ZERO;
+        if (cardAmount != null) {
+            lines.add(ExpenseLineItem.builder().baseAmount(new java.math.BigDecimal(cardAmount))
+                    .employeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.COMPANY_CARD).build());
+            total = total.add(new java.math.BigDecimal(cardAmount));
+        }
+        if (cashAmount != null) {
+            lines.add(ExpenseLineItem.builder().baseAmount(new java.math.BigDecimal(cashAmount))
+                    .employeePaymentMethod(com.expense_management_service.enums.EmployeePaymentMethod.CASH).build());
+            total = total.add(new java.math.BigDecimal(cashAmount));
+        }
+        return ExpenseReport.builder().reportId(UUID.randomUUID()).reportNumber("ER-CARD").employeeId(submitterId)
+                .reportStatus(ReportStatus.PENDING_APPROVAL).totalAmount(total).expenseLineItems(lines).build();
+    }
+
+    /** Only company-card lines on a report linked to an advance: no offset on the advance, nothing reimbursed. */
+    @Test
+    void completeReport_companyCardLinesOnALinkedReport_createNoAdvanceOffset_andAreNotReimbursed() {
+        ExpenseReport report = linkedReport("2840", null);
+
+        List<com.expense_management_service.entity.CashAdvanceAdjustment> offsets = approveLinkedReport(report, "0");
+
+        assertThat(offsets).isEmpty();
+        assertThat(report.getReimbursableAmount()).isEqualByComparingTo("0");
+    }
+
+    /** Card and cash lines on the same linked report: only the employee-paid 1,000 is set against the advance. */
+    @Test
+    void completeReport_onlyEmployeePaidLinesAreSetAgainstTheLinkedAdvance() {
+        ExpenseReport report = linkedReport("2840", "1000");
+
+        List<com.expense_management_service.entity.CashAdvanceAdjustment> offsets = approveLinkedReport(report, "1000");
+
+        assertThat(offsets).hasSize(1);
+        assertThat(offsets.get(0).getAdjustedAmount()).isEqualByComparingTo("1000");
+        // The card's 2,840 is neither taken from the advance nor paid to the employee.
+        assertThat(report.getReimbursableAmount()).isEqualByComparingTo("0");
+    }
 }

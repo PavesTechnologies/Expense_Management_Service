@@ -45,6 +45,17 @@ class ReportCostCenterSharesTest {
     }
 
     @Test
+    void companyCardLines_areLeftOut_theyUseTheCardBudget() {
+        ExpenseLineItem cardLine = line("300.00", hr);
+        cardLine.setCorporateCard(com.expense_management_service.entity.CorporateCard.builder().cardId(UUID.randomUUID()).build());
+        ExpenseReport report = report(engineering, line("100.00", null), cardLine);
+        report.setTotalAmount(new BigDecimal("400.00"));
+
+        assertThat(ReportCostCenterShares.of(report)).extracting(s -> s.costCenter().getCostCenterCode()).containsExactly("ENG");
+        assertThat(ReportCostCenterShares.costCenterBudgetTotal(report)).isEqualByComparingTo("100.00");
+    }
+
+    @Test
     void removedSplit_isIgnored() {
         ExpenseSplit removed = split(finance, "100.00");
         removed.setRemovedAt(LocalDateTime.now());

@@ -188,12 +188,16 @@ public class CashAdvanceReconciliationService {
     // ---------------------------------------------------------------- helpers
 
     private List<CashAdvanceReconciliationCalculator.LineSnapshot> calculate(CashAdvanceReconciliationCalculator.Period period) {
-        List<CashAdvance> advances = cashAdvanceRepository.findAll();
+        // Legacy company card requests stored as advances hold card money, reconciled in the card flow, never here.
+        List<CashAdvance> advances = cashAdvanceRepository.findAll().stream()
+                .filter(a -> !CorporateCardServiceImpl.isCardAdvance(a)).toList();
         return CashAdvanceReconciliationCalculator.snapshot(period.end(), advances,
                 carryForwardRepository.findByStatusIn(List.of(
                         CashAdvanceCarryForward.APPLIED, CashAdvanceCarryForward.REVERSED)),
-                repaymentRepository.findAll(),
-                adjustmentRepository.findAll());
+                repaymentRepository.findAll().stream()
+                        .filter(r -> !CorporateCardServiceImpl.isCardAdvance(r.getCashAdvance())).toList(),
+                adjustmentRepository.findAll().stream()
+                        .filter(j -> !CorporateCardServiceImpl.isCardAdvance(j.getCashAdvance())).toList());
     }
 
     private CashAdvanceReconciliationRun findRun(UUID runId) {

@@ -70,12 +70,23 @@ public class RestClientConfig {
      * {@code null}. Postman/browsers follow redirects transparently by default, which is
      * why the same call "worked" there.
      * <p>
-     * The fix below builds the {@link HttpClient} explicitly with
+     * The {@link HttpClient} below is built explicitly with
      * {@link HttpClient.Redirect#ALWAYS} rather than {@code NORMAL}: the captured
      * {@code Location} redirects from an HTTPS URL to a plain-HTTP URL, and the JDK's
      * {@code NORMAL} policy is documented to follow every redirect <em>except</em> an
      * HTTPS-to-HTTP downgrade (a deliberate protocol-downgrade guard) — so {@code NORMAL}
-     * would reproduce this exact same null-body symptom against this specific endpoint.
+     * would reproduce that same null-body symptom against this specific endpoint.
+     * <p>
+     * <b>Following the redirect is not enough, and must not be relied on.</b> That
+     * {@code Location} points at a <em>different origin</em>, and the JDK client strips the
+     * {@code Authorization} header on a cross-origin redirect (deliberately — it must not leak
+     * a bearer token to another host, least of all over plain HTTP). The followed request
+     * therefore arrived unauthenticated and EOS answered
+     * {@code 401 "Missing or invalid Authorization header"}, which surfaced as every department
+     * being named "Unknown department" on the finance dashboard. The real fix belongs in the
+     * caller: request EOS's canonical, trailing-slash path so no redirect happens at all (see
+     * {@code DepartmentClientImpl#getAllDepartments()}). {@code Redirect.ALWAYS} stays only as a
+     * net for unauthenticated, same-origin redirects.
      */
     @Bean
     public RestClient employeeOnboardingRestClient() {

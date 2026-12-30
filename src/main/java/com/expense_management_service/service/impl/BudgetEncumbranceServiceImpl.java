@@ -1,6 +1,5 @@
 package com.expense_management_service.service.impl;
 
-import com.expense_management_service.common.exception.BusinessRuleViolationException;
 import com.expense_management_service.common.exception.ResourceNotFoundException;
 import com.expense_management_service.dto.response.CardOverBudget;
 import com.expense_management_service.dto.response.BudgetEncumbranceOutcome;
@@ -85,7 +84,8 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
         List<UUID> sortedCostCenterIds = neededByCostCenter.keySet().stream().sorted().toList();
         Map<UUID, CostCenterBudget> lockedBudgets = new LinkedHashMap<>();
         List<BudgetWarning> warnings = new ArrayList<>();
-        Map<UUID, BigDecimal> cardByCostCenter = cardSpendByCostCenter(report);
+        // Company card spend is no longer reserved against the cost center budget (it has its own card budget), so
+        // there is no card-covered shortfall any more: allowCardOverBudget is kept for callers but has no effect.
         List<CardOverBudget> overBudget = new ArrayList<>();
 
         for (UUID costCenterId : sortedCostCenterIds) {
@@ -108,8 +108,8 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
             CostCenterBudget budget = budgetOpt.get();
             BigDecimal effectiveAvailable = effectiveAvailable(budget);
             if (needed.compareTo(effectiveAvailable) > 0) {
-                cardOverBudgetOrThrow(costCenter, needed, cardByCostCenter.getOrDefault(costCenterId, BigDecimal.ZERO),
-                        budget, effectiveAvailable, allowCardOverBudget, "this submission needs", overBudget);
+                throw new IllegalArgumentException(insufficientBudgetMessage(costCenter.getCostCenterCode(),
+                        "this submission needs", needed, budget.getAvailableBudget(), effectiveAvailable));
             }
 
             BigDecimal effectiveAvailableAfter = effectiveAvailable.subtract(needed);
@@ -145,6 +145,7 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
     }
 
     /**
+     * Company card lines are left out (see {@link #isCardLine}).
      * Splits every line item into its own targets when it has any; otherwise its full amount joins
      * the "unsplit remainder" for the line's own Cost Center (the report's when the line has none) -
      * the same cost center reporting attributes the line to.
@@ -155,6 +156,9 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
 
         List<ExpenseLineItem> lineItems = report.getExpenseLineItems() != null ? report.getExpenseLineItems() : List.of();
         for (ExpenseLineItem lineItem : lineItems) {
+            if (isCardLine(lineItem)) {
+                continue; // company card spend uses the card budget, not the cost center budget
+            }
             // A soft-deleted split (removedAt != null, production-readiness audit finding) is kept
             // only so its historical ApprovalSplitReview can still resolve its FK - it must never be
             // encumbered again, and its amount rejoins the unsplit remainder if no active splits are left.
@@ -230,53 +234,12 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
     }
 
     /**
-     * The cost center can't cover {@code needed}. Company card spend has already been paid by the bank, so when the
-     * shortfall is covered by the card spend charged to this cost center (the rest of the report still fits), it may
-     * go over the budget - but only with the employee's reason ({@code allow}); without one this asks for it. Any
-     * other shortfall is refused as before.
+     * True for a company card line (a corporate card set on it). Such spend is paid by the company card and tracked
+     * against the cost center's separate card budget ({@code CardBudgetService}), never against the cost center budget,
+     * which covers only cash advances and direct (employee-paid) expenses.
      */
-    private static void cardOverBudgetOrThrow(CostCenter costCenter, BigDecimal needed, BigDecimal cardNeeded, CostCenterBudget budget,
-                                              BigDecimal effectiveAvailable, boolean allow, String needsPhrase,
-                                              List<CardOverBudget> overBudget) {
-        BigDecimal shortfall = needed.subtract(effectiveAvailable.max(BigDecimal.ZERO));
-        boolean coveredByCard = cardNeeded.signum() > 0 && cardNeeded.min(needed).compareTo(shortfall) >= 0;
-        if (!coveredByCard) {
-            throw new IllegalArgumentException(insufficientBudgetMessage(costCenter.getCostCenterCode(), needsPhrase,
-                    needed, budget.getAvailableBudget(), effectiveAvailable));
-        }
-        if (!allow) {
-            throw new BusinessRuleViolationException(BudgetEncumbranceService.CARD_OVER_BUDGET_MESSAGE_PREFIX + " "
-                    + costCenter.getCostCenterCode() + " over its budget by " + money(shortfall) + " (only "
-                    + money(effectiveAvailable.max(BigDecimal.ZERO)) + " is available). The card has already been charged,"
-                    + " so you can still submit: give a reason for going over the budget (at least 10 characters).");
-        }
-        overBudget.add(new CardOverBudget(costCenter.getCostCenterId(), costCenter.getCostCenterCode(), shortfall));
-    }
-
-    /** Company card spend on the report per cost center it is charged to (split shares, else the line's or report's). */
-    private static Map<UUID, BigDecimal> cardSpendByCostCenter(ExpenseReport report) {
-        Map<UUID, BigDecimal> result = new HashMap<>();
-        List<ExpenseLineItem> lineItems = report.getExpenseLineItems() != null ? report.getExpenseLineItems() : List.of();
-        for (ExpenseLineItem line : lineItems) {
-            if (line.getCorporateCard() == null) {
-                continue;
-            }
-            List<ExpenseSplit> splits = line.getExpenseSplits() == null ? List.of()
-                    : line.getExpenseSplits().stream().filter(s -> s.getRemovedAt() == null).toList();
-            if (!splits.isEmpty()) {
-                for (ExpenseSplit split : splits) {
-                    if (split.getCostCenter() != null && split.getAllocatedAmount() != null) {
-                        result.merge(split.getCostCenter().getCostCenterId(), split.getAllocatedAmount(), BigDecimal::add);
-                    }
-                }
-            } else {
-                CostCenter cc = line.getCostCenter() != null ? line.getCostCenter() : report.getCostCenter();
-                if (cc != null && line.getBaseAmount() != null) {
-                    result.merge(cc.getCostCenterId(), line.getBaseAmount(), BigDecimal::add);
-                }
-            }
-        }
-        return result;
+    static boolean isCardLine(ExpenseLineItem line) {
+        return line != null && line.getCorporateCard() != null;
     }
 
     /**
@@ -440,7 +403,8 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
 
         Map<UUID, CostCenterBudget> lockedBudgets = new LinkedHashMap<>();
         List<BudgetWarning> warnings = new ArrayList<>();
-        Map<UUID, BigDecimal> cardByCostCenter = cardSpendByCostCenter(report);
+        // Company card spend is no longer reserved against the cost center budget (it has its own card budget), so
+        // there is no card-covered shortfall any more: allowCardOverBudget is kept for callers but has no effect.
         List<CardOverBudget> overBudget = new ArrayList<>();
         for (UUID costCenterId : costCenterIdsToCheck) {
             BigDecimal newAmount = newAmountByCostCenter.getOrDefault(costCenterId, BigDecimal.ZERO);
@@ -464,8 +428,8 @@ public class BudgetEncumbranceServiceImpl implements BudgetEncumbranceService {
             CostCenterBudget budget = budgetOpt.get();
             BigDecimal effectiveAvailable = effectiveAvailable(budget);
             if (incremental.compareTo(effectiveAvailable) > 0) {
-                cardOverBudgetOrThrow(costCenter, incremental, cardByCostCenter.getOrDefault(costCenterId, BigDecimal.ZERO),
-                        budget, effectiveAvailable, allowCardOverBudget, "this correction needs an additional", overBudget);
+                throw new IllegalArgumentException(insufficientBudgetMessage(costCenter.getCostCenterCode(),
+                        "this correction needs an additional", incremental, budget.getAvailableBudget(), effectiveAvailable));
             }
 
             BigDecimal effectiveAvailableAfter = effectiveAvailable.subtract(incremental);

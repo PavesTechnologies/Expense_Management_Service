@@ -135,9 +135,9 @@ public class CashAdvanceAdjustmentServiceImpl implements CashAdvanceAdjustmentSe
         if (adjustedAmount.compareTo(currentBalance) > 0) {
             throw new BusinessRuleViolationException("Adjusted amount (" + adjustedAmount + ") cannot exceed cash advance outstanding balance (" + currentBalance + ")");
         }
-        // The report's remaining claim: its total less the active offsets already applied to it, from any advance.
+        // The report's remaining claim: its employee-paid total (company-card lines never count) less the active offsets already applied to it, from any advance.
         // Without this, an offset could clear more than the report owes and pay the difference to nobody.
-        BigDecimal reportOpen = ReimbursementCalculator.reimbursable(report.getTotalAmount(),
+        BigDecimal reportOpen = ReimbursementCalculator.reimbursable(ReimbursementCalculator.employeePaidGross(expenseReportRepository, report),
                 cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId()).stream()
                         .filter(CashAdvanceAdjustment::countsForReport).toList());
         if (adjustedAmount.compareTo(reportOpen) > 0) {
@@ -356,7 +356,7 @@ private boolean isAdminCaller() {
     private void refreshReimbursable(ExpenseReport report, String why, String actor) {
         BigDecimal before = report.getReimbursableAmount();
         PaymentRoutingStatus routingBefore = report.getPaymentRoutingStatus();
-        report.setReimbursableAmount(ReimbursementCalculator.payable(ReimbursementCalculator.reimbursable(report.getTotalAmount(),
+        report.setReimbursableAmount(ReimbursementCalculator.payable(ReimbursementCalculator.reimbursable(ReimbursementCalculator.employeePaidGross(expenseReportRepository, report),
                 cashAdvanceAdjustmentRepository.findByReport_ReportId(report.getReportId()).stream()
                         .filter(CashAdvanceAdjustment::countsForReport).toList())));
         reconcilePaymentDue(report);
